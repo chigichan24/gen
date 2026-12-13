@@ -1,0 +1,159 @@
+# gen: core concepts
+
+gen is a mobile operating system that ships almost nothing. It has no app
+store and no preinstalled apps. When the user does something, gen generates
+the screen and the capability that the moment needs, keeps what proved
+useful, and lets the rest go.
+
+> **The thesis:** if everything beyond a small core is built only when it is
+> needed, the system stays minimal by construction, and over time it holds
+> exactly what its user needed.
+
+This document defines the abstractions the rest of the project builds on.
+It is a draft; anything marked _open_ is undecided.
+
+## Two standards at the center
+
+gen does not invent its own UI or capability format. It adopts two existing,
+declarative ones and makes them the OS's native interfaces:
+
+- **[A2UI](https://github.com/google/A2UI)** (Agent-to-UI, v1.0) for everything
+  the user sees. An agent describes UI as JSON messages (`createSurface`,
+  `updateComponents`, `updateDataModel`, `deleteSurface`), built only from
+  components in a known catalog. The renderer draws it natively and sends user
+  interactions back as `action` messages. No code crosses the boundary.
+- **[Android AppFunctions](https://developer.android.com/ai/appfunctions)** for
+  everything the system can do. An app exposes typed functions with a schema
+  and natural-language instructions. The platform indexes them, and an agent
+  discovers and executes them by id.
+
+Both share the property gen needs most: **an interface is a declaration, not
+code.** A screen is data that a trusted renderer draws, and a capability is a
+typed signature that a trusted registry checks. That makes generated things
+safe to accept and cheap to throw away.
+
+## The seven concepts
+
+| Concept | What it is | Standard it follows | Classic OS analogue |
+| --- | --- | --- | --- |
+| **Intent** | What the user wants right now: typed or spoken text, or an A2UI `action` from a surface | A2UI `action` | An interrupt / event |
+| **Surface** | The only unit of display. gen has no apps or windows, only surfaces | A2UI surface | A window |
+| **Function** | The only unit of capability: a typed, described operation with an id | AppFunctions descriptor | A system call |
+| **Catalog** | The vocabulary a generator may use: allowed components and functions | A2UI catalog | The syscall table |
+| **Cell** | A generated, isolated program that implements one or more Functions | none (gen-specific) | A process |
+| **Generator** | The agent that turns an Intent into Surfaces, Function calls and, when needed, new Cells | A2UI agent | A page-fault handler |
+| **Store** | Persistent memory of data models, Cells and where each came from | none (gen-specific) | The file system |
+
+### Intent
+
+Every change in gen starts with an Intent. A tap on a generated button is an
+A2UI `action` carrying `name`, `surfaceId` and a resolved `context`; free text
+from the launcher surface is an Intent with no surface. Nothing runs in the
+background unless an Intent, or a Function scheduled by one, asked for it.
+
+### Surface
+
+The screen is a stack of A2UI surfaces. The core ships one native renderer for
+the A2UI Basic Catalog, so it can draw any surface an agent sends, local or
+remote. Because a surface is data, it can be cached, restored after a reboot,
+diffed, and inspected by the user.
+
+### Function
+
+Every capability, from "read the clock" to "send this message", is a Function
+with an AppFunctions-shaped descriptor: an id (`package#name`), a parameter
+schema, a return schema, `instructions` for the model, an enabled flag, and
+typed errors. Two kinds exist:
+
+- **Device Functions** ship with the core and wrap hardware: display, touch,
+  storage, network, camera, sensors.
+- **Generated Functions** are implemented by Cells.
+
+A2UI already routes function calls by catalog: a call the renderer cannot run
+locally falls back to the agent via `callAgentFunction`. gen uses the same
+route for every Function call, so the UI layer and the capability layer are
+one mechanism.
+
+### Catalog
+
+A catalog lists the components and Functions a generator may use, each with
+`allowedCallers` and `requiresUserActivation` (both from A2UI 1.0). The catalog
+is gen's syscall table: a Cell can only reach what its catalog grants. Adding
+a Function to a catalog is the only way the system grows.
+
+### Cell
+
+A Cell is the only place generated code runs. It runs unprivileged (EL0 on
+AArch64) in its own address space, and it holds only the handles for the
+Functions it declared. Its system-call surface is tiny: call a Function,
+return a result, read and write its own data model, wait, exit. A Cell that
+crashes is reported back to the Generator with the fault details, so the
+Generator can fix it and try again, as [Zero-App OS](https://wirelesswire.jp/2026/12/95023/)
+does.
+
+_Open:_ the Cell format. Native AArch64 code is fast and close to Zero-App
+OS; WebAssembly is portable and easier to verify. The first prototype will
+pick one.
+
+### Generator
+
+The Generator is an A2UI agent that lives inside the OS. Given an Intent, it
+emits A2UI messages and Function calls. When it needs a Function that does not
+exist, the call **faults**, much like a page fault in a classic kernel:
+
+1. A call names a Function that the registry does not hold.
+2. The Generator writes a Cell that implements it, using only Functions that
+   already exist.
+3. The core checks the Cell against the declared schema and runs its tests in
+   isolation.
+4. The Function is registered and the original call is retried.
+
+This **function fault** is the heart of gen. It is how the system starts
+empty and still does what the user asks.
+
+_Open:_ where the model runs. A remote model is the fastest way to start; an
+on-device model is the goal for latency, privacy and offline use.
+
+### Store
+
+The Store keeps surfaces' data models, Cells, and the provenance of each
+(which Intent created it, which model, when). Cells that are not used are
+evicted, as unused pages are, so the device converges on what its user needs.
+
+## Layers
+
+```
++-------------------------------------------------------------+
+| Generated   Surfaces (A2UI JSON)   Cells (generated code)    |
++-------------------------------------------------------------+
+| Core        A2UI renderer   Function registry   Generator    |
+| services    (Basic Catalog) (AppFunctions-       host        |
+|                              compatible)          Store      |
++-------------------------------------------------------------+
+| Kernel      boot, memory, scheduler, EL0/EL1 isolation,      |
+| (Rust)      capability IPC, device Functions (display,       |
+|             touch, storage, network)                         |
++-------------------------------------------------------------+
+```
+
+The kernel knows nothing about A2UI or models. It provides isolation and
+capability-checked calls, and everything above it speaks the two standards.
+
+## Compatibility goals
+
+- **A2UI:** any A2UI 1.0 agent, local or reached over a supported transport,
+  can drive gen's screen without changes.
+- **AppFunctions:** gen's Function descriptors carry the same fields as
+  AppFunctions metadata, so a Function can be described once and served by
+  either system. _Open:_ the exact mapping to the AppFunctions XML schema has
+  not been checked yet.
+
+## Inspirations
+
+- [Zero-App OS](https://wirelesswire.jp/2026/12/95023/): a 113 KB x86-64 OS
+  that generates and runs apps with an on-device model.
+- [Omarchy](https://world.hey.com/dhh/omarchy-is-out-4666dd31): an opinionated,
+  ready-to-use core that each user then grows to fit.
+- [Google Generative UI](https://research.google/blog/generative-ui-a-rich-custom-visual-interactive-user-experience-for-any-prompt/),
+  [AIOS](https://arxiv.org/abs/2403.16971), and unikernels such as
+  [Unikraft](https://www.usenix.org/publications/loginonline/unikraft-and-coming-age-unikernels).
