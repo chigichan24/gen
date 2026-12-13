@@ -6,6 +6,7 @@
 #![no_std]
 #![no_main]
 
+mod exceptions;
 mod uart;
 
 use core::arch::{asm, global_asm};
@@ -42,6 +43,10 @@ _start:
 extern "C" fn kmain() -> ! {
     println!("gen: hello from the kernel");
     println!("gen: running at EL{}", current_el());
+
+    exceptions::init();
+    // SAFETY: a breakpoint traps into our handler, which skips it.
+    unsafe { asm!("brk #42") };
     println!("gen: nothing is installed; everything will be generated on demand");
     exit_qemu(0)
 }
