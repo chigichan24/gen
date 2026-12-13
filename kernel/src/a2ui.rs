@@ -111,6 +111,18 @@ impl Renderer {
         }))
     }
 
+    /// Every surface, by id, with its components and data model. The
+    /// conformance harness compares this with the A2UI reference suite.
+    #[cfg_attr(not(feature = "conformance"), allow(dead_code))]
+    pub fn state(&self) -> Value {
+        let mut surfaces = Map::new();
+        for s in &self.surfaces {
+            let components: Vec<&Value> = s.components.values().collect();
+            surfaces.insert(s.id.clone(), json!({ "components": components, "dataModel": s.data }));
+        }
+        Value::Object(surfaces)
+    }
+
     /// Draw the top surface over the whole canvas.
     pub fn render(&mut self, canvas: &mut Canvas) {
         canvas.fill(0, 0, canvas.width, canvas.height, BACKGROUND);

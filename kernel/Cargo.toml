@@ -17,4 +17,9 @@ panic = "abort"
 
 [dependencies]
 font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+[features]
+# Boot into the conformance harness instead of the shell (tools/conformance.py).
+conformance = []

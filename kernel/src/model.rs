@@ -44,7 +44,7 @@ impl HostLink {
         Rc::new(RefCell::new(HostLink { console, next_id: 1 }))
     }
 
-    fn request(&mut self, mut request: Value) -> Result<Value, String> {
+    pub fn request(&mut self, mut request: Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         request["id"] = json!(id);

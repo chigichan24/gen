@@ -9,9 +9,12 @@
 extern crate alloc;
 
 mod a2ui;
+mod appfunctions;
 mod blk;
 mod cell;
 mod cells_builtin;
+#[cfg(feature = "conformance")]
+mod conformance;
 mod console;
 mod device_functions;
 mod exceptions;
@@ -122,6 +125,9 @@ extern "C" fn kmain() -> ! {
         "gen: -> {}",
         cell::run(cells_builtin::clock(), &["clock#now", "weather#today"])
     );
+
+    #[cfg(feature = "conformance")]
+    conformance::boot();
 
     let gpu = gpu::Gpu::init(360, 720);
     let input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
