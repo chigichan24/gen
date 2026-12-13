@@ -1,0 +1,29 @@
+/* QEMU `virt` places RAM at 0x4000_0000; a raw kernel is loaded at +0x80000. */
+ENTRY(_start)
+
+SECTIONS
+{
+    . = 0x40080000;
+
+    .text : {
+        KEEP(*(.text.boot))
+        *(.text .text.*)
+    }
+
+    .rodata : ALIGN(8) { *(.rodata .rodata.*) }
+    .data   : ALIGN(8) { *(.data .data.*) }
+
+    .bss (NOLOAD) : ALIGN(16) {
+        __bss_start = .;
+        *(.bss .bss.*)
+        *(COMMON)
+        . = ALIGN(16);
+        __bss_end = .;
+    }
+
+    . = ALIGN(16);
+    . += 0x10000; /* 64 KiB boot stack */
+    __stack_top = .;
+
+    /DISCARD/ : { *(.comment) *(.eh_frame*) }
+}
