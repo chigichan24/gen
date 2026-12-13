@@ -5,7 +5,8 @@
 //!   sector 1.. payload: one JSON document
 //!
 //! The document holds every generated Cell (code, grants, instructions and
-//! usage) and the surface on screen with its data model. Device Functions
+//! usage), the surface on screen with its data model, and the Generator's
+//! recent conversation. Device Functions
 //! are not stored: they ship with the core. Cells that go unused are
 //! evicted; a later call brings them back through a function fault.
 
@@ -18,6 +19,7 @@ use serde_json::{json, Value};
 use crate::a2ui::Renderer;
 use crate::blk::{Disk, SECTOR};
 use crate::function::{Function, Implementation, Registry, Type};
+use crate::model::Message;
 
 const MAGIC: &[u8; 8] = b"GENSTORE";
 const VERSION: u32 = 1;
@@ -32,6 +34,8 @@ pub struct Store {
 pub struct Saved {
     pub cells: usize,
     pub surface: Option<String>,
+    /// The Generator's conversation, so the model remembers what it drew.
+    pub history: Vec<Message>,
 }
 
 impl Store {
@@ -81,11 +85,29 @@ impl Store {
             cells += 1;
         }
         let surface = doc.get("surface").filter(|s| !s.is_null()).map(Value::to_string);
-        Ok(Some(Saved { cells, surface }))
+        let history = doc["history"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let role = match m["role"].as_str()? {
+                    "user" => "user",
+                    "assistant" => "assistant",
+                    _ => return None,
+                };
+                Some(Message { role, content: String::from(m["content"].as_str()?) })
+            })
+            .collect();
+        Ok(Some(Saved { cells, surface, history }))
     }
 
     /// Evict unused Cells, then write the Cells and the top surface.
-    pub fn save(&mut self, registry: &mut Registry, renderer: &Renderer) -> Result<(), String> {
+    pub fn save(
+        &mut self,
+        registry: &mut Registry,
+        renderer: &Renderer,
+        history: &[Message],
+    ) -> Result<(), String> {
         for id in registry.evict(MAX_CELLS) {
             crate::println!("gen: store: evicted {id}, unused for longest");
         }
@@ -107,6 +129,10 @@ impl Store {
             "clock": registry.clock,
             "cells": cells,
             "surface": renderer.export(),
+            "history": history
+                .iter()
+                .map(|m| json!({"role": m.role, "content": m.content}))
+                .collect::<Vec<_>>(),
         });
         let payload = doc.to_string();
         let mut header = [0u8; SECTOR];

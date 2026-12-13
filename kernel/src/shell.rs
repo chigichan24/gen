@@ -86,7 +86,8 @@ pub fn run(
         }
         draw(&mut renderer, &mut gpu);
         if let Some(store) = store.as_mut() {
-            if let Err(e) = store.save(registry(), &renderer) {
+            let history = generator.history();
+            if let Err(e) = store.save(registry(), &renderer, history) {
                 crate::println!("gen: store: could not save: {e}");
             }
         }

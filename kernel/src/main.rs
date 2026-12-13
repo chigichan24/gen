@@ -138,12 +138,14 @@ extern "C" fn kmain() -> ! {
     );
     let mut store = store::Store::open();
     let mut surface = None;
+    let mut history = alloc::vec::Vec::new();
     match store.as_mut().map(|s| (s.capacity(), s.load(function::registry()))) {
         None => println!("gen: no disk; nothing will survive a reboot"),
         Some((bytes, Ok(None))) => println!("gen: store: empty disk ({} KiB)", bytes / 1024),
         Some((_, Ok(Some(saved)))) => {
             println!("gen: store: loaded {} generated Cells", saved.cells);
             surface = saved.surface;
+            history = saved.history;
         }
         Some((_, Err(e))) => println!("gen: store: unreadable, starting empty: {e}"),
     }
@@ -153,10 +155,15 @@ extern "C" fn kmain() -> ! {
     let generator = console::Console::init().map(|c| {
         println!("gen: model backend: host bridge");
         let link = model::HostLink::new(c);
-        generator::Generator::new(
+        let mut generator = generator::Generator::new(
             alloc::boxed::Box::new(model::HostBridge(link.clone())),
             alloc::boxed::Box::new(model::HostToolchain(link)),
-        )
+        );
+        if !history.is_empty() {
+            println!("gen: store: the model remembers {} messages", history.len());
+            generator.restore(core::mem::take(&mut history));
+        }
+        generator
     });
     if let Some(gpu) = gpu {
         shell::run(gpu, input, generator, store, surface);

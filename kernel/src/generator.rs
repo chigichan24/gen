@@ -58,6 +58,18 @@ impl Generator {
         Err(String::from("too many Function rounds"))
     }
 
+    /// The conversation so far, oldest first, for the Store.
+    pub fn history(&self) -> &[Message] {
+        &self.history
+    }
+
+    /// Continue a conversation saved before a reboot.
+    pub fn restore(&mut self, history: Vec<Message>) {
+        self.history = history;
+        let excess = self.history.len().saturating_sub(MAX_HISTORY);
+        self.history.drain(..excess);
+    }
+
     fn push(&mut self, role: &'static str, content: String) {
         self.history.push(Message { role, content });
         if self.history.len() > MAX_HISTORY {
