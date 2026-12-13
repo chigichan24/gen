@@ -1,5 +1,6 @@
 import Gen.Cell
 -- function: money#split
+-- description: Splits an amount between people as evenly as possible. Args: {"total": integer >= 0 (smallest currency unit), "people": integer > 0}. Result: {"shares": [integer, one per person]}.
 
 /-!
 # Spec: `money#split` (trusted)

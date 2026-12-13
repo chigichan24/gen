@@ -93,7 +93,29 @@ pub fn run_function(code: &[u8], grants: &[String], args: &str) -> Result<String
     let at = (ARGS_AT - USER_WINDOW) as usize;
     window()[at..at + args.len()].copy_from_slice(args.as_bytes());
     let grants: Vec<&str> = grants.iter().map(String::as_str).collect();
-    match run_with(code, &grants, [ARGS_AT, args.len() as u64, OUT_AT, IO_SIZE]) {
+    result_of(run_with(code, &grants, [ARGS_AT, args.len() as u64, OUT_AT, IO_SIZE]))
+}
+
+/// Same as `run_proved` in kernel/src/cell.rs: integer arguments, no grants.
+pub fn run_proved(code: &[u8], args: &[i64]) -> Result<String, CellError> {
+    if args.len() as u64 * 8 > IO_SIZE {
+        return Err(CellError::BadOutput(String::from("too many arguments")));
+    }
+    // SAFETY: single thread.
+    unsafe {
+        if RUNNING {
+            return Err(CellError::Busy);
+        }
+    }
+    let at = (ARGS_AT - USER_WINDOW) as usize;
+    for (i, value) in args.iter().enumerate() {
+        window()[at + 8 * i..at + 8 * i + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    result_of(run_with(code, &[], [ARGS_AT, args.len() as u64, OUT_AT, IO_SIZE]))
+}
+
+fn result_of(outcome: Outcome) -> Result<String, CellError> {
+    match outcome {
         Outcome::Exited(len) if len <= IO_SIZE => {
             let at = (OUT_AT - USER_WINDOW) as usize;
             let out = &window()[at..at + len as usize];

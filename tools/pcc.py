@@ -66,11 +66,21 @@ def specs():
         with open(os.path.join(SPECS, name)) as f:
             source = f.read()
         m = re.search(r"^-- function: (\S+)$", source, re.M)
+        d = re.search(r"^-- description: (.*)$", source, re.M)
         ns = re.search(r"^namespace (\S+)$", source, re.M)
         if m and ns:
             module = "Gen.Specs." + name[:-5]
-            found[m.group(1)] = (module, ns.group(1) + ".spec", source)
+            found[m.group(1)] = (module, ns.group(1) + ".spec", source, d.group(1) if d else "")
     return found
+
+
+def available():
+    """Can this host check proofs? Without Lean, Functions get ordinary Cells."""
+    return bool(shutil.which("lean") or os.environ.get("GEN_LEAN"))
+
+
+def descriptions():
+    return [{"id": fid, "description": entry[3]} for fid, entry in specs().items()] if available() else []
 
 
 def language_source():
@@ -82,9 +92,9 @@ def language_source():
 
 def spec_for(function_id):
     entry = specs().get(function_id)
-    if entry is None:
+    if entry is None or not available():
         return None
-    module, constant, source = entry
+    module, constant, source, _ = entry
     return {"spec": source, "language": language_source(), "theorem": f"theorem cell_correct : {constant} cell"}
 
 
@@ -121,7 +131,7 @@ def check(function_id, program, proof, test_args):
     entry = specs().get(function_id)
     if entry is None:
         raise Rejected(f"{function_id} has no spec")
-    module, constant, _ = entry
+    module, constant, _, _ = entry
     screen(program, "the program")
     screen(proof, "the proof")
     if not re.search(r"\btheorem\s+cell_correct\b", proof):
@@ -455,14 +465,23 @@ def compile_program(prog):
 # --------------------------------------------------------------- the bridge
 
 def prove(function_id, program, proof, test_args):
-    """Everything the kernel needs: assembly, params and the expected result."""
+    """Everything the kernel needs: assembly, params and the expected result.
+    `test_args` may be JSON text; only its integer fields are used."""
+    if isinstance(test_args, str):
+        try:
+            test_args = json.loads(test_args)
+        except ValueError:
+            test_args = {}
+    if isinstance(test_args, dict):
+        test_args = {k: v for k, v in test_args.items()
+                     if isinstance(v, int) and not isinstance(v, bool) and I64_MIN <= v <= I64_MAX}
     prog, expected = check(function_id, program, proof, test_args)
     return {"asm": compile_program(prog), "params": prog["params"], "expected": expected}
 
 
 def main(argv):
     if len(argv) >= 1 and argv[0] == "specs":
-        for fid, (module, constant, _) in specs().items():
+        for fid, (module, constant, _, _) in specs().items():
             print(f"{fid}: {constant} ({module})")
         return 0
     if len(argv) == 5 and argv[0] == "check":

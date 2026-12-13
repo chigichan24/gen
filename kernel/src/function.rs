@@ -49,6 +49,22 @@ pub enum Implementation {
     Device(DeviceFn),
     /// Generated: native code run as a Cell with its own grants.
     Cell { code: Vec<u8>, grants: Vec<String> },
+    /// Generated with a Lean proof that it meets its Function's spec, and
+    /// compiled from the proved program (docs/verification.md). It takes
+    /// integer arguments by name and calls no other Function.
+    ProvedCell { code: Vec<u8>, params: Vec<String> },
+}
+
+/// Decode a proved Cell's arguments, in `params` order. Each must be a
+/// 64-bit integer: that is what the proof is about.
+pub fn proved_args(params: &[String], args: &str) -> Result<Vec<i64>, Error> {
+    let value: serde_json::Value =
+        serde_json::from_str(args).map_err(|_| Error::InvalidArgument("arguments are not a JSON object"))?;
+    params
+        .iter()
+        .map(|p| value.get(p).and_then(serde_json::Value::as_i64))
+        .collect::<Option<Vec<i64>>>()
+        .ok_or(Error::InvalidArgument("every parameter must be a 64-bit integer"))
 }
 
 pub struct Function {
@@ -92,7 +108,7 @@ impl Registry {
         let mut cells: Vec<(u64, String)> = self
             .functions
             .iter()
-            .filter(|f| matches!(f.implementation, Implementation::Cell { .. }))
+            .filter(|f| matches!(f.implementation, Implementation::Cell { .. } | Implementation::ProvedCell { .. }))
             .map(|f| (f.last_used, f.id.clone()))
             .collect();
         if cells.len() <= keep {
@@ -123,6 +139,10 @@ impl Registry {
             Implementation::Device(f) => f(args),
             Implementation::Cell { code, grants } => crate::cell::run_function(code, grants, args)
                 .map_err(|e| Error::Cell(alloc::format!("{e}"))),
+            Implementation::ProvedCell { code, params } => {
+                let args = proved_args(params, args)?;
+                crate::cell::run_proved(code, &args).map_err(|e| Error::Cell(alloc::format!("{e}")))
+            }
         }
     }
 }

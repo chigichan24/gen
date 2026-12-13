@@ -14,11 +14,13 @@ use serde_json::{json, Value};
 
 use crate::a2ui::Renderer;
 use crate::function::{self, registry, Function, Implementation, Type};
-use crate::model::{Message, ModelBackend, Toolchain};
+use crate::model::{Message, ModelBackend, Spec, Toolchain};
 
 const MAX_HISTORY: usize = 16;
 const MAX_FUNCTION_ROUNDS: usize = 3;
 const MAX_CELL_ATTEMPTS: usize = 3;
+/// Proofs usually need a few rounds of Lean's feedback.
+const MAX_PROOF_ATTEMPTS: usize = 6;
 pub const SCREEN_WIDTH: u32 = 360;
 pub const SCREEN_HEIGHT: u32 = 720;
 
@@ -33,11 +35,13 @@ pub struct Generator {
     backend: Box<dyn ModelBackend>,
     toolchain: Box<dyn Toolchain>,
     history: Vec<Message>,
+    /// Functions with a spec (id, description), asked for once.
+    specs: Option<Vec<(String, String)>>,
 }
 
 impl Generator {
     pub fn new(backend: Box<dyn ModelBackend>, toolchain: Box<dyn Toolchain>) -> Self {
-        Generator { backend, toolchain, history: Vec::new() }
+        Generator { backend, toolchain, history: Vec::new(), specs: None }
     }
 
     pub fn handle(&mut self, intent: Intent, renderer: &mut Renderer) -> Result<(), String> {
@@ -48,8 +52,11 @@ impl Generator {
         self.push("user", content);
 
         let mut redrawn = false;
+        if self.specs.is_none() {
+            self.specs = Some(self.toolchain.specs());
+        }
         for _ in 0..=MAX_FUNCTION_ROUNDS + 1 {
-            let reply = self.backend.complete(&system_prompt(), &self.history)?;
+            let reply = self.backend.complete(&system_prompt(self.specs.as_deref().unwrap_or(&[])), &self.history)?;
             self.push("assistant", reply.clone());
             let calls = apply_reply(&reply, renderer);
             if calls.is_empty() {
@@ -156,6 +163,9 @@ impl Generator {
     /// Ask the model for a Cell implementing `id`, assemble it, test it with
     /// `args`, and register it. Failures go back to the model for repair.
     fn generate_cell(&mut self, id: &str, args: &str) -> Result<(), String> {
+        if let Some(spec) = self.toolchain.spec(id) {
+            return self.generate_proved_cell(id, args, &spec);
+        }
         let mut conversation = alloc::vec![Message {
             role: "user",
             content: format!(
@@ -204,6 +214,121 @@ impl Generator {
     }
 }
 
+impl Generator {
+    /// A Function with a spec gets only a Cell whose program Lean has
+    /// proved to meet it. Lean's messages go back to the model for repair.
+    fn generate_proved_cell(&mut self, id: &str, args: &str, spec: &Spec) -> Result<(), String> {
+        crate::println!("gen: {id} has a spec, so its Cell must come with a proof");
+        let mut conversation = alloc::vec![Message {
+            role: "user",
+            content: format!(
+                "Write a proof-carrying Cell implementing the Function `{id}`. It will first be called with arguments {args}."
+            ),
+        }];
+        for attempt in 1..=MAX_PROOF_ATTEMPTS {
+            let reply = self.backend.complete(&proved_cell_system_prompt(spec), &conversation)?;
+            conversation.push(Message { role: "assistant", content: reply.clone() });
+            let feedback = match self.try_proved_cell(id, args, &reply) {
+                Ok(()) => return Ok(()),
+                Err(feedback) => feedback,
+            };
+            // Log Lean's first error, not the whole message.
+            let first = feedback.lines().find(|l| l.contains("error")).unwrap_or(feedback.lines().next().unwrap_or(""));
+            crate::println!("gen: proof attempt {attempt} for {id} rejected: {first}");
+            conversation.push(Message { role: "user", content: format!("That Cell was rejected: {feedback}\nFix it and answer again.") });
+        }
+        Err(String::from("no proved Cell after several attempts"))
+    }
+
+    fn try_proved_cell(&mut self, id: &str, args: &str, reply: &str) -> Result<(), String> {
+        let cell = reply
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .find_map(|v| v.get("cell").cloned())
+            .ok_or("no line with a \"cell\" object")?;
+        let program = cell["program"].as_str().ok_or("cell.program is missing")?;
+        let proof = cell["proof"].as_str().ok_or("cell.proof is missing")?;
+        let proved = self.toolchain.prove(id, program, proof, args)?;
+        crate::println!("gen: Lean accepted the proof for {id}; compiled to {} bytes", proved.code.len());
+        // Lean checked the program; this run checks the compiler.
+        match function::proved_args(&proved.params, args) {
+            Ok(values) => {
+                let out = crate::cell::run_proved(&proved.code, &values).map_err(|e| format!("test run {e}"))?;
+                if out != proved.expected {
+                    return Err(format!(
+                        "the compiled Cell returned {out} for {args}, but Lean evaluates the program to {}. The compiler stops a Cell whose 64-bit arithmetic would overflow; avoid large intermediate values",
+                        proved.expected
+                    ));
+                }
+                crate::println!("gen: proved Cell for {id} passed its test run: {out} (Lean agrees)");
+            }
+            Err(_) => crate::println!("gen: {args} does not match the parameters of {id}; no test run"),
+        }
+        registry().register(Function {
+            id: String::from(id),
+            instructions: String::from(cell["instructions"].as_str().unwrap_or("Generated on demand, with a proof.")),
+            params: Vec::new(),
+            returns: Type::Object,
+            enabled: true,
+            implementation: Implementation::ProvedCell { code: proved.code, params: proved.params },
+            uses: 0,
+            last_used: registry().clock,
+        });
+        Ok(())
+    }
+}
+
+fn proved_cell_system_prompt(spec: &Spec) -> String {
+    format!(
+        r##"You write proof-carrying Cells for gen, an operating system that generates
+its own capabilities. A proof-carrying Cell is a program in gen's Cell
+language plus a Lean 4 proof that the program meets the Function's spec.
+gen checks the proof with Lean 4.36 (the core library only: no Mathlib, but
+tactics such as simp, omega, decide, induction, cases and split work) and
+compiles the program to native code. A Cell without a valid proof never runs.
+
+The Cell language (already imported; you are inside `open Gen`):
+```lean
+{language}
+```
+
+The spec your program must meet:
+```lean
+{spec}
+```
+
+Your answer is checked as this Lean file:
+```lean
+import Gen
+
+namespace Cell
+open Gen
+
+def cell : Gen.Program :=
+<program>
+
+<proof>
+
+end Cell
+```
+"program" is a Lean term of type `Gen.Program`. "proof" may declare helper
+lemmas (theorem or def) and must declare
+  {theorem} := ...
+Not allowed anywhere: sorry, admit, axiom, native_decide, `#` commands,
+attributes (@[...]), set_option, macros, notation, syntax, namespace,
+section and end. If Lean rejects the Cell you get its messages back.
+
+Answer with exactly one line of JSON and nothing else (Lean source as JSON
+strings, newlines as 
+):
+{{"cell":{{"instructions":"what it does and its result shape","program":"...","proof":"..."}}}}
+"##,
+        language = spec.language,
+        spec = spec.spec,
+        theorem = spec.theorem,
+    )
+}
+
 /// `package#name`, with letters, digits and underscores on both sides.
 fn is_function_id(id: &str) -> bool {
     let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -244,10 +369,13 @@ Answer with exactly one line of JSON and nothing else:
     )
 }
 
-fn system_prompt() -> String {
+fn system_prompt(specs: &[(String, String)]) -> String {
     let mut functions = String::new();
     for f in registry().iter().filter(|f| f.enabled) {
         functions.push_str(&format!("- {}: {}\n", f.id, f.instructions));
+    }
+    for (id, description) in specs.iter().filter(|(id, _)| registry().get(id).is_none()) {
+        functions.push_str(&format!("- {id}: {description} (generated with a proof on first use)\n"));
     }
     format!(
         r##"You are the Generator inside gen, a mobile operating system with no apps.

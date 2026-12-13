@@ -200,6 +200,11 @@ pub extern "C" fn gen_inspect() -> usize {
                 "lastUsed": f.last_used, "grants": grants, "bytes": code.len(),
                 "code": code.iter().map(|b| alloc::format!("{b:02x}")).collect::<String>(),
             }),
+            function::Implementation::ProvedCell { code, params } => json!({
+                "id": f.id, "kind": "proved-cell", "instructions": f.instructions, "uses": f.uses,
+                "lastUsed": f.last_used, "params": params, "bytes": code.len(),
+                "code": code.iter().map(|b| alloc::format!("{b:02x}")).collect::<String>(),
+            }),
         })
         .collect();
     let d = device();

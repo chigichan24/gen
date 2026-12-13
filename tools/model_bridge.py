@@ -30,6 +30,11 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pcc  # noqa: E402  proof-carrying Cells
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 CATALOG = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
 
 
@@ -133,13 +138,43 @@ def fake_cell(messages):
     }})
 
 
+def fake_proved_cell(messages):
+    """A proof-carrying Cell for money#split. The first program forgets the
+    remainder, so Lean rejects the proof; the second is proof-checked."""
+    example = os.path.join(ROOT, "proofs", "examples", "money_split")
+    with open(os.path.join(example, "program.lean")) as f:
+        program = f.read()
+    with open(os.path.join(example, "proof.lean")) as f:
+        proof = f.read()
+    if len(messages) == 1:
+        program = '{ params := ["total", "people"], fields := [("shares", .list (.arg 1) (.div (.arg 0) (.arg 1)))] }'
+    return json.dumps({"cell": {
+        "instructions": "Splits total between people. Result: {\"shares\": [integer]}.",
+        "program": program, "proof": proof}})
+
+
 def fake_complete(system, messages):
+    if system.startswith("You write proof-carrying Cells"):
+        return fake_proved_cell(messages)
     if system.startswith("You write Cells"):
         return fake_cell(messages)
     last = messages[-1]["content"]
 
     if last.startswith("Function results:"):
         results = json.loads(last[len("Function results:"):])
+        split = next((r for r in results if r.get("id") == "money#split"), None)
+        if split is not None:
+            shares = split.get("result", {}).get("shares")
+            return surface([
+                {"id": "root", "component": "Column", "children": ["title", "card", "note", "back"]},
+                {"id": "title", "component": "Text", "text": "# Split 1000"},
+                {"id": "card", "component": "Card", "child": "value"},
+                {"id": "value", "component": "Text",
+                 "text": " / ".join(map(str, shares)) if shares else json.dumps(split)},
+                {"id": "note", "component": "Text", "variant": "caption",
+                 "text": "money#split was generated with a Lean proof that the shares add up and differ by at most 1."},
+                *back_button(),
+            ])
         dice = next((r for r in results if r.get("id") == "dice#roll"), None)
         if dice is not None:
             value = dice.get("result", {}).get("value", "?")
@@ -185,6 +220,8 @@ def fake_complete(system, messages):
     lowered = text.lower()
     if "han" in lowered or "漢字" in text:
         return han_unification()
+    if "split" in lowered:
+        return json.dumps({"callFunction": {"id": "money#split", "args": {"total": 1000, "people": 3}}})
     if "dice" in lowered or "die" in lowered or "roll" in lowered:
         return json.dumps({"callFunction": {"id": "dice#roll", "args": {}}})
     if "time" in lowered:
@@ -307,6 +344,14 @@ def serve(conn, complete):
                 if req["type"] == "assemble":
                     code = assemble(req["source"])
                     reply = {"type": "assembled", "id": req["id"], "code": code.hex()}
+                elif req["type"] == "specs":
+                    reply = {"type": "specs", "id": req["id"], "specs": pcc.descriptions()}
+                elif req["type"] == "spec":
+                    reply = {"type": "spec", "id": req["id"], "spec": pcc.spec_for(req["function"])}
+                elif req["type"] == "prove":
+                    proved = pcc.prove(req["function"], req["program"], req["proof"], req.get("args", "{}"))
+                    reply = {"type": "proved", "id": req["id"], "code": assemble(proved["asm"]).hex(),
+                             "params": proved["params"], "expected": proved["expected"]}
                 else:
                     text = complete(req["system"], req["messages"])
                     reply = {"type": "completion", "id": req["id"], "text": text}

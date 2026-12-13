@@ -168,7 +168,31 @@ pub fn run_function(code: &[u8], grants: &[String], args: &str) -> Result<String
         core::ptr::copy_nonoverlapping(args.as_ptr(), ARGS_AT as *mut u8, args.len());
     }
     let grants: Vec<&str> = grants.iter().map(String::as_str).collect();
-    match run_with(code, &grants, [ARGS_AT, args.len() as u64, OUT_AT, IO_SIZE]) {
+    result_of(run_with(code, &grants, [ARGS_AT, args.len() as u64, OUT_AT, IO_SIZE]))
+}
+
+/// Run a proof-carrying Cell (compiled by `tools/pcc.py`). It starts with
+/// x0 = its integer arguments (i64, in parameter order), x1 = how many,
+/// x2 = result buffer, x3 = its size, and has no grants.
+pub fn run_proved(code: &[u8], args: &[i64]) -> Result<String, CellError> {
+    if args.len() as u64 * 8 > IO_SIZE {
+        return Err(CellError::BadOutput(String::from("too many arguments")));
+    }
+    // SAFETY: the user window is mapped and no Cell is running.
+    unsafe {
+        if RUNNING {
+            return Err(CellError::Busy);
+        }
+        for (i, value) in args.iter().enumerate() {
+            (ARGS_AT as *mut i64).add(i).write(*value);
+        }
+    }
+    result_of(run_with(code, &[], [ARGS_AT, args.len() as u64, OUT_AT, IO_SIZE]))
+}
+
+/// A Function Cell exits with the length of the JSON it wrote.
+fn result_of(outcome: Outcome) -> Result<String, CellError> {
+    match outcome {
         Outcome::Exited(len) if len <= IO_SIZE => {
             // SAFETY: the Cell has finished; the buffer is in the user window.
             let out = unsafe { core::slice::from_raw_parts(OUT_AT as *const u8, len as usize) };

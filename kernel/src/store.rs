@@ -68,17 +68,21 @@ impl Store {
             let (Some(id), Some(code)) = (f["id"].as_str(), f["code"].as_str().and_then(from_hex)) else {
                 continue;
             };
-            let grants = f["grants"]
-                .as_array()
-                .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
-                .unwrap_or_default();
+            let strings = |key: &str| -> Vec<String> {
+                f[key].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
+            };
+            let implementation = if f.get("params").is_some() {
+                Implementation::ProvedCell { code, params: strings("params") }
+            } else {
+                Implementation::Cell { code, grants: strings("grants") }
+            };
             registry.register(Function {
                 id: String::from(id),
                 instructions: String::from(f["instructions"].as_str().unwrap_or("")),
                 params: Vec::new(),
                 returns: Type::Object,
                 enabled: true,
-                implementation: Implementation::Cell { code, grants },
+                implementation,
                 uses: f["uses"].as_u64().unwrap_or(0),
                 last_used: f["lastUsed"].as_u64().unwrap_or(0),
             });
@@ -118,6 +122,14 @@ impl Store {
                     "id": f.id,
                     "instructions": f.instructions,
                     "grants": grants,
+                    "code": to_hex(code),
+                    "uses": f.uses,
+                    "lastUsed": f.last_used,
+                })),
+                Implementation::ProvedCell { code, params } => Some(json!({
+                    "id": f.id,
+                    "instructions": f.instructions,
+                    "params": params,
                     "code": to_hex(code),
                     "uses": f.uses,
                     "lastUsed": f.last_used,

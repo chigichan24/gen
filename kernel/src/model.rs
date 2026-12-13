@@ -31,6 +31,43 @@ pub trait ModelBackend {
 pub trait Toolchain {
     /// Assemble position-independent AArch64 source into raw machine code.
     fn assemble(&mut self, source: &str) -> Result<Vec<u8>, String>;
+
+    /// The spec of a Function that must be generated with a proof
+    /// (docs/verification.md), or `None` for an ordinary Cell.
+    fn spec(&mut self, _id: &str) -> Option<Spec> {
+        None
+    }
+
+    /// Functions that have a spec, with a one-line description each, so the
+    /// Generator can call them with the right arguments before they exist.
+    fn specs(&mut self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Check a model's program and proof against `id`'s spec and compile
+    /// the program. `args` are the arguments of the call being tested.
+    fn prove(&mut self, _id: &str, _program: &str, _proof: &str, _args: &str) -> Result<Proved, String> {
+        Err(String::from("this toolchain has no proof checker"))
+    }
+}
+
+/// What the model must prove, in Lean.
+pub struct Spec {
+    /// The Lean source of the spec.
+    pub spec: String,
+    /// The Lean source of the Cell language (`Gen.Cell`).
+    pub language: String,
+    /// The theorem the proof must state, such as
+    /// `theorem cell_correct : Gen.Specs.MoneySplit.spec cell`.
+    pub theorem: String,
+}
+
+/// A program whose proof Lean accepted, compiled.
+pub struct Proved {
+    pub code: Vec<u8>,
+    pub params: Vec<String>,
+    /// Lean's result for the test arguments: the Cell must write exactly this.
+    pub expected: String,
 }
 
 /// Request/response over virtio-console, one JSON line each way.
@@ -86,10 +123,49 @@ pub struct HostToolchain(pub Rc<RefCell<HostLink>>);
 impl Toolchain for HostToolchain {
     fn assemble(&mut self, source: &str) -> Result<Vec<u8>, String> {
         let reply = self.0.borrow_mut().request(json!({ "type": "assemble", "source": source }))?;
-        let hex = reply["code"].as_str().ok_or("no code in reply")?;
-        (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(hex.get(i..i + 2).unwrap_or("zz"), 16).map_err(|_| String::from("bad hex")))
+        from_hex(reply["code"].as_str().ok_or("no code in reply")?)
+    }
+
+    fn spec(&mut self, id: &str) -> Option<Spec> {
+        let reply = self.0.borrow_mut().request(json!({ "type": "spec", "function": id })).ok()?;
+        let spec = reply.get("spec").filter(|s| !s.is_null())?;
+        let text = |key: &str| String::from(spec[key].as_str().unwrap_or(""));
+        Some(Spec { spec: text("spec"), language: text("language"), theorem: text("theorem") })
+    }
+
+    fn specs(&mut self) -> Vec<(String, String)> {
+        let Ok(reply) = self.0.borrow_mut().request(json!({ "type": "specs" })) else {
+            return Vec::new();
+        };
+        reply["specs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| Some((String::from(s["id"].as_str()?), String::from(s["description"].as_str()?))))
             .collect()
     }
+
+    fn prove(&mut self, id: &str, program: &str, proof: &str, args: &str) -> Result<Proved, String> {
+        let reply = self.0.borrow_mut().request(json!({
+            "type": "prove", "function": id, "program": program, "proof": proof, "args": args,
+        }))?;
+        Ok(Proved {
+            code: from_hex(reply["code"].as_str().ok_or("no code in reply")?)?,
+            params: reply["params"]
+                .as_array()
+                .ok_or("no params in reply")?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+            expected: String::from(reply["expected"].as_str().ok_or("no expected result in reply")?),
+        })
+    }
+}
+
+fn from_hex(hex: &str) -> Result<Vec<u8>, String> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2).unwrap_or("zz"), 16).map_err(|_| String::from("bad hex")))
+        .collect()
 }
