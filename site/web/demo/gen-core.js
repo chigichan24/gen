@@ -64,7 +64,9 @@ export async function loadGen(wasmBytes, { complete, assemble, onLog, onEvent, o
 
   const output = () => str(ex.gen_output_ptr(), ex.gen_output_len());
   return {
-    boot(disk) {
+    /** Font files in the order ja, zh-Hans, zh-Hant, ko (before boot). */
+    boot(disk, fonts) {
+      fonts.forEach((bytes, i) => ex.gen_set_font(i, pass(bytes), bytes.length));
       if (disk && disk.length) ex.gen_set_disk(pass(disk), disk.length);
       else ex.gen_set_disk(0, 0);
       ex.gen_boot();

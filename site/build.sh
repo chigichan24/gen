@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 cargo build --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
 cp wasm/target/wasm32-unknown-unknown/release/gen_web.wasm web/demo/gen.wasm
 python3 tools/build_cells.py
+python3 tools/subset_fonts.py
 node test/smoke.mjs > /dev/null && echo "smoke test passed"
 rm -rf ../docs/demo
 cp -r web/demo ../docs/demo

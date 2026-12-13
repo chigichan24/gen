@@ -12,7 +12,9 @@ path = "src/lib.rs"
 
 [dependencies]
 # Same crates and versions as the kernel (kernel/Cargo.toml).
-font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
+ab_glyph_rasterizer = { version = "0.1", default-features = false, features = ["libm"] }
+libm = "0.2"
+ttf-parser = { version = "0.25", default-features = false, features = ["no-std-float"] }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
@@ -21,3 +23,10 @@ opt-level = "s"
 lto = true
 panic = "abort"
 codegen-units = 1
+
+[features]
+# Kernel sources mention it; the demo never builds the conformance harness.
+conformance = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

@@ -19,20 +19,17 @@ use alloc::vec::Vec;
 use serde_json::json;
 
 use crate::function::{self, registry};
-use crate::mmu::{USER_WINDOW, USER_WINDOW_SIZE};
+use crate::isolation::{self, CallStep, ARGS_AT, CODE_MAX, IO_SIZE, OUT_AT, STACK_TOP, USER_WINDOW, USER_WINDOW_SIZE};
 
 pub mod sys {
-    pub const EXIT: u64 = 0;
-    pub const LOG: u64 = 1;
-    pub const CALL: u64 = 2;
+    pub const EXIT: u64 = crate::isolation::SYS_EXIT;
+    pub const LOG: u64 = crate::isolation::SYS_LOG;
+    pub const CALL: u64 = crate::isolation::SYS_CALL;
 }
 
-pub const ERR_BAD_BUFFER: u64 = u64::MAX;
-pub const ERR_NO_SUCH_CALL: u64 = u64::MAX - 1;
-pub const ERR_NOT_GRANTED: u64 = u64::MAX - 2;
-pub const ERR_NOT_FOUND: u64 = u64::MAX - 3;
-pub const ERR_BAD_ARGUMENT: u64 = u64::MAX - 4;
-pub const ERR_OUT_TOO_SMALL: u64 = u64::MAX - 5;
+pub use crate::isolation::{
+    ERR_BAD_ARGUMENT, ERR_BAD_BUFFER, ERR_NOT_FOUND, ERR_NOT_GRANTED, ERR_NO_SUCH_CALL, ERR_OUT_TOO_SMALL,
+};
 
 /// The kernel has no time limit yet; a browser tab needs one.
 const STEP_LIMIT: u64 = 20_000_000;
@@ -59,11 +56,8 @@ impl core::fmt::Display for Outcome {
     }
 }
 
-const CODE_MAX: usize = 1024 * 1024;
-const ARGS_AT: u64 = USER_WINDOW + CODE_MAX as u64;
-const IO_SIZE: u64 = 64 * 1024;
-const OUT_AT: u64 = ARGS_AT + IO_SIZE;
-const STACK_TOP: u64 = USER_WINDOW + USER_WINDOW_SIZE;
+// The window layout (CODE_MAX, ARGS_AT, OUT_AT, STACK_TOP) and the checks
+// below come from kernel/src/isolation.rs, the file Kani model-checks.
 
 static mut RUNNING: bool = false;
 static mut GRANTS: Vec<String> = Vec::new();
@@ -132,7 +126,7 @@ impl core::fmt::Display for CellError {
 }
 
 fn run_with(code: &[u8], grants: &[&str], args: [u64; 4]) -> Outcome {
-    assert!(code.len() <= CODE_MAX, "Cell too large");
+    assert!(code.len() as u64 <= CODE_MAX, "Cell too large");
     window()[..code.len()].copy_from_slice(code);
     // SAFETY: single thread; a nested run is refused with Busy above.
     unsafe {
@@ -162,9 +156,7 @@ fn run_with(code: &[u8], grants: &[&str], args: [u64; 4]) -> Outcome {
 }
 
 fn user_bytes(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
-    let inside = ptr >= USER_WINDOW
-        && len <= USER_WINDOW_SIZE
-        && ptr.checked_add(len).is_some_and(|end| end <= USER_WINDOW + USER_WINDOW_SIZE);
+    let inside = isolation::user_range_ok(ptr, len);
     let at = ptr.wrapping_sub(USER_WINDOW) as usize;
     inside.then(|| &mut window()[at..at + len as usize])
 }
@@ -213,26 +205,29 @@ fn log(ptr: u64, len: u64) -> u64 {
 }
 
 fn call(id_ptr: u64, id_len: u64, args_ptr: u64, args_len: u64, out_ptr: u64, out_cap: u64) -> u64 {
-    let (Some(id), Some(args), Some(_)) = (
-        user_str(id_ptr, id_len),
-        user_str(args_ptr, args_len),
-        user_bytes(out_ptr, out_cap),
-    ) else {
+    let id = user_str(id_ptr, id_len).map(String::from);
+    let args = user_str(args_ptr, args_len).map(String::from);
+    let buffers_ok = args.is_some() && user_bytes(out_ptr, out_cap).is_some();
+    // SAFETY: single thread; GRANTS is written only before the Cell starts.
+    let grants = unsafe { &*(&raw const GRANTS) };
+    // The same permission decision as the kernel: isolation::call_decision.
+    match isolation::call_decision(id.as_deref(), buffers_ok, grants, None, out_cap) {
+        CallStep::Invoke => {}
+        CallStep::Return(value) => return value,
+    }
+    let (Some(id), Some(args)) = (id, args) else {
         return ERR_BAD_BUFFER;
     };
-    let (id, args) = (String::from(id), String::from(args));
-    // SAFETY: single thread.
-    let granted = unsafe { GRANTS.iter().any(|g| *g == id) };
-    if !granted {
-        return ERR_NOT_GRANTED;
-    }
     match registry().call(&id, &args) {
-        Ok(result) if result.len() as u64 <= out_cap => {
-            let out = user_bytes(out_ptr, out_cap).unwrap();
-            out[..result.len()].copy_from_slice(result.as_bytes());
-            result.len() as u64
-        }
-        Ok(_) => ERR_OUT_TOO_SMALL,
+        Ok(result) => match isolation::call_decision(Some(&id), true, grants, Some(result.len() as u64), out_cap) {
+            CallStep::Return(len) if len <= out_cap => {
+                let out = user_bytes(out_ptr, out_cap).unwrap();
+                out[..result.len()].copy_from_slice(result.as_bytes());
+                len
+            }
+            CallStep::Return(err) => err,
+            CallStep::Invoke => ERR_BAD_ARGUMENT,
+        },
         Err(function::Error::NotFound) => ERR_NOT_FOUND,
         Err(function::Error::InvalidArgument(why)) => {
             crate::println!("gen: {id} rejected its arguments: {why}");
@@ -372,7 +367,7 @@ impl Cpu {
     }
 
     fn load(&self, addr: u64, size: u64) -> Result<u64, Outcome> {
-        let in_window = addr >= USER_WINDOW && addr.checked_add(size).is_some_and(|e| e <= USER_WINDOW + USER_WINDOW_SIZE);
+        let in_window = isolation::user_range_ok(addr, size);
         if !in_window {
             return Err(self.fault(EC_DATA_ABORT, addr));
         }
@@ -386,7 +381,7 @@ impl Cpu {
     }
 
     fn store(&self, addr: u64, size: u64, value: u64) -> Step {
-        let in_window = addr >= USER_WINDOW && addr.checked_add(size).is_some_and(|e| e <= USER_WINDOW + USER_WINDOW_SIZE);
+        let in_window = isolation::user_range_ok(addr, size);
         if !in_window {
             return Err(self.fault(EC_DATA_ABORT, addr));
         }

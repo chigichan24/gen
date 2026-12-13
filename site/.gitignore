@@ -1,3 +1,4 @@
 wasm/target/
 web/demo/gen.wasm
 web/demo/cells.json
+web/demo/fonts/

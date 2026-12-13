@@ -7,6 +7,7 @@ import { makeFakeModel } from "../web/demo/fake-model.js";
 const dir = new URL("../web/demo/", import.meta.url);
 const cells = JSON.parse(readFileSync(new URL("cells.json", dir)));
 const wasm = readFileSync(new URL("gen.wasm", dir));
+const fonts = ["ja", "zh-Hans", "zh-Hant", "ko"].map((l) => readFileSync(new URL(`fonts/${l}.ttf`, dir)));
 const log = [];
 let disk = null;
 const make = () => loadGen(wasm, {
@@ -23,9 +24,9 @@ const make = () => loadGen(wasm, {
 const fail = (m) => { console.error("FAIL:", m); process.exit(1); };
 
 let gen = await make();
-gen.boot(null);
+gen.boot(null, fonts);
 gen.frame();
-for (const [x, y] of [[180, 264], [180, 136], [180, 136]]) {
+for (const [x, y] of [[180, 204], [180, 136], [180, 136]]) {
   const a = gen.tap(x, y);
   if (!a) fail(`no button at ${x},${y}`);
   gen.intent("action", a);
@@ -45,7 +46,7 @@ for (const want of ["cell: hello from EL0", "gen: -> exited with 7", "cell: the 
 // Reboot with the same disk: Cells and screen come back.
 log.length = 0;
 gen = await make();
-gen.boot(disk);
+gen.boot(disk, fonts);
 if (!log.includes("gen: store: loaded 2 generated Cells")) fail("store did not keep Cells");
 gen.frame();
 gen.intent("text", "roll a die");

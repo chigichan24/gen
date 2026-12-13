@@ -36,21 +36,26 @@ mod device_functions;
 mod function;
 #[path = "../../../kernel/src/generator.rs"]
 mod generator;
+/// `kernel/src/font.rs` with downloaded instead of embedded fonts (build.rs).
+mod font {
+    include!(concat!(env!("OUT_DIR"), "/font.rs"));
+}
 #[path = "../../../kernel/src/gfx.rs"]
 mod gfx;
+#[path = "../../../kernel/src/isolation.rs"]
+mod isolation;
 #[path = "../../../kernel/src/store.rs"]
 mod store;
 
 // ---- stand-ins for hardware ----
 mod blk;
 mod cell;
+mod fontdata;
 mod model;
 mod web;
 
 pub mod mmu {
-    //! Same user window as `kernel/src/mmu.rs` on QEMU `virt`.
-    pub const USER_WINDOW: u64 = 0x47e0_0000;
-    pub const USER_WINDOW_SIZE: u64 = 2 * 1024 * 1024;
+    pub use crate::isolation::{USER_WINDOW, USER_WINDOW_SIZE};
 }
 
 pub mod timer {
@@ -144,7 +149,8 @@ fn draw(busy: bool) {
         // Same as draw_busy in kernel/src/shell.rs.
         let (width, height) = (SCREEN_WIDTH, SCREEN_HEIGHT);
         canvas.fill(0, height - 40, width, 40, 0x1f1f1f);
-        canvas.text(16, height - 28, "Generating...", 2, 0xffffff, width - 16);
+        let style = gfx::Style { px: 16, lang: font::Lang::DEFAULT };
+        canvas.text(16, height - 30, "Generating...", style, 0xffffff, width - 16);
     }
 }
 
