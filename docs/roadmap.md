@@ -37,6 +37,11 @@ tools/qemu.py --model fake --tap 180,264 --tap 180,136 --tap 180,136 --screensho
 # Claude (needs `pip install anthropic` and `ant auth login` or ANTHROPIC_API_KEY).
 # Type intents on the serial console and press Enter.
 tools/qemu.py --model anthropic --interactive
+
+# Be the model yourself: each request lands in tmp/manual/request-NNN.json and
+# waits for tmp/manual/response-NNN.txt. Drive the device by appending
+# commands (type, tap X,Y, screenshot PATH, sleep S, quit) to tmp/ctl.
+tools/qemu.py --model manual --control tmp/ctl --disk tmp/gen.img
 ```
 
 | Home (static) | After "Count my taps" and two taps | After typing "roll a die" |
