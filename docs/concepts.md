@@ -91,9 +91,10 @@ crashes is reported back to the Generator with the fault details, so the
 Generator can fix it and try again, as [Zero-App OS](https://wirelesswire.jp/2026/12/95023/)
 does.
 
-_Open:_ the Cell format. Native AArch64 code is fast and close to Zero-App
-OS; WebAssembly is portable and easier to verify. The first prototype will
-pick one.
+**Decided:** Cells are native AArch64 code. It is fast and needs no
+interpreter in the core, as in Zero-App OS. Safety therefore comes from the
+kernel alone: EL0 execution, a private address space, no access to memory it
+was not given, and only the Cell system calls.
 
 ### Generator
 
