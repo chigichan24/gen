@@ -129,7 +129,7 @@ extern "C" fn kmain() -> ! {
     #[cfg(feature = "conformance")]
     conformance::boot();
 
-    let gpu = gpu::Gpu::init(360, 720);
+    let gpu = gpu::Gpu::init(generator::SCREEN_WIDTH, generator::SCREEN_HEIGHT);
     let input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
     println!(
         "gen: display {}, touch {}",

@@ -19,6 +19,8 @@ use crate::model::{Message, ModelBackend, Toolchain};
 const MAX_HISTORY: usize = 16;
 const MAX_FUNCTION_ROUNDS: usize = 3;
 const MAX_CELL_ATTEMPTS: usize = 3;
+pub const SCREEN_WIDTH: u32 = 360;
+pub const SCREEN_HEIGHT: u32 = 720;
 
 pub enum Intent {
     /// Free text from the user.
@@ -45,12 +47,24 @@ impl Generator {
         };
         self.push("user", content);
 
-        for _ in 0..=MAX_FUNCTION_ROUNDS {
+        let mut redrawn = false;
+        for _ in 0..=MAX_FUNCTION_ROUNDS + 1 {
             let reply = self.backend.complete(&system_prompt(), &self.history)?;
             self.push("assistant", reply.clone());
             let calls = apply_reply(&reply, renderer);
             if calls.is_empty() {
-                return Ok(());
+                // A layout fault: the screen is taller than the display and
+                // there is no scrolling. Give the model one chance to redraw.
+                let height = renderer.content_height(SCREEN_WIDTH);
+                if height <= SCREEN_HEIGHT || redrawn {
+                    return Ok(());
+                }
+                crate::println!("gen: layout fault: screen is {height}px tall, asking for a shorter one");
+                redrawn = true;
+                self.push("user", format!(
+                    "Layout feedback: that screen is {height}px tall but the display shows only {SCREEN_HEIGHT}px and cannot scroll, so the bottom is cut off. Send a new createSurface that fits: shorter text, fewer components, or split it across screens with Buttons."
+                ));
+                continue;
             }
             let results: Vec<Value> = calls.iter().map(|c| self.call(c)).collect();
             self.push("user", format!("Function results: {}", Value::Array(results)));
@@ -255,8 +269,15 @@ digits and underscores. Supported components:
 Any string value may be {{"@path":"/a/b"}} to read the dataModel.
 Only a Button with an "event" action reports a tap back to you, as an A2UI
 action intent. CheckBox, TextField and every other component only display
-values; to let the user change something, give them a Button. Keep screens
-short: about 12 lines of body text fit. Plain ASCII text renders best.
+values; to let the user change something, give them a Button.
+
+The screen does not scroll, so everything must fit in 720px. Sizes, with
+the full 328px width: body text is about 20 characters per 20px line; a
+title ("# " or h1) about 13 characters per 28px line; caption about 40
+characters per 12px line. A Button is its label plus 24px; a Card adds
+24px; components are 10px apart. Budget about 650px. Prefer short labels
+and several small screens linked by Buttons over one long screen.
+Plain ASCII text renders best.
 
 Function calls: {{"callFunction":{{"id":"package#name","args":{{...}}}}}}
 If you call Functions, send only the calls; their results come back in the
