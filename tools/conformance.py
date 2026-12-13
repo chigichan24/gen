@@ -56,32 +56,207 @@ class Case:
         self.skip = skip      # a reason not to run it
 
 
-def a2ui_cases():
-    path = os.path.join(CONF, "upstream", "a2ui", "message_processor_v1_0.yaml")
-    cases = []
-    for case in yaml.safe_load(open(path)):
-        name = "a2ui/" + case["name"]
-        if case["action"] != "process_messages":
-            cases.append(Case(name, [], None, skip=f"action {case['action']} is not run yet"))
+BASIC_V1 = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+BASIC_V09 = "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"
+BASIC_V08 = "https://a2ui.org/specification/v0_8/basic_catalog.json"
+
+
+def canonical(version):
+    parts = str(version).lstrip("v").replace("_", ".").split(".")
+    return ".".join((parts + ["0"])[:2])
+
+
+def a2ui_catalogs(case):
+    """The catalogs a case runs with, built as the A2UI Python harness does
+    (python/a2ui_core/tests/conformance/catalogs.py, get_catalogs_for_test_case).
+    A catalog is sent as {catalogId, protocolVersion} plus either
+    "basic": "full" | "components" (the kernel's built-in Basic Catalog, with
+    or without its functions) or "doc" (an inline catalog)."""
+    single_spec = case.get("catalog") if isinstance(case.get("catalog"), dict) else {}
+    version = case.get("protocolVersion") or single_spec.get("protocolVersion") or next(
+        (c["protocolVersion"] for c in case.get("catalogs") or [] if c.get("protocolVersion")), None) or "v0.9"
+    v1 = canonical(version) == "1.0"
+
+    def basic(cid, ver="1.0", part="full"):
+        if canonical(ver) != "1.0":
+            return {"catalogId": cid, "protocolVersion": str(ver)}
+        return {"catalogId": cid, "protocolVersion": "1.0", "basic": part}
+
+    cur_basic_id = BASIC_V1 if v1 else BASIC_V09
+    base = {
+        BASIC_V1: basic(BASIC_V1),
+        BASIC_V09: basic(BASIC_V09, "v0.9"),
+        BASIC_V08: basic(BASIC_V08, "v0.8"),
+        "basic": basic("basic") if v1 else basic("basic", "v0.9"),
+        "standard": basic("standard", "v0.9"),
+        "v0.8:basic": basic("v0.8:basic", "v0.8"),
+        "v0.9:basic": basic("v0.9:basic", "v0.9"),
+        "v1.0:basic": basic("v1.0:basic"),
+    }
+    specified = {}
+    for item in case.get("catalogs") or []:
+        cid = item.get("catalogId")
+        if not cid:
             continue
-        if "messages" in case or "payload" in case:
-            steps = [{
-                "messages": case.get("messages") or [case["payload"]],
-                "expect": case.get("expect") or {},
-                "expectError": case.get("expectError"),
-            }]
+        ver = item.get("protocolVersion") or version
+        if item.get("components") or item.get("functions"):
+            doc = {k: item[k] for k in ("components", "functions", "$defs") if k in item}
+            specified[cid] = {"catalogId": cid, "protocolVersion": str(ver), "doc": doc}
         else:
-            steps = []
-            for i, step in enumerate(case["steps"]):
-                last = i == len(case["steps"]) - 1
-                steps.append({
-                    "messages": step.get("messages") or [],
-                    "expect": step.get("expect") or (case.get("expect") or {} if last else {}),
-                    "expectError": step.get("expectError") or (case.get("expectError") if last else None),
-                })
-        ops = [{"op": "a2ui.process", "messages": s["messages"]} for s in steps]
-        cases.append(Case(name, ops, lambda obs, steps=steps: grade_a2ui(steps, obs)))
+            specified[cid] = basic(cid, ver, "components")
+    for path in case.get("catalogPaths") or []:
+        if "basic/" in path:
+            continue  # the Basic Catalog of the case's version, already in `base`
+        c_json = json.load(open(os.path.join(CONF, "upstream", "a2ui", "catalogs", os.path.basename(path))))
+        cid = c_json.get("catalogId") or "test-catalog"
+        doc = {k: c_json[k] for k in ("components", "functions", "$defs") if k in c_json}
+        specified[cid] = {"catalogId": cid, "protocolVersion": str(c_json.get("protocolVersion") or version), "doc": doc}
+    single = case.get("catalog")
+    if isinstance(single, dict) and isinstance(single.get("catalogSchema"), dict):
+        single = {"protocolVersion": single.get("protocolVersion"), **single["catalogSchema"]}
+    if isinstance(single, dict) and (single.get("components") or single.get("catalogId")):
+        cid = single.get("catalogId") or f"catalog-{case.get('name')}"
+        ver = single.get("protocolVersion") or version
+        if single.get("components") or single.get("functions"):
+            doc = {k: single[k] for k in ("components", "functions", "$defs") if k in single}
+            doc.setdefault("functions", {})
+            specified[cid] = {"catalogId": cid, "protocolVersion": str(ver), "doc": doc}
+        else:
+            specified[cid] = basic(cid, ver, "components")
+    known = {**base, **specified}
+    expect_error = case.get("expectError")
+    catalog_error_case = isinstance(expect_error, dict) and expect_error.get("category") == "CatalogError"
+    if not catalog_error_case:
+        stack, scan_version = [case.get("messages") or case.get("payload")], None
+        stack += [s.get("messages") or s.get("payload") for s in case.get("steps") or []]
+        while stack:
+            item = stack.pop(0)
+            if isinstance(item, list):
+                stack[:0] = item
+                continue
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("version"), str):
+                scan_version = item["version"]
+            if "messages" in item:
+                stack.insert(0, item["messages"])
+            cid = (item.get("createSurface") or {}).get("catalogId")
+            if isinstance(cid, str) and cid and cid not in known:
+                known[cid] = basic(cid, scan_version or version, "components")
+    ordered = list(specified.values()) + [known[cur_basic_id]]
+    ordered += [c for cid, c in known.items() if cid not in specified and cid != cur_basic_id]
+    return ordered
+
+
+VALIDATION_FLAGS = ("allowOrphanComponents", "allowDanglingReferences", "allowMissingRoot", "allowUnknownElements")
+
+
+A2UI_SUITES = {
+    # file -> suite name; message_processor is the suite gen was developed
+    # against, the others were added afterwards as a held-out check.
+    "message_processor_v1_0.yaml": "a2ui",
+    "validator_v1_0.yaml": "a2ui-validator",
+    "error_responses.yaml": "a2ui-errors",
+    "composition_constraints.yaml": "a2ui-composition",
+    "reserved_keys.yaml": "a2ui-reserved-keys",
+    "data_model_pointers.yaml": "a2ui-data-pointers",
+    "data_deletion.yaml": "a2ui-data-deletion",
+    "validation_result.yaml": "a2ui-validation-result",
+}
+
+
+def a2ui_cases():
+    cases = []
+    for filename, suite in A2UI_SUITES.items():
+        for case in yaml.safe_load(open(os.path.join(CONF, "upstream", "a2ui", filename))):
+            cases.append(a2ui_case(suite, case))
     return cases
+
+
+def a2ui_case(suite, case):
+    name = f"{suite}/{case['name']}"
+    action = case["action"]
+    if action not in ("process_messages", "validate"):
+        return Case(name, [], None, skip=f"action {action} is not run yet")
+
+    def step_messages(step):
+        if "messages" in step:
+            return step["messages"]
+        if "payload" in step:
+            return step["payload"] if isinstance(step["payload"], list) else [step["payload"]]
+        return [step["message"]] if "message" in step else []
+
+    if "steps" not in case:
+        steps = [{"messages": step_messages(case), "expect": case.get("expect") or {},
+                  "expectError": case.get("expectError") or case.get("expect_error")}]
+    else:
+        steps = []
+        for i, step in enumerate(case["steps"]):
+            last = i == len(case["steps"]) - 1
+            steps.append({
+                "messages": step_messages(step),
+                "validationConfig": step.get("validationConfig"),
+                "expect": step.get("expect") or (case.get("expect") or {} if last else {}),
+                "expectError": step.get("expectError") or step.get("expect_error")
+                or (case.get("expectError") if last else None),
+            })
+    if action == "validate":
+        # STRICT unless the case says strictMode: false (then RELAXED).
+        relaxed = case.get("strictMode") is False
+        validation = {f: relaxed for f in VALIDATION_FLAGS}
+    elif "validationConfig" in case:
+        validation = {f: bool(case["validationConfig"].get(f)) for f in VALIDATION_FLAGS}
+    elif case.get("strictMode") or case.get("strict_mode"):
+        validation = {f: False for f in VALIDATION_FLAGS}
+    else:
+        validation = None
+    ops = [{"op": "a2ui.configure", "catalogs": a2ui_catalogs(case), "validation": validation}]
+    for s in steps:
+        op = {"op": "a2ui.process", "messages": s["messages"]}
+        if s.get("validationConfig") is not None:
+            op["validation"] = {f: bool(s["validationConfig"].get(f)) for f in VALIDATION_FLAGS}
+        ops.append(op)
+    return Case(name, ops, lambda obs, steps=steps: grade_a2ui(steps, obs[1:]))
+
+
+# Error categories, as the A2UI Python harness maps them to exception
+# classes, subclasses included (IntegrityError and RecursionError are
+# ValidationErrors in a2ui.core.exceptions).
+CATEGORY_ACCEPTS = {
+    "ValidationError": {"ValidationError", "IntegrityError", "RecursionError"},
+    "IntegrityError": {"IntegrityError", "RecursionError"},
+    "ParseError": {"ParseError", "ExpressionError"},
+}
+
+
+def grade_error(expected, error):
+    """None if `error` (gen's "Category: message") is the expected error."""
+    if error is None:
+        return f"expected an error ({expected})"
+    category, _, message = error.partition(": ")
+    if isinstance(expected, dict):
+        want = expected.get("category")
+        if want and category not in CATEGORY_ACCEPTS.get(want, {want}):
+            return f"expected {want}, got {error}"
+        text = "" if expected.get("code") else expected.get("message", "")
+    else:
+        text = str(expected)
+    if text and not message_matches(text, error):
+        return f"expected an error mentioning {text!r}, got {error}"
+    return None
+
+
+def message_matches(expected, actual):
+    """The A2UI Python harness's _error_message_matches (errors.py): the
+    suites state a message in one SDK's wording, and these alternations
+    accept other wordings of the same condition."""
+    e = expected.lower().replace('"', "'")
+    a = actual.lower().replace('"', "'")
+    return (e in a
+            or ("not of type" in e and ("input should be" in a or "must be" in a))
+            or ("is a required property" in e and "field required" in a)
+            or ("orphan" in e and "not reachable" in a)
+            or ("circular" in e and ("circular" in a or "self-reference" in a)))
 
 
 def grade_a2ui(steps, observed):
@@ -89,8 +264,9 @@ def grade_a2ui(steps, observed):
     for i, (step, obs) in enumerate(zip(steps, observed)):
         at = f"step {i}: "
         if step["expectError"]:
-            if obs.get("error") is None:
-                return at + f"expected an error ({step['expectError'].get('category', '?')}), got none"
+            why = grade_error(step["expectError"], obs.get("error"))
+            if why:
+                return at + why
             continue
         if obs.get("error") is not None:
             return at + f"unexpected error: {obs['error']}"
@@ -105,10 +281,11 @@ def grade_a2ui(steps, observed):
                 return at + f"surface {sid} is missing"
             got = surfaces[sid]
             for key in exp:
-                if key not in ("exists", "components", "dataModel"):
+                if key not in ("exists", "components", "dataModel", "sendDataModel", "metadata"):
                     return at + f"surface field {key} is not reported by gen"
-            if "dataModel" in exp and got.get("dataModel") != exp["dataModel"]:
-                return at + f"dataModel {got.get('dataModel')} != {exp['dataModel']}"
+            for key in ("dataModel", "sendDataModel", "metadata"):
+                if key in exp and got.get(key) != exp[key]:
+                    return at + f"{key} {got.get(key)} != {exp[key]}"
             if "components" in exp:
                 why = grade_components(exp["components"], got.get("components", []))
                 if why:
@@ -124,7 +301,7 @@ def grade_components(expected, got_list):
         if cid not in got:
             return f"component {cid} is missing"
         for key, value in (exp or {}).items():
-            if key in ("id", "@metadata"):
+            if key == "id":
                 continue
             have = got[cid].get(key)
             if have != value and not (isinstance(have, int) and str(have) == value):
