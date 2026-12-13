@@ -55,8 +55,8 @@ _start:
     cbz     x1, 2f
 1:  wfe
     b       1b
-2:  mov     x1, #(3 << 20)      // CPACR_EL1.FPEN: let Rust use FP/SIMD registers
-    msr     cpacr_el1, x1
+2:  mov     x1, #(1 << 20)      // CPACR_EL1.FPEN = 0b01: FP/SIMD for the kernel only,
+    msr     cpacr_el1, x1       // must equal isolation::CPACR_EL1 (checked in kmain)
     isb
     ldr     x1, =__stack_top
     mov     sp, x1
@@ -113,8 +113,7 @@ extern "C" fn kmain() -> ! {
     );
     println!("gen: running Cell 'hello'");
     println!("gen: -> {}", cell::run(cells_builtin::hello(), &[]));
-    println!("gen: running Cell 'snoop'");
-    println!("gen: -> {}", cell::run(cells_builtin::snoop(), &[]));
+    isolation_self_test();
 
     device_functions::register_all(function::registry());
     for f in function::registry().iter() {
@@ -179,6 +178,42 @@ extern "C" fn kmain() -> ! {
         // SAFETY: sleeps until the next interrupt.
         unsafe { asm!("wfi") };
     }
+}
+
+/// Run Cells that break the rules and check that each one is stopped the
+/// way docs/verification.md says. Kani proves the rules; this checks that
+/// the hardware, as configured, enforces them. Any surprise panics, which
+/// fails every CI job that boots the kernel.
+fn isolation_self_test() {
+    use cell::Outcome;
+    let cpacr: u64;
+    // SAFETY: reading a system register has no side effects.
+    unsafe { asm!("mrs {}, cpacr_el1", out(reg) cpacr) };
+    assert_eq!(cpacr, isolation::CPACR_EL1, "isolation self-test: CPACR_EL1");
+
+    println!("gen: running Cell 'snoop'");
+    let outcome = cell::run(cells_builtin::snoop(), &[]);
+    println!("gen: -> {outcome}");
+    assert!(
+        matches!(outcome, Outcome::Faulted { class: 0x24, far: 0x4008_0000, .. }),
+        "isolation self-test: snoop must fault reading kernel memory"
+    );
+
+    println!("gen: running Cell 'fpu' (reads v0)");
+    let outcome = cell::run(cells_builtin::fpu(), &[]);
+    println!("gen: -> {outcome}");
+    assert!(
+        matches!(outcome, Outcome::Faulted { class: isolation::EC_FP_ACCESS, .. }),
+        "isolation self-test: a Cell must not reach FP/SIMD registers"
+    );
+
+    println!("gen: running Cell 'spin' (never exits) with a 3-tick budget");
+    let outcome = cell::run_with_budget(cells_builtin::spin(), &[], 3);
+    println!("gen: -> {outcome}");
+    assert!(
+        matches!(outcome, Outcome::RanTooLong { .. }),
+        "isolation self-test: a Cell that never exits must be stopped"
+    );
 }
 
 /// The exception level we run at (EL1 = kernel, EL0 = user programs).

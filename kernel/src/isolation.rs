@@ -228,6 +228,38 @@ pub enum CallStep {
     Return(u64),
 }
 
+// ------------------------------------------------------------- CPU and FP
+
+/// How long a Cell may run, in kernel timer ticks (10 Hz): 2 seconds. Every
+/// sandbox that runs untrusted code bounds it somehow (eBPF's verifier
+/// proves termination, WebAssembly engines meter fuel, seL4 gives threads
+/// time budgets); gen stops a Cell at the first tick past its budget.
+pub const CELL_BUDGET_TICKS: u64 = 20;
+
+/// On a timer interrupt taken while a Cell runs: has it used its budget?
+/// `started` and `now` are tick counts, which may wrap.
+pub const fn over_budget(started: u64, now: u64, budget: u64) -> bool {
+    now.wrapping_sub(started) >= budget
+}
+
+/// CPACR_EL1 as the kernel sets it: FPEN = 0b01, so the kernel may use
+/// FP/SIMD but any FP/SIMD instruction at EL0 traps (exception class 0x07).
+/// The kernel does not save or clear v0..v31 for Cells, so a Cell that could
+/// read them would see the kernel's data and could have its own values
+/// changed by an interrupt.
+pub const CPACR_EL1: u64 = 0b01 << 20;
+pub const EC_FP_ACCESS: u64 = 0x07;
+
+/// Does an FP/SIMD access at `el` trap, with this CPACR_EL1 value?
+/// (Arm ARM D19.2: CPACR_EL1.FPEN, bits [21:20].)
+pub const fn fp_traps(cpacr: u64, el: El) -> bool {
+    match ((cpacr >> 20) & 0b11, el) {
+        (0b11, _) => false,
+        (0b01, El::El1) => false,
+        _ => true,
+    }
+}
+
 // ----------------------------------------------------------- Cell layout
 
 /// While a Cell runs, the user window holds:
@@ -277,11 +309,12 @@ mod proofs {
         let access = any_access();
         match walk(&l1, &l2, L2_PA, va, El::El0, access) {
             Walk::Allowed { pa, device } => {
+                kani::cover!(true);
                 assert!(in_window(va));
                 assert!(pa == va);
                 assert!(!device);
             }
-            Walk::Fault => {}
+            Walk::Fault => kani::cover!(true),
             Walk::Unknown => panic!("the kernel's tables are outside the model"),
         }
     }
@@ -292,6 +325,8 @@ mod proofs {
         let (l1, l2) = tables();
         let va: u64 = kani::any();
         kani::assume(in_window(va));
+        kani::cover!(va == USER_WINDOW);
+        kani::cover!(va == USER_WINDOW_END - 1);
         let access = any_access();
         assert!(walk(&l1, &l2, L2_PA, va, El::El0, access) == Walk::Allowed { pa: va, device: false });
     }
@@ -303,6 +338,7 @@ mod proofs {
         let (l1, l2) = tables();
         let va: u64 = kani::any();
         kani::assume(in_window(va));
+        kani::cover!(true);
         assert!(walk(&l1, &l2, L2_PA, va, El::El1, Access::Execute) == Walk::Fault);
     }
 
@@ -316,6 +352,8 @@ mod proofs {
         let write = kani::any::<bool>();
         let access = if write { Access::Write } else { Access::Read };
         let device = va < RAM_START;
+        kani::cover!(device);
+        kani::cover!(!device);
         assert!(walk(&l1, &l2, L2_PA, va, El::El1, access) == Walk::Allowed { pa: va, device });
         if device {
             assert!(walk(&l1, &l2, L2_PA, va, El::El1, Access::Execute) == Walk::Fault);
@@ -328,6 +366,7 @@ mod proofs {
         let (l1, l2) = tables();
         let va: u64 = kani::any();
         kani::assume(va >= RAM_START + RAM_SIZE);
+        kani::cover!(va == RAM_START + RAM_SIZE);
         let el = if kani::any() { El::El0 } else { El::El1 };
         assert!(walk(&l1, &l2, L2_PA, va, el, any_access()) == Walk::Fault);
     }
@@ -341,6 +380,8 @@ mod proofs {
         let inside = (ptr as u128) >= USER_WINDOW as u128
             && (ptr as u128) + (len as u128) <= USER_WINDOW_END as u128;
         assert!(user_range_ok(ptr, len) == inside);
+        kani::cover!(inside && ptr.checked_add(len) == Some(USER_WINDOW_END));
+        kani::cover!(!inside && ptr.checked_add(len).is_none());
     }
 
     /// Every byte of a buffer that passes the check is one a Cell may write,
@@ -352,6 +393,7 @@ mod proofs {
         let len: u64 = kani::any();
         let i: u64 = kani::any();
         kani::assume(user_range_ok(ptr, len) && i < len);
+        kani::cover!(ptr + i == USER_WINDOW_END - 1);
         let walked = walk(&l1, &l2, L2_PA, ptr + i, El::El0, Access::Write);
         assert!(matches!(walked, Walk::Allowed { .. }));
     }
@@ -363,10 +405,14 @@ mod proofs {
         let x8: u64 = kani::any();
         match classify(esr, x8) {
             Trap::Syscall(n) => {
+                kani::cover!(true);
                 assert!((esr >> 26) & 0x3f == EC_SVC64);
                 assert!(n == x8);
             }
-            Trap::Fault { class } => assert!(class != EC_SVC64),
+            Trap::Fault { class } => {
+                kani::cover!(true);
+                assert!(class != EC_SVC64)
+            }
         }
     }
 
@@ -389,12 +435,14 @@ mod proofs {
         let result_len = if kani::any() { Some(kani::any::<u64>()) } else { None };
         match call_decision(id, buffers_ok, grants, result_len, out_cap) {
             CallStep::Invoke => {
+                kani::cover!(true);
                 let id = id.unwrap();
                 assert!(buffers_ok && grants.contains(&id));
             }
             CallStep::Return(v) => {
                 assert!(v >= ERR_MIN || v <= out_cap);
                 if v < ERR_MIN {
+                    kani::cover!(v == out_cap);
                     assert!(buffers_ok && grants.contains(&id.unwrap()));
                 }
             }
@@ -409,6 +457,7 @@ mod proofs {
         let j = kani::any::<usize>() % errs.len();
         assert!(errs[i] >= ERR_MIN);
         assert!(i == j || errs[i] != errs[j]);
+        kani::cover!(i != j);
         // A successful length can never look like an error.
         assert!(USER_WINDOW_SIZE < ERR_MIN);
     }
@@ -416,7 +465,34 @@ mod proofs {
     /// The code, argument and result areas and the stack fit in the user
     /// window without overlapping.
     #[kani::proof]
+    fn cell_time_is_bounded() {
+        // Whatever tick a Cell starts on (the counter may wrap), it is
+        // stopped exactly when it has run for its budget, not before.
+        let started: u64 = kani::any();
+        let ran: u64 = kani::any();
+        let budget: u64 = kani::any();
+        kani::assume(budget > 0);
+        assert_eq!(over_budget(started, started.wrapping_add(ran), budget), ran >= budget);
+        kani::cover!(ran == budget - 1);
+        kani::cover!(ran == budget);
+    }
+
+    #[kani::proof]
+    fn cells_cannot_use_fp_registers() {
+        // A Cell never reaches v0..v31; the kernel still can.
+        assert!(fp_traps(CPACR_EL1, El::El0));
+        assert!(!fp_traps(CPACR_EL1, El::El1));
+        // And any FP trap from a Cell stops it, like every non-svc trap.
+        let iss: u64 = kani::any();
+        kani::assume(iss < (1 << 25));
+        kani::cover!(true);
+        let esr = (EC_FP_ACCESS << 26) | iss;
+        assert_eq!(classify(esr, kani::any()), Trap::Fault { class: EC_FP_ACCESS });
+    }
+
+    #[kani::proof]
     fn cell_layout_fits_the_window() {
+        kani::cover!(true); // constants only: nothing to be vacuous about
         assert!(USER_WINDOW + CODE_MAX <= ARGS_AT);
         assert!(ARGS_AT + IO_SIZE <= OUT_AT);
         assert!(OUT_AT + IO_SIZE < STACK_TOP);

@@ -128,6 +128,9 @@ extern "C" fn handle_exception(frame: &mut TrapFrame, index: u64) {
 
     if kind == 1 {
         crate::irq::handle();
+        if origin == 2 {
+            crate::cell::on_interrupt_from_el0(frame);
+        }
         return;
     }
 

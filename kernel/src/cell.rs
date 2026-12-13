@@ -39,6 +39,9 @@ pub enum Outcome {
     /// The Cell broke a rule. These details are what the Generator will get
     /// back to repair the Cell.
     Faulted { class: u64, elr: u64, far: u64 },
+    /// The Cell used its CPU budget (`isolation::CELL_BUDGET_TICKS`) and was
+    /// stopped at this address.
+    RanTooLong { ticks: u64, elr: u64 },
 }
 
 impl core::fmt::Display for Outcome {
@@ -50,6 +53,12 @@ impl core::fmt::Display for Outcome {
                 "faulted: exception class {class:#x} at {elr:#x} (offset {:#x} into the Cell), address {far:#x}",
                 elr.wrapping_sub(USER_WINDOW)
             ),
+            Outcome::RanTooLong { ticks, elr } => write!(
+                f,
+                "ran for {} ms without exiting and was stopped at offset {:#x} into the Cell",
+                ticks * 1000 / crate::timer::TICK_HZ,
+                elr.wrapping_sub(USER_WINDOW)
+            ),
         }
     }
 }
@@ -57,6 +66,11 @@ impl core::fmt::Display for Outcome {
 // The user window layout while a Cell runs is in `isolation` (CODE_MAX,
 // ARGS_AT, OUT_AT, STACK_TOP), where Kani checks that the areas fit.
 static mut RUNNING: bool = false;
+// The tick the running Cell started on, and how many ticks it may use.
+static mut STARTED: u64 = 0;
+static mut BUDGET: u64 = isolation::CELL_BUDGET_TICKS;
+// Set when the running Cell was stopped for using its budget.
+static mut TIMED_OUT: Option<u64> = None;
 
 // enter_user(entry, user_sp, a0..a3) saves the kernel's callee-saved registers and
 // stack, then drops to EL0. leave_user(value) is the way back: it restores
@@ -225,6 +239,25 @@ impl core::fmt::Display for CellError {
     }
 }
 
+/// `run` with a CPU budget other than the default, in timer ticks.
+pub fn run_with_budget(code: &[u8], grants: &[&str], ticks: u64) -> Outcome {
+    // SAFETY: no Cell is running; `run_with` resets the budget afterwards.
+    unsafe { BUDGET = ticks };
+    run(code, grants)
+}
+
+/// A timer interrupt arrived while the Cell ran (called after the interrupt
+/// is handled). Stop the Cell if it has used its budget.
+pub fn on_interrupt_from_el0(frame: &TrapFrame) {
+    // SAFETY: single core; the Cell is suspended in this exception.
+    unsafe {
+        if RUNNING && isolation::over_budget(STARTED, crate::timer::ticks(), BUDGET) {
+            TIMED_OUT = Some(frame.elr);
+            leave_user(FAULTED);
+        }
+    }
+}
+
 fn run_with(code: &[u8], grants: &[&str], args: [u64; 4]) -> Outcome {
     assert!(code.len() as u64 <= CODE_MAX, "Cell too large");
     let dst = USER_WINDOW as *mut u8;
@@ -234,12 +267,17 @@ fn run_with(code: &[u8], grants: &[&str], args: [u64; 4]) -> Outcome {
         core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
         sync_icache(USER_WINDOW, code.len() as u64);
         LAST_FAULT = None;
+        TIMED_OUT = None;
         GRANTS = grants.iter().map(|g| String::from(*g)).collect();
+        STARTED = crate::timer::ticks();
         RUNNING = true;
         let value = enter_user(USER_WINDOW, STACK_TOP, args[0], args[1], args[2], args[3]);
         RUNNING = false;
-        match LAST_FAULT {
-            Some((class, elr, far)) if value == FAULTED => Outcome::Faulted { class, elr, far },
+        let budget = BUDGET;
+        BUDGET = isolation::CELL_BUDGET_TICKS;
+        match (LAST_FAULT, TIMED_OUT) {
+            (Some((class, elr, far)), _) if value == FAULTED => Outcome::Faulted { class, elr, far },
+            (_, Some(elr)) if value == FAULTED => Outcome::RanTooLong { ticks: budget, elr },
             _ => Outcome::Exited(value),
         }
     }

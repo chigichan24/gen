@@ -60,6 +60,22 @@ cell_snoop_start:
 .balign 4
 cell_snoop_end:
 
+// Reads an FP/SIMD register: must fault (CPACR_EL1.FPEN traps EL0).
+.global cell_fpu_start, cell_fpu_end
+cell_fpu_start:
+    fmov    x0, d0
+    mov     x8, #0
+    svc     #0
+.balign 4
+cell_fpu_end:
+
+// Never exits: must be stopped by its CPU budget.
+.global cell_spin_start, cell_spin_end
+cell_spin_start:
+1:  b       1b
+.balign 4
+cell_spin_end:
+
 // Calls clock#now, then two Functions it may not or cannot use.
 .global cell_clock_start, cell_clock_end
 cell_clock_start:
@@ -132,4 +148,12 @@ pub fn hello() -> &'static [u8] {
 
 pub fn snoop() -> &'static [u8] {
     cell_bytes!(cell_snoop_start, cell_snoop_end)
+}
+
+pub fn fpu() -> &'static [u8] {
+    cell_bytes!(cell_fpu_start, cell_fpu_end)
+}
+
+pub fn spin() -> &'static [u8] {
+    cell_bytes!(cell_spin_start, cell_spin_end)
 }

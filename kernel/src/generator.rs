@@ -558,6 +558,8 @@ Write a JSON value into the result buffer, then exit with its length.
 Use only pc-relative addressing (adr) for your own data; there is a stack
 (sp is set, 16-byte aligned). Do not touch memory outside your code, the
 argument and result buffers, and the stack: anything else faults.
+Use only the general-purpose registers: floating-point and SIMD registers
+(v0-v31, d, s, q) fault. A Cell that runs for more than 2 seconds is stopped.
 
 System calls: put the number in x8, arguments in x0..x5, then `svc #0`.
 The result comes back in x0; values >= 0xfffffffffffffff0 are errors.
