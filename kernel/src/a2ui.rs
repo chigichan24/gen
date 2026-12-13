@@ -23,6 +23,7 @@ const BORDER: u32 = 0xd0d0d0;
 const ACCENT: u32 = 0x2f6feb;
 const ON_ACCENT: u32 = 0xffffff;
 
+const BASIC_CATALOG: &str = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
 const MARGIN: u32 = 16;
 const GAP: u32 = 10;
 const PAD: u32 = 12;
@@ -93,6 +94,21 @@ impl Renderer {
             return Err(String::from("unknown message"));
         }
         Ok(())
+    }
+
+    /// The top surface as a `createSurface` message: its components and its
+    /// data model, so it can be saved and applied again after a reboot.
+    pub fn export(&self) -> Option<Value> {
+        let surface = self.surfaces.last()?;
+        Some(json!({
+            "version": "1.0",
+            "createSurface": {
+                "surfaceId": surface.id,
+                "catalogId": BASIC_CATALOG,
+                "dataModel": surface.data,
+                "components": surface.components.values().collect::<Vec<_>>(),
+            }
+        }))
     }
 
     /// Draw the top surface over the whole canvas.
