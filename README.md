@@ -16,7 +16,8 @@ rules. The site is built from [site/](site/) by `site/build.sh`.
 Read [docs/concepts.md](docs/concepts.md) for the design,
 [docs/roadmap.md](docs/roadmap.md) for the plan,
 [docs/verification.md](docs/verification.md) for what is proved (Kani for
-isolation, Lean proofs for generated Cells), and
+isolation, Lean proofs for generated Cells),
+[docs/prior-art.md](docs/prior-art.md) for the research behind it, and
 [docs/compatibility.md](docs/compatibility.md) for what compatibility with
 A2UI and Android AppFunctions means and how it is checked
 (`tools/conformance.py`).

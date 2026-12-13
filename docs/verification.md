@@ -39,10 +39,28 @@ every exception syndrome), so a passing harness holds for all of them.
 | `call_respects_grants` | `call` never runs a Function missing from the Cell's grants, and returns either an error or a length that fits the Cell's buffer. |
 | `errors_are_recognisable` | Error codes are distinct and at or above `0xffff_ffff_ffff_fff0`, as the Cell prompt promises. |
 | `cell_layout_fits_the_window` | Code, arguments, result and stack fit in the window without overlapping. |
+| `cell_time_is_bounded` | A Cell is stopped exactly when it has run for its CPU budget (2 s), whatever tick it started on, even if the tick counter wraps. |
+| `cells_cannot_use_fp_registers` | With the kernel's `CPACR_EL1`, FP/SIMD instructions trap at EL0 but not at EL1, and that trap stops the Cell. |
+
+**No vacuous proofs.** A harness whose `kani::assume` rules out every input,
+or that never reaches the branch it is about, passes without proving
+anything, and Kani still reports success. Every harness therefore has
+`kani::cover!` conditions for the cases it is about (the first and last byte
+of the window, a granted call that is invoked, an `svc` and a non-`svc`
+trap, ...), and `tools/kani_check.py` fails unless every one of them is
+reachable. 13 harnesses, 20 cover conditions, all reached.
+
+**Checked on the hardware, at every boot.** Kani proves the rules; the boot
+self-test (`isolation_self_test` in `main.rs`) checks that the CPU, as the
+kernel configures it, enforces them. It runs three Cells that break rules
+and panics unless each is stopped the documented way: `snoop` reads kernel
+memory (data abort, class 0x24), `fpu` reads `v0` (FP trap, class 0x07), and
+`spin` never exits (stopped by its budget). Every CI job that boots the
+kernel runs it. Setting `CPACR_EL1.FPEN` back to `0b11` makes it panic.
 
 ```sh
 cargo install --locked kani-verifier && cargo kani setup   # once
-cd verify && cargo kani        # about 15 s
+tools/kani_check.py            # cargo kani in verify/ plus the cover check, about 30 s
 cd verify && cargo test        # the same functions on concrete values
 ```
 
@@ -107,10 +125,19 @@ On a function fault for a Function that has a spec:
    the model's proof to it, prints the axioms it depends on (only `propext`,
    `Classical.choice` and `Quot.sound` are allowed), prints the program as
    JSON, and evaluates it on the call's arguments.
-4. `tools/pcc.py` compiles the program to AArch64. The kernel test-runs the
+4. The host certifies what Lean printed instead of trusting it: `#eval`
+   runs Lean's compiler, not its kernel. A third module proves by `rfl`
+   that the program JSON is the proved `cell` and that the expected result
+   is `cell.run` of the arguments. `leanchecker` then replays the modules in
+   Lean's kernel, and `nanoda`, an independent type checker written in Rust
+   that ships with the Lean toolchain, re-checks the spec theorem and both
+   certificates from an export and prints the statement it checked. So the
+   program that gets compiled is the one that was proved, according to two
+   different kernels.
+5. `tools/pcc.py` compiles the program to AArch64. The kernel test-runs the
    Cell with the call's arguments and requires the output to equal Lean's
    evaluation byte for byte; this checks the compiler, not the model.
-5. The Cell is registered as a `ProvedCell` and kept in the Store with its
+6. The Cell is registered as a `ProvedCell` and kept in the Store with its
    parameter names.
 
 If Lean rejects the proof, its messages go back to the model, up to six
@@ -156,9 +183,16 @@ spec's preconditions hold. Two things can still stop a Cell instead:
 Arguments must be 64-bit integers by the parameter names; anything else is
 `INVALID_ARGUMENT` before the Cell runs.
 
-**What is trusted.** The Lean kernel; `Gen/Cell.lean` (the meaning of the
-language) and the specs; the screening and checking in `tools/pcc.py`; and
-the compiler in `tools/pcc.py`. The compiler is not proved. Two checks stand
+**What is trusted.** One of the two kernels (Lean's or nanoda); `Gen/Cell.lean`
+(the meaning of the language) and the specs; the checking in `tools/pcc.py`;
+and the compiler in `tools/pcc.py`. The word filter is not trusted on its
+own: `tools/pcc_attacks.py` runs a corpus of known ways to game a Lean
+checker (`proofs/attacks/`: `sorry` and `sorryAx`, new axioms, macros,
+`native_decide`, `set_option`, a weaker statement, an instance override, a
+spec that declares an axiom, ...) and requires each to be rejected both
+with the filter and with it switched off, and requires the certificate to
+refuse a program JSON or result that differs from what was proved.
+The compiler is not proved. The compiler is not proved. Two checks stand
 in for that: every Cell's first run must match Lean's evaluation, and
 `tools/pcc_selftest.py` compiles hundreds of random programs, runs them in
 an emulator with the kernel's calling convention, and compares them with
@@ -171,11 +205,15 @@ program. Specs are written by people for now.
 cd proofs && lake build
 tools/pcc.py check money#split proofs/examples/money_split/program.lean \
     proofs/examples/money_split/proof.lean '{"total":1000,"people":3}'
+tools/pcc_attacks.py           # every attack rejected, the example accepted
 pip install unicorn && tools/pcc_selftest.py
 tools/qemu.py --model fake --type "split 1000 between 3"
 ```
 
 ## Next
+
+[prior-art.md](prior-art.md) surveys the research this builds on and
+records what was adopted, deferred and rejected, and why.
 
 - Let the model propose a spec for a new Function, shown to the user in
   plain words before it is trusted.
