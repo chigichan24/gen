@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 
 use serde_json::{json, Map, Value};
 
+use crate::a2ui_process::{Catalog, Validation, BASIC_CATALOG_ID};
 use crate::gfx::{wrap, Canvas, GLYPH};
 
 const BACKGROUND: u32 = 0xf7f7f5;
@@ -23,15 +24,18 @@ const BORDER: u32 = 0xd0d0d0;
 const ACCENT: u32 = 0x2f6feb;
 const ON_ACCENT: u32 = 0xffffff;
 
-const BASIC_CATALOG: &str = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
 const MARGIN: u32 = 16;
 const GAP: u32 = 10;
 const PAD: u32 = 12;
 
 pub struct Surface {
     pub id: String,
-    components: BTreeMap<String, Value>,
-    data: Value,
+    pub(crate) components: BTreeMap<String, Value>,
+    pub(crate) data: Value,
+    /// The catalog components and calls use unless they name their own.
+    pub(crate) default_catalog: Option<String>,
+    pub(crate) send_data_model: bool,
+    pub(crate) metadata: Option<Value>,
 }
 
 struct Hit {
@@ -43,72 +47,66 @@ struct Hit {
 }
 
 pub struct Renderer {
-    surfaces: Vec<Surface>,
+    pub(crate) surfaces: Vec<Surface>,
     hits: Vec<Hit>,
+    /// Catalogs this renderer accepts; `None` means the built-in Basic
+    /// Catalog only.
+    pub(crate) catalogs: Option<Vec<Catalog>>,
+    /// Graph and schema rules; `None` is permissive, for progressive
+    /// rendering of model output.
+    pub(crate) validation: Option<Validation>,
 }
 
 impl Renderer {
     pub const fn new() -> Self {
-        Renderer { surfaces: Vec::new(), hits: Vec::new() }
+        Renderer { surfaces: Vec::new(), hits: Vec::new(), catalogs: None, validation: None }
     }
 
-    fn surface(&mut self, id: &str) -> Result<&mut Surface, String> {
-        self.surfaces
-            .iter_mut()
-            .find(|s| s.id == id)
-            .ok_or_else(|| format!("no surface {id}"))
+    /// Replace the catalogs and the validation rules (the conformance
+    /// harness sets them per case).
+    #[cfg_attr(not(feature = "conformance"), allow(dead_code))]
+    pub fn configure(&mut self, catalogs: Option<Vec<Catalog>>, validation: Option<Validation>) {
+        self.catalogs = catalogs;
+        self.validation = validation;
     }
 
-    /// Apply one agent-to-renderer message (a JSON object).
+    pub(crate) fn catalog(&self, id: &str) -> Option<&Catalog> {
+        match &self.catalogs {
+            Some(list) => list.iter().find(|c| c.id == id),
+            None => {
+                static mut BASIC: Option<Catalog> = None;
+                // SAFETY: single core; initialised once, never moved.
+                let basic = unsafe { (*(&raw mut BASIC)).get_or_insert_with(|| Catalog::basic(BASIC_CATALOG_ID, true)) };
+                (basic.id == id).then_some(&*basic)
+            }
+        }
+    }
+
+    /// Apply an agent-to-renderer payload: one message, a list, or a
+    /// `{"messages": [...]}` wrapper. Messages are checked as the A2UI
+    /// reference SDKs check them (see `a2ui_process`); an error names its
+    /// category, such as `IntegrityError: ...`.
     pub fn apply(&mut self, message: &str) -> Result<(), String> {
-        let msg: Value = serde_json::from_str(message).map_err(|e| e.to_string())?;
-        if msg["version"] != "1.0" {
-            return Err(String::from("only A2UI version 1.0 is supported"));
+        if crate::a2ui_process::raw_depth(message) > crate::a2ui_process::RAW_DEPTH_LIMIT {
+            return Err(String::from("RecursionError: Global recursion limit exceeded: the payload nests too deeply"));
         }
-        if let Some(m) = msg.get("createSurface") {
-            let id = str_field(m, "surfaceId")?;
-            if self.surfaces.iter().any(|s| s.id == id) {
-                return Err(format!("INTEGRITY_ERROR: surface {id} exists"));
-            }
-            let mut surface = Surface {
-                id: String::from(id),
-                components: BTreeMap::new(),
-                data: m.get("dataModel").cloned().unwrap_or(json!({})),
-            };
-            if let Some(list) = m.get("components") {
-                surface.put_components(list)?;
-            }
-            self.surfaces.push(surface);
-        } else if let Some(m) = msg.get("updateComponents") {
-            let surface = self.surface(str_field(m, "surfaceId")?)?;
-            surface.put_components(&m["components"])?;
-        } else if let Some(m) = msg.get("updateDataModel") {
-            let surface = self.surface(str_field(m, "surfaceId")?)?;
-            let path = m.get("path").and_then(Value::as_str).unwrap_or("/");
-            let value = m.get("value").cloned().unwrap_or(Value::Null);
-            set_path(&mut surface.data, path, value);
-        } else if let Some(m) = msg.get("deleteSurface") {
-            let id = str_field(m, "surfaceId")?;
-            self.surfaces.retain(|s| s.id != id);
-        } else {
-            return Err(String::from("unknown message"));
-        }
-        Ok(())
+        let payload: Value = serde_json::from_str(message).map_err(|e| format!("ParseError: {e}"))?;
+        crate::a2ui_process::process(self, &payload).map_err(|e| e.to_string())
     }
 
     /// The top surface as a `createSurface` message: its components and its
     /// data model, so it can be saved and applied again after a reboot.
     pub fn export(&self) -> Option<Value> {
         let surface = self.surfaces.last()?;
-        Some(json!({
-            "version": "1.0",
-            "createSurface": {
-                "surfaceId": surface.id,
-                "catalogId": BASIC_CATALOG,
-                "dataModel": surface.data,
-                "components": surface.components.values().collect::<Vec<_>>(),
-            }
-        }))
+        let mut create = json!({
+            "surfaceId": surface.id,
+            "dataModel": surface.data,
+            "components": surface.components.values().collect::<Vec<_>>(),
+        });
+        if let Some(catalog) = &surface.default_catalog {
+            create["catalogId"] = json!(catalog);
+        }
+        Some(json!({ "version": "1.0", "createSurface": create }))
     }
 
     /// Every surface, by id, with its components and data model. The
@@ -118,7 +116,11 @@ impl Renderer {
         let mut surfaces = Map::new();
         for s in &self.surfaces {
             let components: Vec<&Value> = s.components.values().collect();
-            surfaces.insert(s.id.clone(), json!({ "components": components, "dataModel": s.data }));
+            let mut state = json!({ "components": components, "dataModel": s.data, "sendDataModel": s.send_data_model });
+            if let Some(meta) = &s.metadata {
+                state["metadata"] = meta.clone();
+            }
+            surfaces.insert(s.id.clone(), state);
         }
         Value::Object(surfaces)
     }
@@ -180,15 +182,6 @@ impl Renderer {
 }
 
 impl Surface {
-    fn put_components(&mut self, list: &Value) -> Result<(), String> {
-        let list = list.as_array().ok_or("components must be an array")?;
-        for c in list {
-            let id = str_field(c, "id")?;
-            self.components.insert(String::from(id), c.clone());
-        }
-        Ok(())
-    }
-
     /// Resolve a dynamic value: a literal, or `{"@path": "/a/b"}`.
     fn resolve(&self, value: &Value) -> Value {
         match value.get("@path").and_then(Value::as_str) {
@@ -203,30 +196,6 @@ impl Surface {
             Value::Null => String::new(),
             other => other.to_string(),
         }
-    }
-}
-
-fn str_field<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
-    v.get(key).and_then(Value::as_str).ok_or_else(|| format!("missing {key}"))
-}
-
-fn set_path(root: &mut Value, path: &str, value: Value) {
-    if path == "/" || path.is_empty() {
-        *root = value;
-        return;
-    }
-    let mut node = root;
-    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    for (i, part) in parts.iter().enumerate() {
-        if !node.is_object() {
-            *node = json!({});
-        }
-        let map = node.as_object_mut().unwrap();
-        if i + 1 == parts.len() {
-            map.insert(part.to_string(), value);
-            return;
-        }
-        node = map.entry(part.to_string()).or_insert(json!({}));
     }
 }
 

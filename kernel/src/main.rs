@@ -9,6 +9,8 @@
 extern crate alloc;
 
 mod a2ui;
+mod a2ui_process;
+mod a2ui_schema;
 mod appfunctions;
 mod blk;
 mod cell;

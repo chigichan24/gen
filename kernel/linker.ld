@@ -22,7 +22,7 @@ SECTIONS
     }
 
     . = ALIGN(16);
-    . += 0x10000; /* 64 KiB boot stack */
+    . += 0x40000; /* 256 KiB boot stack: deep JSON from agents recurses */
     __stack_top = .;
 
     . = ALIGN(4096);

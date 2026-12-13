@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use serde_json::{json, Value};
 
 use crate::a2ui::Renderer;
+use crate::a2ui_process::{Catalog, Validation};
 use crate::appfunctions::{self, Document};
 use crate::console::Console;
 use crate::function::registry;
@@ -69,16 +70,24 @@ fn run_case(case: &Value) -> Vec<Value> {
 
 fn run_op(op: &Value, renderer: &mut Renderer) -> Value {
     match op["op"].as_str().unwrap_or("") {
-        // Apply messages in order, stopping at the first error, then report
-        // every surface.
+        // Catalogs and validation rules for the rest of the case.
+        "a2ui.configure" => {
+            let catalogs = op["catalogs"].as_array().map(|list| list.iter().map(catalog).collect());
+            renderer.configure(catalogs, validation(&op["validation"]));
+            json!({ "configured": true })
+        }
+        // Apply a payload (one message, a list, or a wrapper), then report
+        // every surface. A `validation` here applies to this payload only.
         "a2ui.process" => {
-            let mut error = Value::Null;
-            for message in op["messages"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-                if let Err(e) = renderer.apply(&message.to_string()) {
-                    error = Value::String(e);
-                    break;
-                }
+            let saved = renderer.validation;
+            if op.get("validation").is_some() {
+                renderer.validation = validation(&op["validation"]);
             }
+            let error = match renderer.apply(&op["messages"].to_string()) {
+                Ok(()) => Value::Null,
+                Err(e) => Value::String(e),
+            };
+            renderer.validation = saved;
             json!({ "error": error, "surfaces": renderer.state() })
         }
         "appfunctions.roundtrip" => match Document::from_json(&op["document"]) {
@@ -98,4 +107,29 @@ fn run_op(op: &Value, renderer: &mut Renderer) -> Value {
         }
         other => json!({ "error": String::from("unsupported op ") + other }),
     }
+}
+
+/// `{catalogId, protocolVersion, basic: "full"|"components"}` names the
+/// built-in Basic Catalog; `{catalogId, protocolVersion, doc}` is inline.
+fn catalog(spec: &Value) -> Catalog {
+    let id = spec["catalogId"].as_str().unwrap_or("");
+    let version = String::from(spec["protocolVersion"].as_str().unwrap_or("1.0"));
+    match spec["basic"].as_str() {
+        Some(part) => {
+            let mut c = Catalog::basic(id, part == "full");
+            c.version = version;
+            c
+        }
+        None => Catalog { id: String::from(id), version, doc: spec.get("doc").cloned().unwrap_or(json!({})) },
+    }
+}
+
+fn validation(spec: &Value) -> Option<Validation> {
+    let flag = |name: &str| spec[name].as_bool().unwrap_or(false);
+    spec.is_object().then(|| Validation {
+        allow_orphans: flag("allowOrphanComponents"),
+        allow_dangling: flag("allowDanglingReferences"),
+        allow_missing_root: flag("allowMissingRoot"),
+        allow_unknown_elements: flag("allowUnknownElements"),
+    })
 }
