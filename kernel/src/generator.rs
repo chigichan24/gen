@@ -13,11 +13,12 @@ use alloc::vec::Vec;
 use serde_json::{json, Value};
 
 use crate::a2ui::Renderer;
-use crate::function::{self, registry};
-use crate::model::{Message, ModelBackend};
+use crate::function::{self, registry, Function, Implementation, Type};
+use crate::model::{Message, ModelBackend, Toolchain};
 
 const MAX_HISTORY: usize = 16;
 const MAX_FUNCTION_ROUNDS: usize = 3;
+const MAX_CELL_ATTEMPTS: usize = 3;
 
 pub enum Intent {
     /// Free text from the user.
@@ -28,12 +29,13 @@ pub enum Intent {
 
 pub struct Generator {
     backend: Box<dyn ModelBackend>,
+    toolchain: Box<dyn Toolchain>,
     history: Vec<Message>,
 }
 
 impl Generator {
-    pub fn new(backend: Box<dyn ModelBackend>) -> Self {
-        Generator { backend, history: Vec::new() }
+    pub fn new(backend: Box<dyn ModelBackend>, toolchain: Box<dyn Toolchain>) -> Self {
+        Generator { backend, toolchain, history: Vec::new() }
     }
 
     pub fn handle(&mut self, intent: Intent, renderer: &mut Renderer) -> Result<(), String> {
@@ -50,7 +52,7 @@ impl Generator {
             if calls.is_empty() {
                 return Ok(());
             }
-            let results: Vec<Value> = calls.iter().map(run_call).collect();
+            let results: Vec<Value> = calls.iter().map(|c| self.call(c)).collect();
             self.push("user", format!("Function results: {}", Value::Array(results)));
         }
         Err(String::from("too many Function rounds"))
@@ -92,11 +94,8 @@ fn apply_reply(reply: &str, renderer: &mut Renderer) -> Vec<Value> {
     calls
 }
 
-fn run_call(call: &Value) -> Value {
-    let id = call["id"].as_str().unwrap_or("");
-    let args = call.get("args").cloned().unwrap_or(json!({})).to_string();
-    crate::println!("gen: model calls {id} {args}");
-    match registry().call(id, &args) {
+fn call_result(id: &str, result: Result<String, function::Error>) -> Value {
+    match result {
         Ok(result) => {
             let value = serde_json::from_str(&result).unwrap_or(Value::String(result));
             json!({ "id": id, "result": value })
@@ -106,7 +105,115 @@ fn run_call(call: &Value) -> Value {
         Err(function::Error::InvalidArgument(why)) => {
             json!({ "id": id, "error": "INVALID_ARGUMENT", "message": why })
         }
+        Err(function::Error::Cell(why)) => json!({ "id": id, "error": "CELL_FAILED", "message": why }),
     }
+}
+
+impl Generator {
+    /// Run one Function call. A call to a Function that does not exist is a
+    /// function fault: generate a Cell for it, register it, and retry.
+    fn call(&mut self, call: &Value) -> Value {
+        let id = call["id"].as_str().unwrap_or("");
+        let args = call.get("args").cloned().unwrap_or(json!({})).to_string();
+        crate::println!("gen: model calls {id} {args}");
+        let mut result = registry().call(id, &args);
+        if matches!(result, Err(function::Error::NotFound)) && is_function_id(id) {
+            crate::println!("gen: function fault: {id} does not exist, generating a Cell");
+            match self.generate_cell(id, &args) {
+                Ok(()) => result = registry().call(id, &args),
+                Err(e) => crate::println!("gen: could not generate {id}: {e}"),
+            }
+        }
+        call_result(id, result)
+    }
+
+    /// Ask the model for a Cell implementing `id`, assemble it, test it with
+    /// `args`, and register it. Failures go back to the model for repair.
+    fn generate_cell(&mut self, id: &str, args: &str) -> Result<(), String> {
+        let mut conversation = alloc::vec![Message {
+            role: "user",
+            content: format!(
+                "Write a Cell implementing the Function `{id}`. It will first be called with arguments {args}."
+            ),
+        }];
+        for attempt in 1..=MAX_CELL_ATTEMPTS {
+            let reply = self.backend.complete(&cell_system_prompt(), &conversation)?;
+            conversation.push(Message { role: "assistant", content: reply.clone() });
+            let feedback = match self.try_cell(id, args, &reply) {
+                Ok(()) => return Ok(()),
+                Err(feedback) => feedback,
+            };
+            crate::println!("gen: Cell attempt {attempt} for {id} failed: {feedback}");
+            conversation.push(Message { role: "user", content: format!("That Cell failed: {feedback}. Fix it and answer again.") });
+        }
+        Err(String::from("no working Cell after several attempts"))
+    }
+
+    fn try_cell(&mut self, id: &str, args: &str, reply: &str) -> Result<(), String> {
+        let spec = reply
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .find_map(|v| v.get("cell").cloned())
+            .ok_or("no line with a \"cell\" object")?;
+        let source = spec["asm"].as_str().ok_or("cell.asm is missing")?;
+        let code = self.toolchain.assemble(source).map_err(|e| format!("assembly failed: {e}"))?;
+        // Grants may name only Functions that exist now.
+        let grants: Vec<String> = spec["grants"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|g| g.as_str()).filter(|g| registry().get(g).is_some()).map(String::from).collect())
+            .unwrap_or_default();
+        let result = crate::cell::run_function(&code, &grants, args).map_err(|e| format!("test run {e}"))?;
+        crate::println!("gen: Cell for {id} passed its test run: {result} ({} bytes of code)", code.len());
+        registry().register(Function {
+            id: String::from(id),
+            instructions: String::from(spec["instructions"].as_str().unwrap_or("Generated on demand.")),
+            params: Vec::new(),
+            returns: Type::Object,
+            enabled: true,
+            implementation: Implementation::Cell { code, grants },
+        });
+        Ok(())
+    }
+}
+
+/// `package#name`, with letters, digits and underscores on both sides.
+fn is_function_id(id: &str) -> bool {
+    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    matches!(id.split_once('#'), Some((p, n)) if ok(p) && ok(n))
+}
+
+fn cell_system_prompt() -> String {
+    let mut functions = String::new();
+    for f in registry().iter().filter(|f| f.enabled) {
+        functions.push_str(&format!("- {}: {}\n", f.id, f.instructions));
+    }
+    format!(
+        r##"You write Cells for gen, an operating system that generates its own
+capabilities. A Cell is position-independent AArch64 assembly (GNU syntax)
+that runs unprivileged at EL0 and implements one Function.
+
+Entry (the first instruction of the source):
+  x0 = pointer to the arguments, a JSON object (not NUL-terminated)
+  x1 = length of the arguments
+  x2 = pointer to the result buffer, x3 = its size
+Write a JSON value into the result buffer, then exit with its length.
+Use only pc-relative addressing (adr) for your own data; there is a stack
+(sp is set, 16-byte aligned). Do not touch memory outside your code, the
+argument and result buffers, and the stack: anything else faults.
+
+System calls: put the number in x8, arguments in x0..x5, then `svc #0`.
+The result comes back in x0; values >= 0xfffffffffffffff0 are errors.
+  0 exit(code)
+  1 log(ptr, len)
+  2 call(id_ptr, id_len, args_ptr, args_len, out_ptr, out_cap) -> result length
+    Calls another Function; it must be listed in your grants.
+
+Functions you may call (list the ones you use in "grants"):
+{functions}
+Answer with exactly one line of JSON and nothing else:
+{{"cell":{{"instructions":"what it does and its result shape","grants":["package#name"],"asm":"..."}}}}
+"##
+    )
 }
 
 fn system_prompt() -> String {
@@ -138,6 +245,9 @@ short: about 12 lines of body text fit. Plain ASCII text renders best.
 Function calls: {{"callFunction":{{"id":"package#name","args":{{...}}}}}}
 If you call Functions, send only the calls; their results come back in the
 next message, then draw. Available Functions:
-{functions}"##
+{functions}
+If you need a capability that is not listed, call it anyway with a clear id
+such as "dice#roll": the system generates missing Functions on demand.
+Prefer small Functions that return JSON."##
     )
 }
