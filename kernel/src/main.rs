@@ -8,6 +8,8 @@
 
 extern crate alloc;
 
+mod cell;
+mod cells_builtin;
 mod exceptions;
 mod gic;
 mod heap;
@@ -86,6 +88,11 @@ extern "C" fn kmain() -> ! {
         functions,
         heap::used()
     );
+    println!("gen: running Cell 'hello'");
+    println!("gen: -> {}", cell::run(cells_builtin::hello()));
+    println!("gen: running Cell 'snoop'");
+    println!("gen: -> {}", cell::run(cells_builtin::snoop()));
+
     println!("gen: nothing is installed; everything will be generated on demand");
     exit_qemu(0)
 }
