@@ -9,7 +9,7 @@ can see. Real hardware comes after the concepts hold up.
 | 1 | Kernel basics | Exception vectors, timer interrupt, heap, MMU with separate kernel and user mappings. **Done.** |
 | 2 | First Cell | A hand-written program runs at EL0 and reaches the kernel only through the Cell system calls. **Done.** |
 | 3 | Functions | A registry of AppFunctions-shaped descriptors; a Cell calls a device Function (`clock#now`). **Done.** |
-| 4 | Surfaces | An A2UI 1.0 subset (`createSurface`, `updateComponents`, `updateDataModel`) drawn on virtio-gpu; virtio-input sends back `action` |
+| 4 | Surfaces | An A2UI 1.0 subset (`createSurface`, `updateComponents`, `updateDataModel`) drawn on virtio-gpu; virtio-input sends back `action`. **Done.** |
 | 5 | Generator | Intents go through the model backend (remote first, over virtio-net); it returns A2UI and Function calls |
 | 6 | Function fault | A call to a missing Function makes the Generator write a Cell, which is checked, registered and retried |
 | 7 | Store | Cells and data models survive a reboot on virtio-blk; unused Cells are evicted |
@@ -24,7 +24,17 @@ cd kernel
 cargo run
 ```
 
-Expected output:
+`cargo run` keeps running (the kernel is an OS now); quit QEMU with
+`Ctrl-A X`. To see the screen and tap it from a script:
+
+```sh
+cargo build --manifest-path kernel/Cargo.toml
+tools/qemu.py --tap 180,220 --screenshot screen.png
+```
+
+![The home surface after two taps](images/home-surface.png)
+
+Expected serial output:
 
 ```
 gen: hello from the kernel
@@ -49,5 +59,7 @@ cell: {"uptimeMs":300}
 cell: contacts#list: not granted to this Cell
 cell: weather#today: granted but does not exist yet
 gen: -> exited with 0
+gen: display ready, touch ready
 gen: nothing is installed; everything will be generated on demand
+action: {"action":{"context":{"count":0},"name":"increment",...},"version":"1.0"}
 ```

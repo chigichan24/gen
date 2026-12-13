@@ -13,9 +13,11 @@ Read [docs/concepts.md](docs/concepts.md) for the design and
 
 ## Status
 
-Step 2 is done: the kernel boots on QEMU `virt` (AArch64) with exceptions,
-timer interrupts, a heap and the MMU, and runs hand-written Cells at EL0.
-A Cell that touches kernel memory is stopped and its fault is reported.
+Step 4 is done: the kernel boots on QEMU `virt` (AArch64), runs hand-written
+Cells at EL0 that call granted Functions, and draws A2UI surfaces on
+virtio-gpu. Taps come back as A2UI `action` messages.
+
+![The home surface](docs/images/home-surface.png)
 
 ```sh
 cd kernel && cargo run
