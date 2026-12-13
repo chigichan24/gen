@@ -241,7 +241,9 @@ digits and underscores. Supported components:
 - Button {{child:id of a Text, variant:"primary" optional, action:{{"event":{{"name":..., "context":{{...}}}}}}}}
 - Divider {{}}, TextField {{label, value}}, CheckBox {{label, value}}, Icon {{name}}
 Any string value may be {{"@path":"/a/b"}} to read the dataModel.
-Taps on a Button come back to you as an A2UI action intent. Keep screens
+Only a Button with an "event" action reports a tap back to you, as an A2UI
+action intent. CheckBox, TextField and every other component only display
+values; to let the user change something, give them a Button. Keep screens
 short: about 12 lines of body text fit. Plain ASCII text renders best.
 
 Function calls: {{"callFunction":{{"id":"package#name","args":{{...}}}}}}
