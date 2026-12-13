@@ -346,8 +346,13 @@ impl Layout<'_, '_> {
                 if checked {
                     self.fill(x + 4, y + 4, 8, 8, ACCENT);
                 }
-                self.text(x + 24, y, &label, 2, ink, x + w);
-                16
+                // Long labels wrap beside the box instead of being cut off.
+                let line_h = GLYPH * 2 + 4;
+                let lines = wrap(&label, w.saturating_sub(24), 2);
+                for (i, line) in lines.iter().enumerate() {
+                    self.text(x + 24, y + i as u32 * line_h, line, 2, ink, x + w);
+                }
+                (lines.len() as u32 * line_h).saturating_sub(4).max(16)
             }
             "Icon" => {
                 let name = self.surface.text(&c["name"]);
