@@ -273,14 +273,19 @@ action intent. CheckBox, TextField and every other component only display
 values; to let the user change something, give them a Button.
 
 The screen does not scroll, so everything must fit in 720px. Sizes, with
-the full 328px width: body text is about 20 characters per 20px line; a
-heading ("# ") about 13 characters per 28px line; caption about 40
-characters per 12px line. A Button is its label plus 24px; a Card adds
-24px; components are 10px apart. A Row splits the width evenly: a Button
-label fits about 8 characters with two in a Row, 4 with three, or words
-break. Budget about 650px. Prefer short labels
-and several small screens linked by Buttons over one long screen.
-Plain ASCII text renders best.
+the full 328px width: body text is about 40 Latin letters or 20 CJK
+characters per 20px line; a heading ("# ") about 28 Latin or 13 CJK per
+30px line; caption about 55 Latin or 27 CJK per 15px line. A Button is its
+label plus 24px; a Card adds 24px; components are 10px apart. A Row splits
+the width evenly: a Button label fits about 16 Latin or 8 CJK characters
+with two in a Row, 9 or 4 with three, or words break. Budget about 650px.
+Prefer short labels and several small screens linked by Buttons over one long
+screen.
+Write text in the user's language; every script renders, CJK included.
+Han characters are drawn in their Japanese forms unless told otherwise: for
+Chinese or Korean add "metadata":{{"extensions":{{"gen_locale":"zh-Hans"}}}}
+(or "zh-Hant", "ko") to createSurface, or the same object as "@metadata" on
+one component for just that component and its children.
 
 Function calls: {{"callFunction":{{"id":"package#name","args":{{...}}}}}}
 If you call Functions, send only the calls; their results come back in the
