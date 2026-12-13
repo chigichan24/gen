@@ -8,8 +8,11 @@ user needs at the moment they need it.
 - When a needed Function does not exist, the call faults and the system
   generates an isolated program, a Cell, to implement it.
 
-Read [docs/concepts.md](docs/concepts.md) for the design and
-[docs/roadmap.md](docs/roadmap.md) for the plan.
+Read [docs/concepts.md](docs/concepts.md) for the design,
+[docs/roadmap.md](docs/roadmap.md) for the plan, and
+[docs/compatibility.md](docs/compatibility.md) for what compatibility with
+A2UI and Android AppFunctions means and how it is checked
+(`tools/conformance.py`).
 
 ## Status
 

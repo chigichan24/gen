@@ -161,8 +161,12 @@ capability-checked calls, and everything above it speaks the two standards.
   can drive gen's screen without changes.
 - **AppFunctions:** gen's Function descriptors carry the same fields as
   AppFunctions metadata, so a Function can be described once and served by
-  either system. _Open:_ the exact mapping to the AppFunctions XML schema has
-  not been checked yet.
+  either system. The mapping to the AppFunctions metadata format is defined
+  in [compatibility.md](compatibility.md).
+
+Both goals are checked on every push by a conformance harness that runs the
+A2UI project's own conformance suite and Android's AppFunctions golden files
+against the kernel; see [compatibility.md](compatibility.md).
 
 ## Inspirations
 
