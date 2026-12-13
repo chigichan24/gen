@@ -328,7 +328,6 @@ impl Layout<'_, '_> {
                     (HEADING, ink)
                 } else {
                     match variant {
-                        "h1" | "h2" => (HEADING, ink),
                         "caption" => (CAPTION, if ink == INK { QUIET } else { ink }),
                         _ => (BODY, ink),
                     }
