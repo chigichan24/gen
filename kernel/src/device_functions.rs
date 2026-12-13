@@ -24,5 +24,7 @@ pub fn register_all(registry: &mut Registry) {
             let ms = timer::ticks() * 1000 / timer::TICK_HZ;
             Ok(format!("{{\"uptimeMs\":{ms}}}"))
         }),
+        uses: 0,
+        last_used: 0,
     });
 }

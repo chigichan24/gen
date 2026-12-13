@@ -58,15 +58,22 @@ pub struct Function {
     pub returns: Type,
     pub enabled: bool,
     pub implementation: Implementation,
+    /// How many times it has been called, across reboots for Cells.
+    pub uses: u64,
+    /// The registry clock at its last call: orders Cells for eviction.
+    pub last_used: u64,
 }
 
 pub struct Registry {
     functions: Vec<Function>,
+    /// A logical clock that advances on every call. It survives reboots in
+    /// the Store, unlike the timer.
+    pub clock: u64,
 }
 
 impl Registry {
     pub const fn new() -> Self {
-        Registry { functions: Vec::new() }
+        Registry { functions: Vec::new(), clock: 0 }
     }
 
     pub fn register(&mut self, function: Function) {
@@ -78,11 +85,36 @@ impl Registry {
         self.functions.iter().find(|f| f.id == id)
     }
 
+    /// Drop the least recently used Cells until at most `keep` remain.
+    /// Device Functions are part of the core and never evicted. Returns the
+    /// ids that were dropped; they come back through a function fault.
+    pub fn evict(&mut self, keep: usize) -> Vec<String> {
+        let mut cells: Vec<(u64, String)> = self
+            .functions
+            .iter()
+            .filter(|f| matches!(f.implementation, Implementation::Cell { .. }))
+            .map(|f| (f.last_used, f.id.clone()))
+            .collect();
+        if cells.len() <= keep {
+            return Vec::new();
+        }
+        cells.sort();
+        let excess = cells.len() - keep;
+        let dropped: Vec<String> = cells.into_iter().take(excess).map(|(_, id)| id).collect();
+        self.functions.retain(|f| !dropped.contains(&f.id));
+        dropped
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Function> {
         self.functions.iter()
     }
 
-    pub fn call(&self, id: &str, args: &str) -> Result<String, Error> {
+    pub fn call(&mut self, id: &str, args: &str) -> Result<String, Error> {
+        self.clock += 1;
+        let clock = self.clock;
+        let function = self.functions.iter_mut().find(|f| f.id == id).ok_or(Error::NotFound)?;
+        function.uses += 1;
+        function.last_used = clock;
         let function = self.get(id).ok_or(Error::NotFound)?;
         if !function.enabled {
             return Err(Error::Disabled);
