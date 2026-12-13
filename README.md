@@ -13,15 +13,19 @@ Read [docs/concepts.md](docs/concepts.md) for the design and
 
 ## Status
 
-Step 4 is done: the kernel boots on QEMU `virt` (AArch64), runs hand-written
-Cells at EL0 that call granted Functions, and draws A2UI surfaces on
-virtio-gpu. Taps come back as A2UI `action` messages.
+Roadmap step 5 is done. On QEMU `virt` (AArch64) the kernel runs hand-written
+Cells at EL0 that call granted Functions, draws A2UI surfaces on virtio-gpu,
+and sends every tap or typed line to the Generator, which asks a model for
+the next screen through a swappable model backend.
 
 ![The home surface](docs/images/home-surface.png)
 
 ```sh
-cd kernel && cargo run
+cargo build --manifest-path kernel/Cargo.toml
+tools/qemu.py --model fake --tap 180,264 --screenshot screen.png
 ```
+
+See [docs/roadmap.md](docs/roadmap.md#running-the-kernel) for more ways to run it.
 
 ## License
 

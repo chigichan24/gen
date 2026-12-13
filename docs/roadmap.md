@@ -10,7 +10,7 @@ can see. Real hardware comes after the concepts hold up.
 | 2 | First Cell | A hand-written program runs at EL0 and reaches the kernel only through the Cell system calls. **Done.** |
 | 3 | Functions | A registry of AppFunctions-shaped descriptors; a Cell calls a device Function (`clock#now`). **Done.** |
 | 4 | Surfaces | An A2UI 1.0 subset (`createSurface`, `updateComponents`, `updateDataModel`) drawn on virtio-gpu; virtio-input sends back `action`. **Done.** |
-| 5 | Generator | Intents go through the model backend (remote first, over virtio-net); it returns A2UI and Function calls |
+| 5 | Generator | Intents go through the model backend; it returns A2UI and Function calls. **Done** with a host bridge over virtio-console (fake and Claude backends). |
 | 6 | Function fault | A call to a missing Function makes the Generator write a Cell, which is checked, registered and retried |
 | 7 | Store | Cells and data models survive a reboot on virtio-blk; unused Cells are evicted |
 
@@ -24,15 +24,24 @@ cd kernel
 cargo run
 ```
 
-`cargo run` keeps running (the kernel is an OS now); quit QEMU with
-`Ctrl-A X`. To see the screen and tap it from a script:
+`cargo run` boots without a model; quit QEMU with `Ctrl-A X`. To use the
+Generator, run through `tools/qemu.py`, which also starts the host side of
+the model backend (`tools/model_bridge.py`):
 
 ```sh
 cargo build --manifest-path kernel/Cargo.toml
-tools/qemu.py --tap 180,220 --screenshot screen.png
+
+# A deterministic fake model, no network: tap "Count my taps", then "Tap" twice.
+tools/qemu.py --model fake --tap 180,264 --tap 180,136 --tap 180,136 --screenshot s.png
+
+# Claude (needs `pip install anthropic` and `ant auth login` or ANTHROPIC_API_KEY).
+# Type intents on the serial console and press Enter.
+tools/qemu.py --model anthropic --interactive
 ```
 
-![The home surface after two taps](images/home-surface.png)
+| Home (static) | After "Count my taps" and two taps (fake model) |
+| --- | --- |
+| ![Home](images/home-surface.png) | ![Counter](images/counter.png) |
 
 Expected serial output:
 
@@ -61,5 +70,7 @@ cell: weather#today: granted but does not exist yet
 gen: -> exited with 0
 gen: display ready, touch ready
 gen: nothing is installed; everything will be generated on demand
+gen: model backend: host bridge
+action: {"action":{"context":{"text":"Count my taps"},"name":"suggestion",...},"version":"1.0"}
 action: {"action":{"context":{"count":0},"name":"increment",...},"version":"1.0"}
 ```
