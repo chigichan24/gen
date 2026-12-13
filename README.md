@@ -8,6 +8,11 @@ user needs at the moment they need it.
 - When a needed Function does not exist, the call faults and the system
   generates an isolated program, a Cell, to implement it.
 
+**[Try it in your browser](https://chigichan24.github.io/gen/):** the
+kernel's Generator, Store and A2UI renderer compiled to WebAssembly, with
+generated Cells run as AArch64 machine code under the kernel's isolation
+rules. The site is built from [site/](site/) by `site/build.sh`.
+
 Read [docs/concepts.md](docs/concepts.md) for the design,
 [docs/roadmap.md](docs/roadmap.md) for the plan,
 [docs/verification.md](docs/verification.md) for what is proved (Kani for
