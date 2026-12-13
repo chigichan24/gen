@@ -275,7 +275,9 @@ The screen does not scroll, so everything must fit in 720px. Sizes, with
 the full 328px width: body text is about 20 characters per 20px line; a
 title ("# " or h1) about 13 characters per 28px line; caption about 40
 characters per 12px line. A Button is its label plus 24px; a Card adds
-24px; components are 10px apart. Budget about 650px. Prefer short labels
+24px; components are 10px apart. A Row splits the width evenly: a Button
+label fits about 8 characters with two in a Row, 4 with three, or words
+break. Budget about 650px. Prefer short labels
 and several small screens linked by Buttons over one long screen.
 Plain ASCII text renders best.
 
