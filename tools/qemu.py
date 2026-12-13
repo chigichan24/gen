@@ -7,6 +7,7 @@ Examples:
   tools/qemu.py --tap 180,400 --screenshot a.png # tap at (x, y) in pixels
   tools/qemu.py --model fake --type "make a shopping list" --screenshot s.png
   tools/qemu.py --model anthropic --interactive   # type intents yourself
+  tools/qemu.py --model fake --disk tmp/gen.img   # keep the Store across runs
 
 The kernel never exits on its own; this script stops QEMU when done.
 """
@@ -25,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import model_bridge  # noqa: E402
 
 WIDTH, HEIGHT = 360, 720
+DISK_SIZE = 4 * 1024 * 1024
 KERNEL = "kernel/target/aarch64-unknown-none/debug/gen-kernel"
 
 
@@ -85,6 +87,8 @@ def main():
     ap.add_argument("--interactive", action="store_true",
                     help="keep running until QEMU exits; type on stdin")
     ap.add_argument("--kernel", default=KERNEL)
+    ap.add_argument("--disk",
+                    help="raw disk image for the Store (created if missing)")
     args = ap.parse_args()
 
     tmp = tempfile.mkdtemp()
@@ -117,6 +121,15 @@ def main():
             "-device", "virtio-serial-device",
             "-chardev", f"socket,id=model,path={model_sock}",
             "-device", "virtconsole,chardev=model",
+        ]
+    if args.disk:
+        if not os.path.exists(args.disk):
+            os.makedirs(os.path.dirname(args.disk) or ".", exist_ok=True)
+            with open(args.disk, "wb") as d:
+                d.truncate(DISK_SIZE)
+        cmd += [
+            "-drive", f"file={args.disk},if=none,format=raw,id=store",
+            "-device", "virtio-blk-device,drive=store",
         ]
     serial_in = None
     if not args.interactive:
