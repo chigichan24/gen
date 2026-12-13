@@ -28,6 +28,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 CATALOG = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
 
@@ -280,9 +281,39 @@ def serve(conn, complete):
             conn.sendall((json.dumps(reply) + "\n").encode())
 
 
-def backend(name, model="claude-opus-5-5"):
+def make_manual_complete(directory):
+    """A person (or a coding agent) is the model.
+
+    Each request is written to DIRECTORY/request-NNN.json with the system
+    prompt and messages exactly as the kernel sent them. The bridge then
+    waits for DIRECTORY/response-NNN.txt and returns its text unchanged.
+    """
+    os.makedirs(directory, exist_ok=True)
+    counter = [0]
+
+    def complete(system, messages):
+        counter[0] += 1
+        n = counter[0]
+        request = os.path.join(directory, f"request-{n:03}.json")
+        response = os.path.join(directory, f"response-{n:03}.txt")
+        with open(request + ".tmp", "w") as f:
+            json.dump({"system": system, "messages": messages}, f, indent=2)
+        os.replace(request + ".tmp", request)
+        print(f"\n[manual model] wrote {request}; waiting for {response}",
+              file=sys.stderr, flush=True)
+        while not os.path.exists(response):
+            time.sleep(0.2)
+        with open(response) as f:
+            return f.read()
+
+    return complete
+
+
+def backend(name, model="claude-opus-5-5", directory="tmp/manual"):
     if name == "fake":
         return fake_complete
+    if name == "manual":
+        return make_manual_complete(directory)
     if name == "anthropic":
         return make_anthropic_complete(model)
     raise SystemExit(f"unknown backend {name}")
@@ -299,5 +330,5 @@ def listen(path, complete):
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
-        raise SystemExit("usage: model_bridge.py SOCKET_PATH fake|anthropic")
+        raise SystemExit("usage: model_bridge.py SOCKET_PATH fake|anthropic|manual")
     listen(sys.argv[1], backend(sys.argv[2]))
