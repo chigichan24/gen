@@ -132,6 +132,9 @@ offline use. The kernel never sees the model.
 The Store keeps surfaces' data models, Cells, and the provenance of each
 (which Intent created it, which model, when). Cells that are not used are
 evicted, as unused pages are, so the device converges on what its user needs.
+The first version keeps Cells (code, grants, instructions, use count, last
+use on a logical clock) and the top surface with its data model, as one JSON
+document on a virtio-blk disk. Provenance is still to come.
 
 ## Layers
 

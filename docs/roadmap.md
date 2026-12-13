@@ -12,7 +12,7 @@ can see. Real hardware comes after the concepts hold up.
 | 4 | Surfaces | An A2UI 1.0 subset (`createSurface`, `updateComponents`, `updateDataModel`) drawn on virtio-gpu; virtio-input sends back `action`. **Done.** |
 | 5 | Generator | Intents go through the model backend; it returns A2UI and Function calls. **Done** with a host bridge over virtio-console (fake and Claude backends). |
 | 6 | Function fault | A call to a missing Function makes the Generator write a Cell, which is checked, registered and retried. **Done:** a failed test run goes back to the model for repair. |
-| 7 | Store | Cells and data models survive a reboot on virtio-blk; unused Cells are evicted |
+| 7 | Store | Cells and data models survive a reboot on virtio-blk; unused Cells are evicted. **Done:** the Store keeps Cells with their usage and the last screen; provenance (which Intent made a Cell) is not stored yet. |
 
 ## Running the kernel
 
@@ -54,6 +54,25 @@ gen: function fault: dice#roll does not exist, generating a Cell
 gen: Cell attempt 1 for dice#roll failed: test run faulted: exception class 0x24 at 0x47e00040 (offset 0x40 into the Cell), address 0x40080000
 gen: Cell for dice#roll passed its test run: {"value":1} (150 bytes of code)
 ```
+
+With `--disk`, what was generated survives a reboot. Run "roll a die" once,
+then boot again with the same disk: the dice screen comes back, and "Roll
+again" uses the stored Cell with no function fault:
+
+```sh
+tools/qemu.py --model fake --disk tmp/gen.img --type "roll a die"
+tools/qemu.py --model fake --disk tmp/gen.img --tap 180,165
+```
+
+```
+gen: store: loaded 1 generated Cells
+gen: store: restored the last screen
+gen: model calls dice#roll {}
+```
+
+The Store keeps at most 32 generated Cells. On each save the least recently
+used ones beyond that are evicted; a later call brings them back through a
+function fault.
 
 Assembling needs `clang` (or `aarch64-linux-gnu-as`) on the host. The
 assembler sits behind its own kernel interface (`Toolchain`) so it can move
