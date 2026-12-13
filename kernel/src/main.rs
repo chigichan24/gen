@@ -20,6 +20,7 @@ mod conformance;
 mod console;
 mod device_functions;
 mod exceptions;
+mod font;
 mod function;
 mod generator;
 mod gfx;

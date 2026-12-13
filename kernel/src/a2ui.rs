@@ -6,6 +6,12 @@
 //! Anything else draws as a labelled placeholder, as the spec asks for
 //! progressive rendering. Taps on a Button with an `event` action produce an
 //! A2UI `action` message for the agent.
+//!
+//! Text language: CJK text needs to know its language to pick the right
+//! glyphs (see `font.rs`). gen reads it from the `gen_locale` extension, a
+//! BCP 47 tag, in `createSurface.metadata.extensions` for a whole surface or
+//! in a component's `@metadata.extensions` for that component and its
+//! children. Without one, text is drawn as Japanese.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -15,7 +21,8 @@ use alloc::vec::Vec;
 use serde_json::{json, Map, Value};
 
 use crate::a2ui_process::{Catalog, Validation, BASIC_CATALOG_ID};
-use crate::gfx::{wrap, Canvas, GLYPH};
+use crate::font::Lang;
+use crate::gfx::{wrap, Canvas, Style};
 
 const BACKGROUND: u32 = 0xf7f7f5;
 const INK: u32 = 0x1f1f1f;
@@ -27,6 +34,14 @@ const ON_ACCENT: u32 = 0xffffff;
 const MARGIN: u32 = 16;
 const GAP: u32 = 10;
 const PAD: u32 = 12;
+
+/// Text sizes in pixels.
+const HEADING: u32 = 24;
+const BODY: u32 = 16;
+const CAPTION: u32 = 12;
+
+/// Extension key that names the language of text (see the module docs).
+const LOCALE_EXTENSION: &str = "gen_locale";
 
 pub struct Surface {
     pub id: String,
@@ -106,6 +121,9 @@ impl Renderer {
         if let Some(catalog) = &surface.default_catalog {
             create["catalogId"] = json!(catalog);
         }
+        if let Some(metadata) = &surface.metadata {
+            create["metadata"] = metadata.clone();
+        }
         Some(json!({ "version": "1.0", "createSurface": create }))
     }
 
@@ -133,7 +151,8 @@ impl Renderer {
             return;
         };
         let width = canvas.width - 2 * MARGIN;
-        let mut layout = Layout { surface, canvas, hits: &mut self.hits, dry: false };
+        let lang = surface.lang();
+        let mut layout = Layout { surface, canvas, hits: &mut self.hits, dry: false, lang };
         layout.draw("root", MARGIN, MARGIN + 8, width, INK);
     }
 
@@ -146,7 +165,8 @@ impl Renderer {
         let mut nothing: [u32; 0] = [];
         let mut canvas = Canvas { pixels: &mut nothing, width, height: 0 };
         let mut hits = Vec::new();
-        let mut layout = Layout { surface, canvas: &mut canvas, hits: &mut hits, dry: true };
+        let lang = surface.lang();
+        let mut layout = Layout { surface, canvas: &mut canvas, hits: &mut hits, dry: true, lang };
         MARGIN + 8 + layout.draw("root", MARGIN, MARGIN + 8, width - 2 * MARGIN, INK) + MARGIN
     }
 
@@ -182,6 +202,11 @@ impl Renderer {
 }
 
 impl Surface {
+    /// The language of the surface's text unless a component says otherwise.
+    fn lang(&self) -> Lang {
+        self.metadata.as_ref().and_then(locale).unwrap_or(Lang::DEFAULT)
+    }
+
     /// Resolve a dynamic value: a literal, or `{"@path": "/a/b"}`.
     fn resolve(&self, value: &Value) -> Value {
         match value.get("@path").and_then(Value::as_str) {
@@ -199,6 +224,12 @@ impl Surface {
     }
 }
 
+/// The language named by a `metadata` object's `gen_locale` extension.
+fn locale(metadata: &Value) -> Option<Lang> {
+    let tag = metadata.get("extensions")?.get(LOCALE_EXTENSION)?.as_str()?;
+    Lang::from_tag(tag)
+}
+
 struct Layout<'a, 'c> {
     surface: &'a Surface,
     canvas: &'a mut Canvas<'c>,
@@ -206,6 +237,8 @@ struct Layout<'a, 'c> {
     /// When set, compute sizes without drawing (used to size containers
     /// before drawing their background).
     dry: bool,
+    /// Language of the component being drawn, inherited by its children.
+    lang: Lang,
 }
 
 impl Layout<'_, '_> {
@@ -221,9 +254,14 @@ impl Layout<'_, '_> {
         }
     }
 
-    fn text(&mut self, x: u32, y: u32, text: &str, scale: u32, color: u32, max_x: u32) {
+    fn style(&self, px: u32) -> Style {
+        Style { px, lang: self.lang }
+    }
+
+    fn text(&mut self, x: u32, y: u32, text: &str, px: u32, color: u32, max_x: u32) {
         if !self.dry {
-            self.canvas.text(x, y, text, scale, color, max_x);
+            let style = self.style(px);
+            self.canvas.text(x, y, text, style, color, max_x);
         }
     }
 
@@ -240,6 +278,16 @@ impl Layout<'_, '_> {
         let Some(c) = self.surface.components.get(id) else {
             return 0; // not arrived yet: progressive rendering
         };
+        let outer = self.lang;
+        if let Some(lang) = c.get("@metadata").and_then(locale) {
+            self.lang = lang;
+        }
+        let h = self.draw_component(id, c, x, y, w, ink);
+        self.lang = outer;
+        h
+    }
+
+    fn draw_component(&mut self, id: &str, c: &Value, x: u32, y: u32, w: u32, ink: u32) -> u32 {
         let kind = c["component"].as_str().unwrap_or("");
         match kind {
             "Column" | "List" => {
@@ -275,28 +323,29 @@ impl Layout<'_, '_> {
             "Text" => {
                 let mut text = self.surface.text(&c["text"]);
                 let variant = c["variant"].as_str().unwrap_or("body");
-                let (scale, color) = if text.starts_with("# ") {
+                let (px, color) = if text.starts_with("# ") {
                     text = text[2..].to_string();
-                    (3, ink)
+                    (HEADING, ink)
                 } else {
                     match variant {
-                        "h1" | "h2" => (3, ink),
-                        "caption" => (1, if ink == INK { QUIET } else { ink }),
-                        _ => (2, ink),
+                        "h1" | "h2" => (HEADING, ink),
+                        "caption" => (CAPTION, if ink == INK { QUIET } else { ink }),
+                        _ => (BODY, ink),
                     }
                 };
-                let line_h = GLYPH * scale + 4;
-                let lines = wrap(&text, w, scale);
+                let style = self.style(px);
+                let line_h = style.line_height();
+                let lines = wrap(&text, w, style);
                 for (i, line) in lines.iter().enumerate() {
-                    self.text(x, y + i as u32 * line_h, line, scale, color, x + w);
+                    self.text(x, y + i as u32 * line_h, line, px, color, x + w);
                 }
-                lines.len() as u32 * line_h - 4
+                lines.len() as u32 * line_h - (line_h - px)
             }
             "Button" => {
                 let primary = c["variant"].as_str() == Some("primary");
                 let child = c["child"].as_str().unwrap_or("");
                 let label_ink = if primary { ON_ACCENT } else { ACCENT };
-                let h = self.measure(child, w - 2 * PAD).max(GLYPH * 2) + 2 * PAD;
+                let h = self.measure(child, w - 2 * PAD).max(BODY) + 2 * PAD;
                 if primary {
                     self.fill(x, y, w, h, ACCENT);
                 } else {
@@ -315,11 +364,12 @@ impl Layout<'_, '_> {
             "TextField" => {
                 let label = self.surface.text(&c["label"]);
                 let value = self.surface.text(&c["value"]);
-                self.text(x, y, &label, 1, QUIET, x + w);
-                let bh = GLYPH * 2 + 2 * 8;
-                self.outline(x, y + 12, w, bh, BORDER);
-                self.text(x + 8, y + 20, &value, 2, ink, x + w - 8);
-                12 + bh
+                self.text(x, y, &label, CAPTION, QUIET, x + w);
+                let top = CAPTION + 4;
+                let bh = BODY + 2 * 8;
+                self.outline(x, y + top, w, bh, BORDER);
+                self.text(x + 8, y + top + 8, &value, BODY, ink, x + w - 8);
+                top + bh
             }
             "CheckBox" => {
                 let label = self.surface.text(&c["label"]);
@@ -329,21 +379,22 @@ impl Layout<'_, '_> {
                     self.fill(x + 4, y + 4, 8, 8, ACCENT);
                 }
                 // Long labels wrap beside the box instead of being cut off.
-                let line_h = GLYPH * 2 + 4;
-                let lines = wrap(&label, w.saturating_sub(24), 2);
+                let style = self.style(BODY);
+                let line_h = style.line_height();
+                let lines = wrap(&label, w.saturating_sub(24), style);
                 for (i, line) in lines.iter().enumerate() {
-                    self.text(x + 24, y + i as u32 * line_h, line, 2, ink, x + w);
+                    self.text(x + 24, y + i as u32 * line_h, line, BODY, ink, x + w);
                 }
-                (lines.len() as u32 * line_h).saturating_sub(4).max(16)
+                (lines.len() as u32 * line_h).saturating_sub(line_h - BODY).max(16)
             }
             "Icon" => {
                 let name = self.surface.text(&c["name"]);
-                self.text(x, y, &format!("[{name}]"), 2, QUIET, x + w);
+                self.text(x, y, &format!("[{name}]"), BODY, QUIET, x + w);
                 16
             }
             other => {
                 self.outline(x, y, w, 28, BORDER);
-                self.text(x + 6, y + 10, &format!("[{other}]"), 1, QUIET, x + w);
+                self.text(x + 6, y + 8, &format!("[{other}]"), CAPTION, QUIET, x + w);
                 28
             }
         }

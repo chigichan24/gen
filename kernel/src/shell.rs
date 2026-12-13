@@ -4,11 +4,13 @@
 //! Intent for the Generator, which answers with the next screen.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::arch::asm;
 
 use crate::a2ui::Renderer;
 use crate::generator::{Generator, Intent};
-use crate::gfx::Canvas;
+use crate::font::Lang;
+use crate::gfx::{Canvas, Style};
 use crate::gpu::Gpu;
 use crate::function::registry;
 use crate::input::Input;
@@ -47,7 +49,8 @@ pub fn run(
         crate::println!("gen: bad home surface: {e}");
     }
     draw(&mut renderer, &mut gpu);
-    let mut typed = String::new();
+    // Bytes typed so far: UTF-8, so a character may span several reads.
+    let mut typed: Vec<u8> = Vec::new();
 
     loop {
         // SAFETY: sleeps until the next interrupt (the timer ticks at 10 Hz).
@@ -58,11 +61,12 @@ pub fn run(
             match byte {
                 b'\r' | b'\n' if !typed.is_empty() => {
                     crate::println!("");
-                    intent = Some(Intent::Text(core::mem::take(&mut typed)));
+                    let line = String::from_utf8_lossy(&core::mem::take(&mut typed)).into_owned();
+                    intent = Some(Intent::Text(line));
                 }
-                0x20..=0x7e => {
-                    typed.push(byte as char);
-                    crate::print!("{}", byte as char);
+                0x20..=0x7e | 0x80..=0xff => {
+                    typed.push(byte);
+                    Uart.put_byte(byte);
                 }
                 _ => {}
             }
@@ -107,6 +111,7 @@ fn draw_busy(renderer: &mut Renderer, gpu: &mut Gpu) {
     let mut canvas = Canvas { pixels: gpu.pixels(), width, height };
     renderer.render(&mut canvas);
     canvas.fill(0, height - 40, width, 40, 0x1f1f1f);
-    canvas.text(16, height - 28, "Generating...", 2, 0xffffff, width - 16);
+    let style = Style { px: 16, lang: Lang::DEFAULT };
+    canvas.text(16, height - 30, "Generating...", style, 0xffffff, width - 16);
     gpu.present();
 }
