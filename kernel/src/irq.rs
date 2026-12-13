@@ -1,0 +1,25 @@
+//! Interrupt dispatch.
+
+use core::arch::asm;
+
+use crate::{gic, timer};
+
+pub fn handle() {
+    loop {
+        let id = gic::acknowledge();
+        if id >= gic::SPURIOUS {
+            return;
+        }
+        match id {
+            timer::IRQ => timer::on_tick(),
+            other => crate::println!("gen: unexpected interrupt {other}"),
+        }
+        gic::end_of_interrupt(id);
+    }
+}
+
+/// Let IRQs reach this core (clear the I bit in DAIF).
+pub fn enable() {
+    // SAFETY: the vector table and GIC are set up before this is called.
+    unsafe { asm!("msr daifclr, #2") };
+}

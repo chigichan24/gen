@@ -7,6 +7,9 @@
 #![no_main]
 
 mod exceptions;
+mod gic;
+mod irq;
+mod timer;
 mod uart;
 
 use core::arch::{asm, global_asm};
@@ -47,6 +50,19 @@ extern "C" fn kmain() -> ! {
     exceptions::init();
     // SAFETY: a breakpoint traps into our handler, which skips it.
     unsafe { asm!("brk #42") };
+
+    gic::init();
+    timer::init();
+    irq::enable();
+    while timer::ticks() < 3 {
+        // SAFETY: sleeps until the next interrupt.
+        unsafe { asm!("wfi") };
+    }
+    println!(
+        "gen: timer ticked {} times at {} Hz",
+        timer::ticks(),
+        timer::TICK_HZ
+    );
     println!("gen: nothing is installed; everything will be generated on demand");
     exit_qemu(0)
 }

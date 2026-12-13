@@ -126,6 +126,11 @@ extern "C" fn handle_exception(frame: &mut TrapFrame, index: u64) {
     let kind = index as usize % 4;
     let origin = index as usize / 4;
 
+    if kind == 1 {
+        crate::irq::handle();
+        return;
+    }
+
     let esr: u64;
     let far: u64;
     // SAFETY: reading syndrome registers has no side effects.
