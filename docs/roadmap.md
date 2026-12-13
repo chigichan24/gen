@@ -13,6 +13,7 @@ can see. Real hardware comes after the concepts hold up.
 | 5 | Generator | Intents go through the model backend; it returns A2UI and Function calls. **Done** with a host bridge over virtio-console (fake and Claude backends). |
 | 6 | Function fault | A call to a missing Function makes the Generator write a Cell, which is checked, registered and retried. **Done:** a failed test run goes back to the model for repair. |
 | 7 | Store | Cells and data models survive a reboot on virtio-blk; unused Cells are evicted. **Done:** the Store keeps Cells with their usage and the last screen; provenance (which Intent made a Cell) is not stored yet. |
+| 8 | Verification | The isolation rules are model-checked, and a Function with a spec is generated only with a Lean proof. **Done:** 11 Kani harnesses over `kernel/src/isolation.rs`; proof-carrying Cells for `money#split` (see [verification.md](verification.md)). |
 
 ## Running the kernel
 

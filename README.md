@@ -10,6 +10,8 @@ user needs at the moment they need it.
 
 Read [docs/concepts.md](docs/concepts.md) for the design,
 [docs/roadmap.md](docs/roadmap.md) for the plan, and
+[docs/verification.md](docs/verification.md) for what is proved (Kani for
+isolation, Lean proofs for generated Cells),
 [docs/compatibility.md](docs/compatibility.md) for what compatibility with
 A2UI and Android AppFunctions means and how it is checked
 (`tools/conformance.py`).

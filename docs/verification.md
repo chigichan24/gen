@@ -1,0 +1,186 @@
+# Verification
+
+gen runs code that a model wrote a moment ago. Tests can show that such code
+worked once; proofs show that it works for every input. gen uses proofs in
+two places:
+
+1. **The kernel's isolation rules**, model-checked with
+   [Kani](https://github.com/model-checking/kani): what a Cell can reach,
+   whatever it does.
+2. **Generated Cells**, as proof-carrying code: for a Function that has a
+   spec, the model has to hand in a [Lean 4](https://lean-lang.org) proof
+   together with the program, and the Cell runs only if Lean accepts it.
+
+The first says a bad Cell cannot hurt the system. The second says a Cell
+gives the right answer.
+
+## 1. Isolation, model-checked
+
+The rules live in [`kernel/src/isolation.rs`](../kernel/src/isolation.rs) as
+pure functions: the page-table entries, the check on buffers a Cell passes to
+a system call, how a trap from EL0 is classified, and the grant decision in
+`call`. `mmu.rs` and `cell.rs` call these functions, so the proofs are about
+the code the kernel runs, not a copy.
+
+[`verify/`](../verify) builds the same file for the host. `cargo kani` there
+explores every value of the symbolic inputs (every address, every buffer,
+every exception syndrome), so a passing harness holds for all of them.
+
+| Harness | What it proves |
+| --- | --- |
+| `cell_reaches_only_the_user_window` | A Cell can read, write or execute an address only inside the 2 MiB user window, and it reaches that same physical address, never device memory. |
+| `user_window_is_usable` | Every address in the window is readable, writable and executable by the Cell. |
+| `kernel_never_executes_cell_memory` | The kernel cannot execute from the user window (PXN). |
+| `kernel_keeps_ram_and_devices` | The kernel still has all RAM and MMIO, identity mapped; MMIO is device memory and never executable. |
+| `nothing_else_is_mapped` | Nothing above RAM is mapped for anyone. |
+| `user_range_check_is_exact` | `user_range_ok(ptr, len)` accepts exactly the buffers inside the window, including where `ptr + len` overflows. |
+| `checked_buffers_are_cell_memory` | Every byte of an accepted buffer is memory the Cell itself may write, so the kernel copying into it cannot touch kernel memory. |
+| `only_svc_is_a_system_call` | Any exception other than `svc` stops the Cell. |
+| `call_respects_grants` | `call` never runs a Function missing from the Cell's grants, and returns either an error or a length that fits the Cell's buffer. |
+| `errors_are_recognisable` | Error codes are distinct and at or above `0xffff_ffff_ffff_fff0`, as the Cell prompt promises. |
+| `cell_layout_fits_the_window` | Code, arguments, result and stack fit in the window without overlapping. |
+
+```sh
+cargo install --locked kani-verifier && cargo kani setup   # once
+cd verify && cargo kani        # about 15 s
+cd verify && cargo test        # the same functions on concrete values
+```
+
+**What is trusted.** `walk` in `isolation.rs` is a model of how the AArch64
+MMU reads these tables (stage 1, 4 KiB granule, 39-bit addresses, starting at
+level 1, no hierarchical permissions). It is written from the Arm
+Architecture Reference Manual, not proved against it. The proofs also do not
+cover the assembly that switches to EL0 and back (`cell.rs`,
+`exceptions.rs`), the TLB and cache maintenance, or the register settings in
+`mmu::init` (MAIR, TCR, SCTLR). Changing an isolation rule and running
+`cargo kani` shows at once which property breaks; we checked that by
+breaking the rules on purpose (opening a kernel block to EL0, widening the
+buffer check by one byte).
+
+## 2. Proof-carrying Cells
+
+A Function can have a **spec**: a Lean proposition about what it returns.
+Specs are trusted and live in [`proofs/Gen/Specs/`](../proofs/Gen/Specs),
+one file per Function, marked with `-- function: package#name`. The spec of
+`money#split`:
+
+```lean
+def spec (p : Program) : Prop :=
+  p.params = ["total", "people"] ∧
+  ∀ total people : Int, 0 ≤ total → 0 < people →
+    ∃ shares : List Int,
+      p.run [total, people] = [("shares", .list shares)] ∧
+      shares.length = people.toNat ∧
+      shares.sum = total ∧
+      ∀ a ∈ shares, ∀ b ∈ shares, a ≤ b + 1
+```
+
+One share per person, the shares add up to exactly the total, and no share is
+more than 1 larger than another.
+
+### The Cell language
+
+A proof needs a program with a meaning Lean knows. Assembly has none, so a
+Function with a spec is not written in assembly. The model writes a
+`Gen.Program` in a small language defined in
+[`proofs/Gen/Cell.lean`](../proofs/Gen/Cell.lean): integer parameters read
+by name, integer expressions (`+ - * / %`, comparisons, `ite`), and result
+fields that are an integer or a list of integers built element by element.
+`Program.run` gives each program its meaning. The language has no loops
+other than building a list, no memory and no system calls, so every program
+terminates and a proved Cell has no grants.
+
+### The pipeline
+
+On a function fault for a Function that has a spec:
+
+1. The Generator sends the model the language, the spec and the exact theorem
+   to prove (`theorem cell_correct : Gen.Specs.MoneySplit.spec cell`). The
+   model answers with `{"cell": {"program": ..., "proof": ...}}`.
+2. The host (`tools/pcc.py`, through the model bridge) screens the text and
+   refuses anything that could change how Lean reads the check rather than
+   prove it: `sorry`, `axiom`, `native_decide`, `#` commands, attributes,
+   `set_option`, macros, notation, syntax, `namespace`/`section`/`end`, and
+   `Lean.` meta-programming.
+3. Lean elaborates the program and proof as their own module. A second module,
+   written by the host, states the spec theorem by its full name and assigns
+   the model's proof to it, prints the axioms it depends on (only `propext`,
+   `Classical.choice` and `Quot.sound` are allowed), prints the program as
+   JSON, and evaluates it on the call's arguments.
+4. `tools/pcc.py` compiles the program to AArch64. The kernel test-runs the
+   Cell with the call's arguments and requires the output to equal Lean's
+   evaluation byte for byte; this checks the compiler, not the model.
+5. The Cell is registered as a `ProvedCell` and kept in the Store with its
+   parameter names.
+
+If Lean rejects the proof, its messages go back to the model, up to six
+times. The fake model shows the loop: its first program forgets the
+remainder, Lean rejects the proof, and the second is accepted.
+
+```
+gen: model calls money#split {"people":3,"total":1000}
+gen: function fault: money#split does not exist, generating a Cell
+gen: money#split has a spec, so its Cell must come with a proof
+gen: proof attempt 1 for money#split rejected: Cell.lean:29:8: error: Tactic `rewrite` failed: ...
+gen: Lean accepted the proof for money#split; compiled to 638 bytes
+gen: proved Cell for money#split passed its test run: {"shares":[334,333,333]} (Lean agrees)
+```
+
+![money#split generated with a proof](images/proved-split.png)
+
+A Function without a spec still gets an ordinary assembly Cell, checked by
+its test run only. So does every Function when the host has no Lean.
+
+### Trying it with a real model
+
+The flow was run with `--model manual`, with each request answered by a fresh
+model instance that saw only that request (the OS's system prompt and
+messages) and could not run Lean itself. Asked "1000円を3人で割り勘したい", it
+called `money#split`; its first proof used a lemma name that does not exist
+in Lean core (`Int.emod_add_ediv`); with Lean's message it fixed that line,
+and the second proof was accepted. Its program differed from the example
+(it adds the 0/1 comparison directly instead of an `ite`). The compiled Cell
+returned `{"shares":[334,333,333]}`, matching Lean.
+
+### What the guarantee is
+
+If a proved Cell returns a result, that result is `Program.run` of the
+proved program on its arguments, and so it meets the spec whenever the
+spec's preconditions hold. Two things can still stop a Cell instead:
+
+- **64-bit overflow.** Lean's `Int` is unbounded; the machine's is not. The
+  compiled code checks every addition, subtraction, multiplication and the
+  one overflowing division, and on overflow writes `{"error":"OVERFLOW"}`.
+- **Too large a result** for the 64 KiB buffer: `{"error":"RESULT_TOO_LARGE"}`.
+
+Arguments must be 64-bit integers by the parameter names; anything else is
+`INVALID_ARGUMENT` before the Cell runs.
+
+**What is trusted.** The Lean kernel; `Gen/Cell.lean` (the meaning of the
+language) and the specs; the screening and checking in `tools/pcc.py`; and
+the compiler in `tools/pcc.py`. The compiler is not proved. Two checks stand
+in for that: every Cell's first run must match Lean's evaluation, and
+`tools/pcc_selftest.py` compiles hundreds of random programs, runs them in
+an emulator with the kernel's calling convention, and compares them with
+Lean on edge-case arguments (zero, negatives, `INT64_MIN`, `INT64_MAX`).
+It found no mismatch over 3,600 runs, and it catches a deliberately broken
+`%`. A spec says only what it says: a spec that is too weak admits a wrong
+program. Specs are written by people for now.
+
+```sh
+cd proofs && lake build
+tools/pcc.py check money#split proofs/examples/money_split/program.lean \
+    proofs/examples/money_split/proof.lean '{"total":1000,"people":3}'
+pip install unicorn && tools/pcc_selftest.py
+tools/qemu.py --model fake --type "split 1000 between 3"
+```
+
+## Next
+
+- Let the model propose a spec for a new Function, shown to the user in
+  plain words before it is trusted.
+- Prove the compiler (or generate the AArch64 from Lean and check it with a
+  Lean model of the instructions it uses).
+- Bring the Arm MMU model closer to the architecture, or check it against
+  Arm's machine-readable specification.
+- Move the proof checker on-device, behind the same `Toolchain` interface.
