@@ -12,7 +12,9 @@ two places:
    together with the program, and the Cell runs only if Lean accepts it.
 
 The first says a bad Cell cannot hurt the system. The second says a Cell
-gives the right answer.
+gives the right answer, by the spec. A third piece, **contracts** (section
+3), is about where the spec comes from when nobody wrote one: the user
+accepts it, on one screen, after Lean has checked it against examples.
 
 ## 1. Isolation, model-checked
 
@@ -199,7 +201,8 @@ an emulator with the kernel's calling convention, and compares them with
 Lean on edge-case arguments (zero, negatives, `INT64_MIN`, `INT64_MAX`).
 It found no mismatch over 3,600 runs, and it catches a deliberately broken
 `%`. A spec says only what it says: a spec that is too weak admits a wrong
-program. Specs are written by people for now.
+program. Specs in `proofs/Gen/Specs/` are written by people; for every
+other Function the user accepts the spec as a contract (section 3).
 
 ```sh
 cd proofs && lake build
@@ -210,13 +213,105 @@ pip install unicorn && tools/pcc_selftest.py
 tools/qemu.py --model fake --type "split 1000 between 3"
 ```
 
+## 3. Contracts: who says the spec is right?
+
+A proof shows that code meets its spec, not that the spec is what the user
+meant. Intent is not formal, so that last step cannot be proved. gen puts it
+where a person can check it in seconds: a short contract with concrete
+examples, accepted with one tap, and makes Lean stand behind everything the
+contract screen claims.
+
+### The flow
+
+When a Function is missing and has no spec in `proofs/Gen/Specs/`:
+
+1. **A spec model writes the contract** in its own conversation
+   (`kernel/src/contract.rs`). It sees the user's request and the call, and
+   answers with a title, one or two plain sentences, short labels, a risk
+   level, Lean bodies for `pre` and `post`, two or three examples and one or
+   two plausible wrong answers. If the Function cannot be written in the
+   Cell language (it needs text, randomness or the clock) it says so and an
+   ordinary Cell is generated instead.
+2. **Lean checks the contract** (`pcc.check_spec`). gen writes the
+   signatures and the spec around the model's bodies, so every generated
+   spec has the same shape:
+   ```lean
+   def spec (p : Program) : Prop :=
+     p.params = ["x", "y"] ∧ ∀ x y : Int, pre x y → post x y (p.run [x, y])
+   ```
+   Each example becomes a theorem `pre args ∧ post args result`, and each
+   wrong answer a theorem `pre args ∧ ¬ post args result`. A spec that does
+   not accept its own examples, or does not rule out its wrong answers,
+   goes back to the spec model with Lean's message and never reaches the
+   user.
+3. **The user reads one screen**: the sentences, the examples and the
+   answers it rules out, rendered by the OS from the checked data (not
+   prose from the model), as many as fit. "これで作る" accepts it; typing
+   what is wrong sends it back to the spec model for a revision, which is
+   checked and shown again; "やめる" declines it and the call fails with
+   `CANCELLED`.
+4. **A separate implementation model** gets only the accepted spec, never
+   the user's request, and must prove `spec cell` as in section 2. The same
+   misunderstanding cannot slip into both the contract and the code.
+5. **Risk sets the friction.** A contract the spec model marks `low` (the
+   user will not act on the answer) is accepted without asking; it is still
+   checked and still binds the code. Anything about money, dates, health or
+   sending is `high` and needs the tap. (A Function with side effects cannot
+   be written in the Cell language yet; when it can, it will always ask.)
+6. **"That is wrong" is a spec fault.** The code is proved to meet the
+   contract, so if the user says a result is wrong, the contract was wrong.
+   The Generator sends `{"specFault": ...}`; gen drops the Function and
+   reopens its contract with the user's complaint, then regenerates the
+   code from the new contract.
+
+The accepted contract is stored with the Cell, so a spec fault works after
+a reboot too.
+
+| The contract | Revised by typing | The result |
+| --- | --- | --- |
+| ![First contract](images/contract-live-c1.png) | ![Revised contract](images/contract-live-c2.png) | ![Result](images/contract-live-after.png) |
+
+These screens come from a run in which every model request was answered by
+a fresh model instance that saw only that request. Asked
+"飲み会代12000円を男性3人と女性2人で割り勘したい。男性は女性の1.5倍払う感じで",
+the Generator called a new `money#split_weighted`. The spec model's first
+`post` walked the list by index, which `simp` could not decide on the
+examples; with Lean's message it rewrote the check as a recursive Bool
+function, and the contract on the left was shown: shares within 1 yen of
+the exact weighted amount, adding up to 12000. The user typed
+"100円単位にして。端数は男性の1人目（幹事）が払う"; the revised contract (middle)
+rounds everyone else down to 100 yen and rules out both rounding the men up
+and 1-yen amounts. After the tap, the implementation model's first proof
+used a lemma name that does not exist; its second was accepted (1,679 bytes
+of code). The Generator then had to re-call the Function with the
+contract's five integer parameters instead of its own `weights` list; the
+error now names them. The result: 3,000 / 2,700 / 2,700 / 1,800 / 1,800.
+
+With the fake model, `tools/qemu.py --model fake --type "チップを計算して"`
+shows the contract for `tip#compute`; tap "これで作る" at 95,365.
+
+### What this does and does not guarantee
+
+- The examples and wrong answers on the screen are exactly what Lean
+  checked, and the code is proved to meet the contract the user accepted.
+- The user's tap is the only link between the contract and intent. Short
+  sentences and concrete examples make that check cheap, not infallible: a
+  contract can still be right on every example shown and wrong elsewhere.
+  The examples are the model's choice; picking them adversarially (cases
+  where likely readings disagree) is future work.
+- The spec model is trusted to write sentences that match its Lean. The
+  examples are the check on that: a sentence that disagrees with the
+  examples next to it is visible on the same screen.
+
 ## Next
 
 [prior-art.md](prior-art.md) surveys the research this builds on and
 records what was adopted, deferred and rejected, and why.
 
-- Let the model propose a spec for a new Function, shown to the user in
-  plain words before it is trusted.
+- Choose contract examples where plausible readings of the request
+  disagree, so one tap settles the ambiguity that matters.
+- Reuse checked contract pieces (sums, rounding, fairness) instead of
+  writing every `post` from scratch.
 - Prove the compiler (or generate the AArch64 from Lean and check it with a
   Lean model of the instructions it uses).
 - Bring the Arm MMU model closer to the architecture, or check it against

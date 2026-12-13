@@ -19,8 +19,11 @@ use serde_json::{json, Value};
 use crate::model::{Message, ModelBackend, Toolchain};
 
 const MAX_SPEC_ATTEMPTS: usize = 4;
-/// At most this many examples and wrong answers are shown (all are checked).
-const SHOWN: usize = 2;
+/// How much of the contract fits on one screen, from most to least:
+/// (examples, wrong answers, long explanations). All examples and wrong
+/// answers are checked by Lean whether or not they are shown.
+const DENSITY: [(usize, usize, bool); 4] = [(2, 2, true), (2, 1, true), (1, 1, false), (1, 0, false)];
+pub const DENSITIES: usize = DENSITY.len();
 
 pub const ACCEPT: &str = "gen_spec_accept";
 pub const CANCEL: &str = "gen_spec_cancel";
@@ -165,8 +168,8 @@ notation, namespace, section, end.
 Answer with exactly one line of JSON and nothing else:
 {{"spec":{{
   "title": "what the Function does, in the user's language, under 30 characters",
-  "summary": ["one to three short sentences in the user's language, a plain statement of the contract"],
-  "labels": {{"<param or result field>": "short name in the user's language"}},
+  "summary": ["one or two short sentences in the user's language, a plain statement of the contract"],
+  "labels": {{"<param or result field>": "very short name in the user's language (1-2 words)"}},
   "risk": "high if the user will act on the result (money, dates, health, sending...), else low",
   "params": ["lowercase_names"],
   "helpers": "optional Lean defs used by pre/post, or empty",
@@ -176,7 +179,8 @@ Answer with exactly one line of JSON and nothing else:
   "wrong": [{{"args": {{...}}, "result": {{...}}, "why": "why it is wrong, in the user's language"}}]
 }}}}
 Give two or three examples (the first one with the arguments of the call)
-and one or two wrong answers."##
+and one or two wrong answers. The contract, examples and two buttons must
+fit on one 360x720 phone screen, so keep everything short."##
     )
 }
 
@@ -216,8 +220,10 @@ fn case_text(spec: &Value, case: &Value) -> String {
     format!("{} → {}", params.join(", "), result.join(", "))
 }
 
-/// The confirmation screen, as an A2UI createSurface message.
-pub fn surface(id: &str, draft: &Draft) -> String {
+/// The confirmation screen, as an A2UI createSurface message. `density`
+/// 0 shows the most; higher values drop examples until it fits the screen.
+pub fn surface(id: &str, draft: &Draft, density: usize) -> String {
+    let (shown_examples, shown_wrong, long) = DENSITY[density.min(DENSITY.len() - 1)];
     let spec = &draft.spec;
     let ja = japanese(spec);
     let t = |ja_text: &'static str, en: &'static str| if ja { ja_text } else { en };
@@ -243,10 +249,10 @@ pub fn surface(id: &str, draft: &Draft) -> String {
         text(&mut components, &mut children, String::from(line), "");
     }
     text(&mut components, &mut children, String::from(t("例", "Examples")), "caption");
-    for case in spec["examples"].as_array().into_iter().flatten().take(SHOWN) {
+    for case in spec["examples"].as_array().into_iter().flatten().take(shown_examples) {
         text(&mut components, &mut children, case_text(spec, case), "");
     }
-    let wrong: Vec<&Value> = spec["wrong"].as_array().into_iter().flatten().take(SHOWN).collect();
+    let wrong: Vec<&Value> = spec["wrong"].as_array().into_iter().flatten().take(shown_wrong).collect();
     if !wrong.is_empty() {
         text(&mut components, &mut children, String::from(t("こうはなりません", "Never this")), "caption");
         for case in wrong {
@@ -257,10 +263,13 @@ pub fn surface(id: &str, draft: &Draft) -> String {
     text(
         &mut components,
         &mut children,
-        String::from(t(
-            "Lean で確認済み: 例はこの約束を満たし、誤答は約束が拒否します。OK なら、この約束を満たすことを証明できたコードだけが動きます。",
-            "Checked by Lean: the examples meet this contract and the wrong answers break it. If you accept, only code proved to meet it will run.",
-        )),
+        String::from(match long {
+            true => t(
+                "Lean で確認済み: 例はこの約束を満たし、誤答は約束が拒否します。OK なら、この約束を満たすことを証明できたコードだけが動きます。",
+                "Checked by Lean: the examples meet this contract and the wrong answers break it. If you accept, only code proved to meet it will run.",
+            ),
+            false => t("Lean で確認済み。OK なら、約束を満たすと証明されたコードだけが動きます。", "Checked by Lean. Only code proved to meet it will run."),
+        }),
         "caption",
     );
     components.push(json!({"id": "actions", "component": "Row", "children": ["accept", "cancel"]}));

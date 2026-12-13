@@ -119,7 +119,7 @@ impl Generator {
                 Called::Done(value) => results.push(value),
                 Called::Confirm { id, args, draft } => {
                     crate::println!("gen: showing the contract for {id}; waiting for the user");
-                    show(renderer, &contract::surface(&id, &draft));
+                    show_contract(renderer, &id, &draft);
                     self.pending = Some(Pending { calls, id, args, draft });
                     return Ok(None);
                 }
@@ -159,7 +159,7 @@ impl Generator {
                 let language = self.toolchain.prover().unwrap_or_default();
                 match contract::draft(&mut *self.backend, &mut *self.toolchain, &language, conversation)? {
                     Some(draft) => {
-                        show(renderer, &contract::surface(&id, &draft));
+                        show_contract(renderer, &id, &draft);
                         self.pending = Some(Pending { calls, id, args, draft });
                         Ok(None)
                     }
@@ -292,6 +292,14 @@ impl Generator {
                 Ok(()) => result = registry().call(id, &args),
                 Err(e) => crate::println!("gen: could not generate {id}: {e}"),
             }
+        }
+        // A proved Cell takes integer arguments named by its contract, which
+        // the caller could not know before the Function existed: say them.
+        if let (Err(function::Error::InvalidArgument(why)), Some(Implementation::ProvedCell { params, .. })) =
+            (&result, registry().get(id).map(|f| &f.implementation))
+        {
+            return Called::Done(json!({ "id": id, "error": "INVALID_ARGUMENT",
+                "message": format!("{why}; call it with integer arguments named {}", params.join(", ")) }));
         }
         Called::Done(call_result(id, result))
     }
@@ -523,6 +531,17 @@ strings, newlines as
         spec = spec.spec,
         theorem = spec.theorem,
     )
+}
+
+/// Show a contract, with as many examples as fit on the screen.
+fn show_contract(renderer: &mut Renderer, id: &str, draft: &Draft) {
+    for density in 0..contract::DENSITIES {
+        show(renderer, &contract::surface(id, draft, density));
+        if renderer.content_height(SCREEN_WIDTH) <= SCREEN_HEIGHT {
+            return;
+        }
+    }
+    crate::println!("gen: the contract for {id} does not fit the screen");
 }
 
 /// Replace the screen with `message` (a createSurface).

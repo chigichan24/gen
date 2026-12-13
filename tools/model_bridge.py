@@ -264,6 +264,9 @@ def fake_complete(system, messages):
     lowered = text.lower()
     if "han" in lowered or "漢字" in text:
         return han_unification()
+    if "wrong" in lowered or "違う" in text:
+        return json.dumps({"specFault": {"id": "tip#compute", "args": {"bill": 4000, "percent": 15},
+                                         "reason": text}}, ensure_ascii=False)
     if "tip" in lowered or "チップ" in text:
         return json.dumps({"callFunction": {"id": "tip#compute", "args": {"bill": 4000, "percent": 15}}})
     if "split" in lowered:

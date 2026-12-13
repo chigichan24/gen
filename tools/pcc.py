@@ -51,7 +51,7 @@ FORBIDDEN = [
     r"\bnotation\b", r"\binfixl?\b", r"\binfixr\b", r"\bprefix\b", r"\bpostfix\b",
     r"\bset_option\b", r"\baxiom\b", r"\bunsafe\b", r"\bpartial\b", r"\bopaque\b",
     r"\bextern\b", r"\bimplemented_by\b", r"\binitialize\b", r"\bbuiltin_initialize\b",
-    r"\battribute\b", r"\brun_\w+", r"\bsorry\b", r"\badmit\b", r"\bnative_decide\b",
+    r"\battribute\b", r"\brun_(?:cmd|tac|elab|meta)\b", r"\bsorry\b", r"\badmit\b", r"\bnative_decide\b",
     r"\bLean\.", r"\bdeclare_\w+", r"\bscoped\b", r"\blocal\b",
 ]
 
