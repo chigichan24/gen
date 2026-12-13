@@ -6,8 +6,11 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod exceptions;
 mod gic;
+mod heap;
 mod irq;
 mod timer;
 mod uart;
@@ -62,6 +65,13 @@ extern "C" fn kmain() -> ! {
         "gen: timer ticked {} times at {} Hz",
         timer::ticks(),
         timer::TICK_HZ
+    );
+    let mut functions = alloc::vec::Vec::new();
+    functions.push(alloc::string::String::from("clock#now"));
+    println!(
+        "gen: heap works: {:?} ({} bytes used)",
+        functions,
+        heap::used()
     );
     println!("gen: nothing is installed; everything will be generated on demand");
     exit_qemu(0)

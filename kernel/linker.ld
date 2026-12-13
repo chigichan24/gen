@@ -25,5 +25,8 @@ SECTIONS
     . += 0x10000; /* 64 KiB boot stack */
     __stack_top = .;
 
+    . = ALIGN(4096);
+    __heap_start = .; /* 16 MiB kernel heap, see src/heap.rs */
+
     /DISCARD/ : { *(.comment) *(.eh_frame*) }
 }
