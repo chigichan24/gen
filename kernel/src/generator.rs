@@ -263,7 +263,8 @@ A2UI messages (always "version": "1.0", always surfaceId "main"):
 Components form a flat list; exactly one has "id":"root". Ids use letters,
 digits and underscores. Supported components:
 - Column {{children:[ids]}}, Row {{children:[ids]}}, Card {{child:id}}
-- Text {{text, variant: "h1"|"body"|"caption"}}; text may start with "# " for a title
+- Text {{text, variant: "body"|"caption"}}; for a heading, start the text
+  with "# " (Markdown). There is no other variant.
 - Button {{child:id of a Text, variant:"primary" optional, action:{{"event":{{"name":..., "context":{{...}}}}}}}}
 - Divider {{}}, TextField {{label, value}}, CheckBox {{label, value}}, Icon {{name}}
 Any string value may be {{"@path":"/a/b"}} to read the dataModel.
@@ -273,7 +274,7 @@ values; to let the user change something, give them a Button.
 
 The screen does not scroll, so everything must fit in 720px. Sizes, with
 the full 328px width: body text is about 20 characters per 20px line; a
-title ("# " or h1) about 13 characters per 28px line; caption about 40
+heading ("# ") about 13 characters per 28px line; caption about 40
 characters per 12px line. A Button is its label plus 24px; a Card adds
 24px; components are 10px apart. A Row splits the width evenly: a Button
 label fits about 8 characters with two in a Row, 4 with three, or words
