@@ -11,7 +11,7 @@ can see. Real hardware comes after the concepts hold up.
 | 3 | Functions | A registry of AppFunctions-shaped descriptors; a Cell calls a device Function (`clock#now`). **Done.** |
 | 4 | Surfaces | An A2UI 1.0 subset (`createSurface`, `updateComponents`, `updateDataModel`) drawn on virtio-gpu; virtio-input sends back `action`. **Done.** |
 | 5 | Generator | Intents go through the model backend; it returns A2UI and Function calls. **Done** with a host bridge over virtio-console (fake and Claude backends). |
-| 6 | Function fault | A call to a missing Function makes the Generator write a Cell, which is checked, registered and retried |
+| 6 | Function fault | A call to a missing Function makes the Generator write a Cell, which is checked, registered and retried. **Done:** a failed test run goes back to the model for repair. |
 | 7 | Store | Cells and data models survive a reboot on virtio-blk; unused Cells are evicted |
 
 ## Running the kernel
@@ -39,9 +39,25 @@ tools/qemu.py --model fake --tap 180,264 --tap 180,136 --tap 180,136 --screensho
 tools/qemu.py --model anthropic --interactive
 ```
 
-| Home (static) | After "Count my taps" and two taps (fake model) |
-| --- | --- |
-| ![Home](images/home-surface.png) | ![Counter](images/counter.png) |
+| Home (static) | After "Count my taps" and two taps | After typing "roll a die" |
+| --- | --- | --- |
+| ![Home](images/home-surface.png) | ![Counter](images/counter.png) | ![Dice](images/dice.png) |
+
+Typing "roll a die" shows a function fault. `dice#roll` does not exist, so
+the Generator asks the model for a Cell, assembles it on the host, and test
+runs it. The fake model's first Cell reads kernel memory on purpose; the
+fault goes back to the model, and the second Cell passes and is registered:
+
+```
+gen: model calls dice#roll {}
+gen: function fault: dice#roll does not exist, generating a Cell
+gen: Cell attempt 1 for dice#roll failed: test run faulted: exception class 0x24 at 0x47e00040 (offset 0x40 into the Cell), address 0x40080000
+gen: Cell for dice#roll passed its test run: {"value":1} (150 bytes of code)
+```
+
+Assembling needs `clang` (or `aarch64-linux-gnu-as`) on the host. The
+assembler sits behind its own kernel interface (`Toolchain`) so it can move
+on-device later.
 
 Expected serial output:
 

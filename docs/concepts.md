@@ -105,8 +105,9 @@ exist, the call **faults**, much like a page fault in a classic kernel:
 1. A call names a Function that the registry does not hold.
 2. The Generator writes a Cell that implements it, using only Functions that
    already exist.
-3. The core checks the Cell against the declared schema and runs its tests in
-   isolation.
+3. The core assembles the Cell and test-runs it in isolation with the
+   arguments of the call that faulted. A fault or a non-JSON result goes back
+   to the model with the details, for up to three attempts.
 4. The Function is registered and the original call is retried.
 
 This **function fault** is the heart of gen. It is how the system starts
