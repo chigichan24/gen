@@ -1,0 +1,15 @@
+[package]
+name = "gen-verify"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Host-side checks of kernel code that has no hardware dependencies.
+# `cargo kani` model-checks the harnesses in kernel/src/isolation.rs;
+# `cargo test` runs the same functions on concrete values.
+[lib]
+path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

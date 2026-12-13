@@ -14,27 +14,23 @@ use alloc::vec::Vec;
 
 use crate::exceptions::TrapFrame;
 use crate::function::{self, registry};
-use crate::mmu::{USER_WINDOW, USER_WINDOW_SIZE};
+use crate::isolation::{self, CallStep, ARGS_AT, CODE_MAX, IO_SIZE, OUT_AT, STACK_TOP, Trap};
+use crate::mmu::USER_WINDOW;
 
 /// Cell system call numbers. This list is the whole kernel surface a Cell sees.
 pub mod sys {
     /// exit(code) -> never returns
-    pub const EXIT: u64 = 0;
+    pub const EXIT: u64 = crate::isolation::SYS_EXIT;
     /// log(ptr, len) -> 0, or an error if the buffer is outside the Cell
-    pub const LOG: u64 = 1;
+    pub const LOG: u64 = crate::isolation::SYS_LOG;
     /// call(id_ptr, id_len, args_ptr, args_len, out_ptr, out_cap)
     ///   -> bytes of JSON written to out, or an error
-    pub const CALL: u64 = 2;
+    pub const CALL: u64 = crate::isolation::SYS_CALL;
 }
 
-pub const ERR_BAD_BUFFER: u64 = u64::MAX;
-pub const ERR_NO_SUCH_CALL: u64 = u64::MAX - 1;
-/// The Function is not in this Cell's grants.
-pub const ERR_NOT_GRANTED: u64 = u64::MAX - 2;
-/// No such Function. Step 6 turns this into a function fault.
-pub const ERR_NOT_FOUND: u64 = u64::MAX - 3;
-pub const ERR_BAD_ARGUMENT: u64 = u64::MAX - 4;
-pub const ERR_OUT_TOO_SMALL: u64 = u64::MAX - 5;
+pub use crate::isolation::{
+    ERR_BAD_ARGUMENT, ERR_BAD_BUFFER, ERR_NOT_FOUND, ERR_NO_SUCH_CALL,
+};
 
 /// How a Cell finished.
 #[derive(Debug)]
@@ -58,16 +54,8 @@ impl core::fmt::Display for Outcome {
     }
 }
 
-// User window layout while a Cell runs:
-//   [0, 1 MiB)            code
-//   [1 MiB, +64 KiB)      arguments (JSON) for a Cell that implements a Function
-//   [+64 KiB, +64 KiB)    result buffer
-//   ... stack, growing down from the top of the window
-const CODE_MAX: usize = 1024 * 1024;
-const ARGS_AT: u64 = USER_WINDOW + CODE_MAX as u64;
-const IO_SIZE: u64 = 64 * 1024;
-const OUT_AT: u64 = ARGS_AT + IO_SIZE;
-const STACK_TOP: u64 = USER_WINDOW + USER_WINDOW_SIZE;
+// The user window layout while a Cell runs is in `isolation` (CODE_MAX,
+// ARGS_AT, OUT_AT, STACK_TOP), where Kani checks that the areas fit.
 static mut RUNNING: bool = false;
 
 // enter_user(entry, user_sp, a0..a3) saves the kernel's callee-saved registers and
@@ -214,7 +202,7 @@ impl core::fmt::Display for CellError {
 }
 
 fn run_with(code: &[u8], grants: &[&str], args: [u64; 4]) -> Outcome {
-    assert!(code.len() <= CODE_MAX, "Cell too large");
+    assert!(code.len() as u64 <= CODE_MAX, "Cell too large");
     let dst = USER_WINDOW as *mut u8;
     // SAFETY: the user window is mapped, writable by the kernel, and no
     // Cell is running, so nothing else uses it.
@@ -247,18 +235,18 @@ unsafe fn sync_icache(start: u64, len: u64) {
 
 /// Synchronous exception from EL0: a system call or a fault.
 pub fn handle_from_el0(frame: &mut TrapFrame, esr: u64, far: u64) {
-    let class = (esr >> 26) & 0x3f;
-    if class != 0x15 {
+    let number = match isolation::classify(esr, frame.x[8]) {
+        Trap::Syscall(number) => number,
         // Not an SVC: the Cell faulted. Stop it and keep the details.
         // SAFETY: single core, and the Cell is not running any more.
-        unsafe {
+        Trap::Fault { class } => unsafe {
             LAST_FAULT = Some((class, frame.elr, far));
             leave_user(FAULTED);
-        }
-    }
+        },
+    };
 
     let args = &frame.x;
-    frame.x[0] = match args[8] {
+    frame.x[0] = match number {
         sys::EXIT => unsafe { leave_user(args[0]) },
         sys::LOG => log(args[0], args[1]),
         sys::CALL => call(args[0], args[1], args[2], args[3], args[4], args[5]),
@@ -268,9 +256,7 @@ pub fn handle_from_el0(frame: &mut TrapFrame, esr: u64, far: u64) {
 
 /// Borrow a buffer from the Cell, if it lies entirely inside the user window.
 fn user_bytes(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
-    let inside = ptr >= USER_WINDOW
-        && len <= USER_WINDOW_SIZE
-        && ptr.checked_add(len).is_some_and(|end| end <= USER_WINDOW + USER_WINDOW_SIZE);
+    let inside = isolation::user_range_ok(ptr, len);
     // SAFETY: the range was checked to lie inside the user window, which
     // only the running Cell and this call use.
     inside.then(|| unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
@@ -291,24 +277,29 @@ fn log(ptr: u64, len: u64) -> u64 {
 }
 
 fn call(id_ptr: u64, id_len: u64, args_ptr: u64, args_len: u64, out_ptr: u64, out_cap: u64) -> u64 {
-    let (Some(id), Some(args), Some(out)) = (
-        user_str(id_ptr, id_len),
-        user_str(args_ptr, args_len),
-        user_bytes(out_ptr, out_cap),
-    ) else {
+    let id = user_str(id_ptr, id_len);
+    let (args, out) = (user_str(args_ptr, args_len), user_bytes(out_ptr, out_cap));
+    // SAFETY: GRANTS is only written by `run` before the Cell starts.
+    let grants = unsafe { &*(&raw const GRANTS) };
+    // The permission decision is `isolation::call_decision`, which Kani
+    // checks never lets an ungranted call through.
+    let buffers_ok = args.is_some() && out.is_some();
+    match isolation::call_decision(id, buffers_ok, grants, None, out_cap) {
+        CallStep::Invoke => {}
+        CallStep::Return(value) => return value,
+    }
+    let (Some(id), Some(args), Some(out)) = (id, args, out) else {
         return ERR_BAD_BUFFER;
     };
-    // SAFETY: GRANTS is only written by `run` before the Cell starts.
-    let granted = unsafe { (*(&raw const GRANTS)).iter().any(|g| g == id) };
-    if !granted {
-        return ERR_NOT_GRANTED;
-    }
     match registry().call(id, args) {
-        Ok(result) if result.len() <= out.len() => {
-            out[..result.len()].copy_from_slice(result.as_bytes());
-            result.len() as u64
-        }
-        Ok(_) => ERR_OUT_TOO_SMALL,
+        Ok(result) => match isolation::call_decision(Some(id), true, grants, Some(result.len() as u64), out_cap) {
+            CallStep::Return(len) if len <= out_cap => {
+                out[..result.len()].copy_from_slice(result.as_bytes());
+                len
+            }
+            CallStep::Return(err) => err,
+            CallStep::Invoke => ERR_BAD_ARGUMENT,
+        },
         Err(function::Error::NotFound) => ERR_NOT_FOUND,
         Err(function::Error::InvalidArgument(why)) => {
             crate::println!("gen: {id} rejected its arguments: {why}");

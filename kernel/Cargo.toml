@@ -33,3 +33,7 @@ serde_json = { version = "1", default-features = false, features = ["alloc"] }
 [features]
 # Boot into the conformance harness instead of the shell (tools/conformance.py).
 conformance = []
+
+[lints.rust]
+# Kani harnesses in src/isolation.rs; see verify/.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

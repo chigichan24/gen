@@ -9,29 +9,13 @@
 //! | 0x47e0_0000..0x4800_0000  | 2 MiB    | RAM: user window | EL0 and kernel, kernel cannot execute |
 //!
 //! Everything else is unmapped, so a stray access faults instead of
-//! silently touching memory. The user window is where the first Cell will
-//! live in roadmap step 2.
+//! silently touching memory. Cells run in the user window. The entries are
+//! built by `isolation::build_tables`, whose guarantees are model-checked.
 
 use core::arch::asm;
 
-const RAM_START: u64 = 0x4000_0000;
-const RAM_SIZE: u64 = 128 * 1024 * 1024; // matches `-m 128M`
-const BLOCK_2M: u64 = 2 * 1024 * 1024;
-
-pub const USER_WINDOW: u64 = RAM_START + RAM_SIZE - BLOCK_2M;
-pub const USER_WINDOW_SIZE: u64 = BLOCK_2M;
-
-// Descriptor bits.
-const VALID_BLOCK: u64 = 0b01;
-const VALID_TABLE: u64 = 0b11;
-const ATTR_DEVICE: u64 = 0 << 2; // MAIR index 0
-const ATTR_NORMAL: u64 = 1 << 2; // MAIR index 1
-const AP_EL1_ONLY: u64 = 0b00 << 6;
-const AP_EL0_RW: u64 = 0b01 << 6;
-const INNER_SHAREABLE: u64 = 0b11 << 8;
-const ACCESSED: u64 = 1 << 10;
-const PXN: u64 = 1 << 53; // kernel may not execute
-const UXN: u64 = 1 << 54; // user may not execute
+use crate::isolation::build_tables;
+pub use crate::isolation::{USER_WINDOW, USER_WINDOW_SIZE};
 
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
@@ -45,19 +29,9 @@ pub fn init() {
     unsafe {
         let l1 = &mut *(&raw mut LEVEL1);
         let l2 = &mut *(&raw mut LEVEL2_RAM);
-
-        l1.0[0] = 0 | VALID_BLOCK | ATTR_DEVICE | AP_EL1_ONLY | ACCESSED | PXN | UXN;
-        l1.0[1] = (&raw const LEVEL2_RAM as u64) | VALID_TABLE;
-
-        let normal = VALID_BLOCK | ATTR_NORMAL | INNER_SHAREABLE | ACCESSED;
-        for i in 0..(RAM_SIZE / BLOCK_2M) {
-            let addr = RAM_START + i * BLOCK_2M;
-            l2.0[i as usize] = if addr == USER_WINDOW {
-                addr | normal | AP_EL0_RW | PXN
-            } else {
-                addr | normal | AP_EL1_ONLY | UXN
-            };
-        }
+        // The entries come from `isolation`, where Kani proves what they
+        // allow (docs/verification.md).
+        build_tables(&mut l1.0, &mut l2.0, &raw const LEVEL2_RAM as u64);
 
         let mair: u64 = 0x04 | (0xff << 8); // 0: Device-nGnRE, 1: Normal write-back
         let tcr: u64 = 25            // T0SZ: 39-bit addresses

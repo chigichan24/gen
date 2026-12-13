@@ -1,0 +1,429 @@
+//! The rules that keep a Cell inside its box, as plain functions.
+//!
+//! Everything here is pure: no registers, no assembly, no global state. The
+//! kernel uses these functions to build its page tables (`mmu.rs`) and to
+//! check what a Cell hands to a system call (`cell.rs`). Because they are
+//! pure, the same source also compiles on the host, where the harnesses at
+//! the bottom of this file are model-checked with Kani (see `verify/` and
+//! `docs/verification.md`). Kani explores every value of the symbolic
+//! inputs, so a passing harness is a proof for all inputs, not a test of a
+//! few.
+//!
+//! The one piece that is a model rather than kernel code is `walk`, which
+//! describes how the AArch64 MMU reads these tables (stage 1, 4 KiB granule,
+//! 39-bit addresses, starting at level 1). The proofs are about the tables
+//! the kernel really builds, as that model of the hardware sees them.
+
+// ---------------------------------------------------------------- memory map
+
+pub const RAM_START: u64 = 0x4000_0000;
+pub const RAM_SIZE: u64 = 128 * 1024 * 1024; // matches `-m 128M`
+pub const BLOCK_2M: u64 = 2 * 1024 * 1024;
+pub const BLOCK_1G: u64 = 1024 * 1024 * 1024;
+/// Addresses at or above this are outside TTBR0's 39-bit range.
+pub const VA_LIMIT: u64 = 1 << 39;
+
+/// The only memory a Cell can touch: the last 2 MiB of RAM.
+pub const USER_WINDOW: u64 = RAM_START + RAM_SIZE - BLOCK_2M;
+pub const USER_WINDOW_SIZE: u64 = BLOCK_2M;
+pub const USER_WINDOW_END: u64 = USER_WINDOW + USER_WINDOW_SIZE;
+
+// Descriptor bits.
+pub const VALID_BLOCK: u64 = 0b01;
+pub const VALID_TABLE: u64 = 0b11;
+pub const ATTR_DEVICE: u64 = 0 << 2; // MAIR index 0
+pub const ATTR_NORMAL: u64 = 1 << 2; // MAIR index 1
+pub const AP_EL1_ONLY: u64 = 0b00 << 6;
+pub const AP_EL0_RW: u64 = 0b01 << 6;
+pub const INNER_SHAREABLE: u64 = 0b11 << 8;
+pub const ACCESSED: u64 = 1 << 10;
+pub const PXN: u64 = 1 << 53; // the kernel may not execute
+pub const UXN: u64 = 1 << 54; // a Cell may not execute
+
+/// Level 1 entry 0: the first GiB is MMIO, for the kernel only.
+pub const fn l1_device_entry() -> u64 {
+    VALID_BLOCK | ATTR_DEVICE | AP_EL1_ONLY | ACCESSED | PXN | UXN
+}
+
+/// Level 1 entry 1: points at the level 2 table that maps RAM.
+pub const fn l1_ram_entry(l2_table_pa: u64) -> u64 {
+    l2_table_pa | VALID_TABLE
+}
+
+/// Level 2 entry `index`: one 2 MiB block of RAM. Only the user window is
+/// open to EL0, and the kernel may not execute it; the rest is the kernel's
+/// and a Cell may not execute it.
+pub const fn l2_ram_entry(index: u64) -> u64 {
+    let addr = RAM_START + index * BLOCK_2M;
+    let normal = VALID_BLOCK | ATTR_NORMAL | INNER_SHAREABLE | ACCESSED;
+    if addr == USER_WINDOW {
+        addr | normal | AP_EL0_RW | PXN
+    } else {
+        addr | normal | AP_EL1_ONLY | UXN
+    }
+}
+
+/// Fill both tables the way the kernel uses them. `l2_table_pa` is where the
+/// level 2 table lives in physical memory.
+pub fn build_tables(l1: &mut [u64; 512], l2: &mut [u64; 512], l2_table_pa: u64) {
+    *l1 = [0; 512];
+    *l2 = [0; 512];
+    l1[0] = l1_device_entry();
+    l1[1] = l1_ram_entry(l2_table_pa);
+    let mut i = 0;
+    while i < RAM_SIZE / BLOCK_2M {
+        l2[i as usize] = l2_ram_entry(i);
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------- hardware model
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum El {
+    /// A Cell.
+    El0,
+    /// The kernel.
+    El1,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    Read,
+    Write,
+    Execute,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Walk {
+    /// The access is allowed and reaches this physical address.
+    Allowed { pa: u64, device: bool },
+    /// The MMU raises a fault.
+    Fault,
+    /// The tables point somewhere this model does not follow (a table
+    /// descriptor other than the known level 2 table, or a level 3 table).
+    Unknown,
+}
+
+/// How the MMU translates `va` for an access, with the tables in `l1` and
+/// `l2` (which lives at `l2_table_pa`). A model of the Arm architecture
+/// (ARM DDI 0487, D8: stage 1 translation, VMSAv8-64), restricted to what
+/// gen uses: no TTBR1, no hierarchical permissions, no level 3.
+pub fn walk(l1: &[u64; 512], l2: &[u64; 512], l2_table_pa: u64, va: u64, el: El, access: Access) -> Walk {
+    if va >= VA_LIMIT {
+        return Walk::Fault; // outside T0SZ = 25; TTBR1 walks are disabled
+    }
+    const OA_MASK: u64 = 0x0000_ffff_ffff_f000; // output address bits [47:12]
+    let d1 = l1[((va >> 30) & 0x1ff) as usize];
+    let (desc, block_size) = match d1 & 0b11 {
+        0b01 => (d1, BLOCK_1G),
+        0b11 => {
+            if d1 & OA_MASK != l2_table_pa {
+                return Walk::Unknown;
+            }
+            let d2 = l2[((va >> 21) & 0x1ff) as usize];
+            match d2 & 0b11 {
+                0b01 => (d2, BLOCK_2M),
+                0b11 => return Walk::Unknown, // level 3 table
+                _ => return Walk::Fault,
+            }
+        }
+        _ => return Walk::Fault,
+    };
+    if desc & ACCESSED == 0 {
+        return Walk::Fault; // access flag fault (no hardware AF update)
+    }
+    let ap = (desc >> 6) & 0b11;
+    let el0_ok = ap & 0b01 != 0;
+    let read_only = ap & 0b10 != 0;
+    let allowed = match (el, access) {
+        (El::El0, Access::Read) => el0_ok,
+        (El::El0, Access::Write) => el0_ok && !read_only,
+        (El::El0, Access::Execute) => el0_ok && desc & UXN == 0,
+        (El::El1, Access::Read) => true,
+        (El::El1, Access::Write) => !read_only,
+        (El::El1, Access::Execute) => desc & PXN == 0,
+    };
+    if !allowed {
+        return Walk::Fault;
+    }
+    let base = desc & OA_MASK & !(block_size - 1);
+    let device = (desc >> 2) & 0b111 == 0; // MAIR index 0
+    Walk::Allowed { pa: base | (va & (block_size - 1)), device }
+}
+
+// ------------------------------------------------------------- system calls
+
+/// Does `[ptr, ptr + len)` lie entirely inside the user window? The kernel
+/// borrows a Cell's buffer only if this says yes.
+pub fn user_range_ok(ptr: u64, len: u64) -> bool {
+    ptr >= USER_WINDOW
+        && len <= USER_WINDOW_SIZE
+        && ptr.checked_add(len).is_some_and(|end| end <= USER_WINDOW_END)
+}
+
+/// May the running Cell call `id`? Only Functions named in its grants.
+pub fn granted<S: AsRef<str>>(id: &str, grants: &[S]) -> bool {
+    grants.iter().any(|g| g.as_ref() == id)
+}
+
+/// Exception class of an exception taken from AArch64 EL0 by `svc`.
+pub const EC_SVC64: u64 = 0x15;
+
+/// What the kernel does with a synchronous exception from a Cell.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trap {
+    /// A system call with this number (x8).
+    Syscall(u64),
+    /// Anything else: the Cell is stopped.
+    Fault { class: u64 },
+}
+
+pub fn classify(esr: u64, x8: u64) -> Trap {
+    let class = (esr >> 26) & 0x3f;
+    if class == EC_SVC64 { Trap::Syscall(x8) } else { Trap::Fault { class } }
+}
+
+// Cell system call numbers and errors. The Cell prompt promises that a
+// result at or above `ERR_MIN` is an error.
+pub const SYS_EXIT: u64 = 0;
+pub const SYS_LOG: u64 = 1;
+pub const SYS_CALL: u64 = 2;
+pub const ERR_MIN: u64 = 0xffff_ffff_ffff_fff0;
+pub const ERR_BAD_BUFFER: u64 = u64::MAX;
+pub const ERR_NO_SUCH_CALL: u64 = u64::MAX - 1;
+pub const ERR_NOT_GRANTED: u64 = u64::MAX - 2;
+pub const ERR_NOT_FOUND: u64 = u64::MAX - 3;
+pub const ERR_BAD_ARGUMENT: u64 = u64::MAX - 4;
+pub const ERR_OUT_TOO_SMALL: u64 = u64::MAX - 5;
+
+/// The permission part of `call`: given the Cell's buffers and grants and
+/// the length of the callee's result (`None` if it failed), what does the
+/// system call return? Mirrors `cell::call`, which delegates to this.
+pub fn call_decision<S: AsRef<str>>(
+    id: Option<&str>,
+    buffers_ok: bool,
+    grants: &[S],
+    result_len: Option<u64>,
+    out_cap: u64,
+) -> CallStep {
+    let Some(id) = id else { return CallStep::Return(ERR_BAD_BUFFER) };
+    if !buffers_ok {
+        return CallStep::Return(ERR_BAD_BUFFER);
+    }
+    if !granted(id, grants) {
+        return CallStep::Return(ERR_NOT_GRANTED);
+    }
+    match result_len {
+        None => CallStep::Invoke,
+        Some(len) if len <= out_cap => CallStep::Return(len),
+        Some(_) => CallStep::Return(ERR_OUT_TOO_SMALL),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CallStep {
+    /// Run the callee, then decide again with its result length.
+    Invoke,
+    Return(u64),
+}
+
+// ----------------------------------------------------------- Cell layout
+
+/// While a Cell runs, the user window holds:
+///   [0, 1 MiB)            code
+///   [1 MiB, +64 KiB)      arguments (JSON)
+///   [+64 KiB, +64 KiB)    result buffer
+///   ... stack, growing down from the top of the window
+pub const CODE_MAX: u64 = 1024 * 1024;
+pub const ARGS_AT: u64 = USER_WINDOW + CODE_MAX;
+pub const IO_SIZE: u64 = 64 * 1024;
+pub const OUT_AT: u64 = ARGS_AT + IO_SIZE;
+pub const STACK_TOP: u64 = USER_WINDOW_END;
+
+// ================================================================= proofs
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const L2_PA: u64 = 0x4010_0000; // any page-aligned kernel address
+
+    fn tables() -> ([u64; 512], [u64; 512]) {
+        let mut l1 = [0; 512];
+        let mut l2 = [0; 512];
+        build_tables(&mut l1, &mut l2, L2_PA);
+        (l1, l2)
+    }
+
+    fn any_access() -> Access {
+        match kani::any::<u8>() % 3 {
+            0 => Access::Read,
+            1 => Access::Write,
+            _ => Access::Execute,
+        }
+    }
+
+    fn in_window(a: u64) -> bool {
+        (USER_WINDOW..USER_WINDOW_END).contains(&a)
+    }
+
+    /// A Cell can read, write or execute an address only if it is in the
+    /// user window, and then it reaches that same physical address.
+    #[kani::proof]
+    fn cell_reaches_only_the_user_window() {
+        let (l1, l2) = tables();
+        let va: u64 = kani::any();
+        let access = any_access();
+        match walk(&l1, &l2, L2_PA, va, El::El0, access) {
+            Walk::Allowed { pa, device } => {
+                assert!(in_window(va));
+                assert!(pa == va);
+                assert!(!device);
+            }
+            Walk::Fault => {}
+            Walk::Unknown => panic!("the kernel's tables are outside the model"),
+        }
+    }
+
+    /// Every address in the user window is fully usable by a Cell.
+    #[kani::proof]
+    fn user_window_is_usable() {
+        let (l1, l2) = tables();
+        let va: u64 = kani::any();
+        kani::assume(in_window(va));
+        let access = any_access();
+        assert!(walk(&l1, &l2, L2_PA, va, El::El0, access) == Walk::Allowed { pa: va, device: false });
+    }
+
+    /// The kernel never executes from the user window, so a Cell cannot
+    /// get its code run with kernel privileges by jumping the kernel there.
+    #[kani::proof]
+    fn kernel_never_executes_cell_memory() {
+        let (l1, l2) = tables();
+        let va: u64 = kani::any();
+        kani::assume(in_window(va));
+        assert!(walk(&l1, &l2, L2_PA, va, El::El1, Access::Execute) == Walk::Fault);
+    }
+
+    /// The kernel can still use all of RAM and the devices: identity mapped,
+    /// readable and writable; MMIO is device memory and never executable.
+    #[kani::proof]
+    fn kernel_keeps_ram_and_devices() {
+        let (l1, l2) = tables();
+        let va: u64 = kani::any();
+        kani::assume(va < RAM_START + RAM_SIZE);
+        let write = kani::any::<bool>();
+        let access = if write { Access::Write } else { Access::Read };
+        let device = va < RAM_START;
+        assert!(walk(&l1, &l2, L2_PA, va, El::El1, access) == Walk::Allowed { pa: va, device });
+        if device {
+            assert!(walk(&l1, &l2, L2_PA, va, El::El1, Access::Execute) == Walk::Fault);
+        }
+    }
+
+    /// Nothing outside device space and RAM is mapped for anyone.
+    #[kani::proof]
+    fn nothing_else_is_mapped() {
+        let (l1, l2) = tables();
+        let va: u64 = kani::any();
+        kani::assume(va >= RAM_START + RAM_SIZE);
+        let el = if kani::any() { El::El0 } else { El::El1 };
+        assert!(walk(&l1, &l2, L2_PA, va, el, any_access()) == Walk::Fault);
+    }
+
+    /// `user_range_ok` accepts exactly the buffers inside the user window,
+    /// including at the edges where `ptr + len` would overflow.
+    #[kani::proof]
+    fn user_range_check_is_exact() {
+        let ptr: u64 = kani::any();
+        let len: u64 = kani::any();
+        let inside = (ptr as u128) >= USER_WINDOW as u128
+            && (ptr as u128) + (len as u128) <= USER_WINDOW_END as u128;
+        assert!(user_range_ok(ptr, len) == inside);
+    }
+
+    /// Every byte of a buffer that passes the check is one a Cell may write,
+    /// so the kernel copying into it cannot touch kernel memory.
+    #[kani::proof]
+    fn checked_buffers_are_cell_memory() {
+        let (l1, l2) = tables();
+        let ptr: u64 = kani::any();
+        let len: u64 = kani::any();
+        let i: u64 = kani::any();
+        kani::assume(user_range_ok(ptr, len) && i < len);
+        let walked = walk(&l1, &l2, L2_PA, ptr + i, El::El0, Access::Write);
+        assert!(matches!(walked, Walk::Allowed { .. }));
+    }
+
+    /// Anything a Cell triggers other than `svc` stops it.
+    #[kani::proof]
+    fn only_svc_is_a_system_call() {
+        let esr: u64 = kani::any();
+        let x8: u64 = kani::any();
+        match classify(esr, x8) {
+            Trap::Syscall(n) => {
+                assert!((esr >> 26) & 0x3f == EC_SVC64);
+                assert!(n == x8);
+            }
+            Trap::Fault { class } => assert!(class != EC_SVC64),
+        }
+    }
+
+    /// `call` never runs a Function that is not in the Cell's grants, and
+    /// what it returns is either an error (>= ERR_MIN) or a length that
+    /// fits the Cell's buffer.
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn call_respects_grants() {
+        const NAMES: [&str; 3] = ["clock#now", "dice#roll", "money#split"];
+        let id = if kani::any() { Some(NAMES[kani::any::<usize>() % 3]) } else { None };
+        let grants: &[&str] = match kani::any::<u8>() % 3 {
+            0 => &[],
+            1 => &["clock#now"],
+            _ => &["clock#now", "money#split"],
+        };
+        let buffers_ok: bool = kani::any();
+        let out_cap: u64 = kani::any();
+        kani::assume(out_cap <= USER_WINDOW_SIZE);
+        let result_len = if kani::any() { Some(kani::any::<u64>()) } else { None };
+        match call_decision(id, buffers_ok, grants, result_len, out_cap) {
+            CallStep::Invoke => {
+                let id = id.unwrap();
+                assert!(buffers_ok && grants.contains(&id));
+            }
+            CallStep::Return(v) => {
+                assert!(v >= ERR_MIN || v <= out_cap);
+                if v < ERR_MIN {
+                    assert!(buffers_ok && grants.contains(&id.unwrap()));
+                }
+            }
+        }
+    }
+
+    /// The error codes are all at or above ERR_MIN and distinct.
+    #[kani::proof]
+    fn errors_are_recognisable() {
+        let errs = [ERR_BAD_BUFFER, ERR_NO_SUCH_CALL, ERR_NOT_GRANTED, ERR_NOT_FOUND, ERR_BAD_ARGUMENT, ERR_OUT_TOO_SMALL];
+        let i = kani::any::<usize>() % errs.len();
+        let j = kani::any::<usize>() % errs.len();
+        assert!(errs[i] >= ERR_MIN);
+        assert!(i == j || errs[i] != errs[j]);
+        // A successful length can never look like an error.
+        assert!(USER_WINDOW_SIZE < ERR_MIN);
+    }
+
+    /// The code, argument and result areas and the stack fit in the user
+    /// window without overlapping.
+    #[kani::proof]
+    fn cell_layout_fits_the_window() {
+        assert!(USER_WINDOW + CODE_MAX <= ARGS_AT);
+        assert!(ARGS_AT + IO_SIZE <= OUT_AT);
+        assert!(OUT_AT + IO_SIZE < STACK_TOP);
+        assert!(STACK_TOP == USER_WINDOW_END);
+        assert!(STACK_TOP % 16 == 0);
+        assert!(user_range_ok(USER_WINDOW, CODE_MAX));
+        assert!(user_range_ok(ARGS_AT, IO_SIZE));
+        assert!(user_range_ok(OUT_AT, IO_SIZE));
+    }
+}
