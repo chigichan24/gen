@@ -138,9 +138,38 @@ def fake_cell(messages):
     }})
 
 
+TIP_SPEC = {
+    "title": "チップを計算する",
+    "summary": ["チップは 金額 × 率 ÷ 100 で、1円未満は切り捨てます。",
+                "合計は 金額 + チップ です。"],
+    "labels": {"bill": "金額", "percent": "率(%)", "tip": "チップ", "total": "合計"},
+    "risk": "high",
+}
+
+
+def fake_spec(messages):
+    """A spec for tip#compute, written by the spec model. Other Functions
+    (dice#roll needs randomness) do not fit the Cell language."""
+    if "tip#compute" not in messages[0]["content"]:
+        return json.dumps({"spec": None, "reason": "needs randomness or text"})
+    with open(os.path.join(ROOT, "proofs", "examples", "tip", "spec.json")) as f:
+        spec = json.load(f)
+    spec["wrong"][0]["why"] = "切り上げはしません"
+    return json.dumps({"spec": {**TIP_SPEC, **spec}}, ensure_ascii=False)
+
+
 def fake_proved_cell(messages):
     """A proof-carrying Cell for money#split. The first program forgets the
-    remainder, so Lean rejects the proof; the second is proof-checked."""
+    remainder, so Lean rejects the proof; the second is proof-checked.
+    For tip#compute (a generated spec) the first program is right."""
+    if "tip#compute" in messages[0]["content"]:
+        example = os.path.join(ROOT, "proofs", "examples", "tip")
+        with open(os.path.join(example, "program.lean")) as f:
+            program = f.read()
+        with open(os.path.join(example, "proof.lean")) as f:
+            proof = f.read()
+        return json.dumps({"cell": {"instructions": "Tip rounded down, and the total. Result: {\"tip\": int, \"total\": int}.",
+                                    "program": program, "proof": proof}})
     example = os.path.join(ROOT, "proofs", "examples", "money_split")
     with open(os.path.join(example, "program.lean")) as f:
         program = f.read()
@@ -154,6 +183,8 @@ def fake_proved_cell(messages):
 
 
 def fake_complete(system, messages):
+    if system.startswith("You write specs"):
+        return fake_spec(messages)
     if system.startswith("You write proof-carrying Cells"):
         return fake_proved_cell(messages)
     if system.startswith("You write Cells"):
@@ -162,6 +193,19 @@ def fake_complete(system, messages):
 
     if last.startswith("Function results:"):
         results = json.loads(last[len("Function results:"):])
+        tip = next((r for r in results if r.get("id") == "tip#compute"), None)
+        if tip is not None:
+            result = tip.get("result", {})
+            return surface([
+                {"id": "root", "component": "Column", "children": ["title", "card", "note", "back"]},
+                {"id": "title", "component": "Text", "text": "# チップ 15%"},
+                {"id": "card", "component": "Card", "child": "value"},
+                {"id": "value", "component": "Text",
+                 "text": f"チップ {result.get('tip')}円 / 合計 {result.get('total')}円" if "tip" in result else json.dumps(tip)},
+                {"id": "note", "component": "Text", "variant": "caption",
+                 "text": "あなたが確認した仕様どおりであることを Lean が証明した Cell で計算しました。"},
+                *back_button(),
+            ])
         split = next((r for r in results if r.get("id") == "money#split"), None)
         if split is not None:
             shares = split.get("result", {}).get("shares")
@@ -220,6 +264,8 @@ def fake_complete(system, messages):
     lowered = text.lower()
     if "han" in lowered or "漢字" in text:
         return han_unification()
+    if "tip" in lowered or "チップ" in text:
+        return json.dumps({"callFunction": {"id": "tip#compute", "args": {"bill": 4000, "percent": 15}}})
     if "split" in lowered:
         return json.dumps({"callFunction": {"id": "money#split", "args": {"total": 1000, "people": 3}}})
     if "dice" in lowered or "die" in lowered or "roll" in lowered:
@@ -348,8 +394,15 @@ def serve(conn, complete):
                     reply = {"type": "specs", "id": req["id"], "specs": pcc.descriptions()}
                 elif req["type"] == "spec":
                     reply = {"type": "spec", "id": req["id"], "spec": pcc.spec_for(req["function"])}
+                elif req["type"] == "prover":
+                    reply = {"type": "prover", "id": req["id"], "available": pcc.available(),
+                             "language": pcc.language_source()}
+                elif req["type"] == "check_spec":
+                    checked = pcc.check_spec(req["spec"])
+                    reply = {"type": "spec_checked", "id": req["id"], **checked}
                 elif req["type"] == "prove":
-                    proved = pcc.prove(req["function"], req["program"], req["proof"], req.get("args", "{}"))
+                    proved = pcc.prove(req["function"], req["program"], req["proof"], req.get("args", "{}"),
+                                       spec=req.get("spec"))
                     reply = {"type": "proved", "id": req["id"], "code": assemble(proved["asm"]).hex(),
                              "params": proved["params"], "expected": proved["expected"]}
                 else:

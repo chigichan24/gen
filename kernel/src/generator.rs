@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 use crate::a2ui::Renderer;
 use crate::function::{self, registry, Function, Implementation, Type};
+use crate::contract::{self, Draft};
 use crate::model::{Message, ModelBackend, Spec, Toolchain};
 
 const MAX_HISTORY: usize = 16;
@@ -37,20 +38,48 @@ pub struct Generator {
     history: Vec<Message>,
     /// Functions with a spec (id, description), asked for once.
     specs: Option<Vec<(String, String)>>,
+    /// A contract on screen, waiting for the user.
+    pending: Option<Pending>,
+}
+
+/// Function calls held back until the user accepts a contract.
+struct Pending {
+    calls: Vec<Value>,
+    id: String,
+    args: String,
+    draft: Draft,
+}
+
+/// What became of one Function call.
+enum Called {
+    Done(Value),
+    /// The Function needs a contract the user has to accept first.
+    Confirm { id: String, args: String, draft: Draft },
 }
 
 impl Generator {
     pub fn new(backend: Box<dyn ModelBackend>, toolchain: Box<dyn Toolchain>) -> Self {
-        Generator { backend, toolchain, history: Vec::new(), specs: None }
+        Generator { backend, toolchain, history: Vec::new(), specs: None, pending: None }
     }
 
     pub fn handle(&mut self, intent: Intent, renderer: &mut Renderer) -> Result<(), String> {
-        let content = match intent {
-            Intent::Text(text) => format!("Intent (typed by the user): {text}"),
-            Intent::Action(action) => format!("Intent (A2UI action from a surface): {action}"),
-        };
-        self.push("user", content);
+        if let Some(pending) = self.pending.take() {
+            match self.resume(pending, intent, renderer)? {
+                Some(results) => self.push("user", results),
+                None => return Ok(()), // a revised contract is on screen
+            }
+        } else {
+            let content = match intent {
+                Intent::Text(text) => format!("Intent (typed by the user): {text}"),
+                Intent::Action(action) => format!("Intent (A2UI action from a surface): {action}"),
+            };
+            self.push("user", content);
+        }
+        self.converse(renderer)
+    }
 
+    /// Let the model answer until it draws a screen.
+    fn converse(&mut self, renderer: &mut Renderer) -> Result<(), String> {
         let mut redrawn = false;
         if self.specs.is_none() {
             self.specs = Some(self.toolchain.specs());
@@ -73,10 +102,96 @@ impl Generator {
                 ));
                 continue;
             }
-            let results: Vec<Value> = calls.iter().map(|c| self.call(c)).collect();
-            self.push("user", format!("Function results: {}", Value::Array(results)));
+            match self.run_calls(calls, renderer)? {
+                Some(results) => self.push("user", results),
+                None => return Ok(()), // a contract is on screen
+            }
         }
         Err(String::from("too many Function rounds"))
+    }
+
+    /// Run the calls of one reply. `None` if one needs a contract first: it
+    /// is then on screen, and the calls wait in `pending`.
+    fn run_calls(&mut self, calls: Vec<Value>, renderer: &mut Renderer) -> Result<Option<String>, String> {
+        let mut results = Vec::new();
+        for c in &calls {
+            match self.call(c) {
+                Called::Done(value) => results.push(value),
+                Called::Confirm { id, args, draft } => {
+                    crate::println!("gen: showing the contract for {id}; waiting for the user");
+                    show(renderer, &contract::surface(&id, &draft));
+                    self.pending = Some(Pending { calls, id, args, draft });
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(format!("Function results: {}", Value::Array(results))))
+    }
+
+    /// The user answered a contract: accepted it, declined it, or typed
+    /// what is wrong with it.
+    fn resume(&mut self, pending: Pending, intent: Intent, renderer: &mut Renderer) -> Result<Option<String>, String> {
+        let event = match &intent {
+            Intent::Action(action) => serde_json::from_str::<Value>(action)
+                .ok()
+                .and_then(|v| v.pointer("/action/name").and_then(Value::as_str).map(String::from)),
+            Intent::Text(_) => None,
+        };
+        let Pending { calls, id, args, draft } = pending;
+        match (event.as_deref(), intent) {
+            (Some(contract::ACCEPT), _) => {
+                crate::println!("gen: the user accepted the contract for {id}");
+                let spec = Spec {
+                    spec: draft.lean.clone(),
+                    language: self.toolchain.prover().unwrap_or_default(),
+                    theorem: draft.theorem.clone(),
+                    generated: Some(draft.spec.to_string()),
+                };
+                if let Err(e) = self.generate_proved_cell(&id, &args, &spec) {
+                    crate::println!("gen: could not generate {id}: {e}");
+                }
+                self.run_calls(calls, renderer)
+            }
+            (_, Intent::Text(text)) => {
+                crate::println!("gen: the user wants a different contract for {id}: {text}");
+                let mut conversation = draft.conversation;
+                conversation.push(contract::revision_request(&text));
+                let language = self.toolchain.prover().unwrap_or_default();
+                match contract::draft(&mut *self.backend, &mut *self.toolchain, &language, conversation)? {
+                    Some(draft) => {
+                        show(renderer, &contract::surface(&id, &draft));
+                        self.pending = Some(Pending { calls, id, args, draft });
+                        Ok(None)
+                    }
+                    None => Ok(Some(self.declined(&calls, &id, "the Function cannot be written as the user asked"))),
+                }
+            }
+            (event, Intent::Action(action)) => {
+                crate::println!("gen: the user declined the contract for {id}");
+                let mut results = self.declined(&calls, &id, "the user declined the proposed contract");
+                if event != Some(contract::CANCEL) {
+                    results.push_str(&format!("\nIntent (A2UI action from a surface): {action}"));
+                }
+                Ok(Some(results))
+            }
+        }
+    }
+
+    /// Results for held-back calls when `id` will not be made.
+    fn declined(&mut self, calls: &[Value], id: &str, why: &str) -> String {
+        let results: Vec<Value> = calls
+            .iter()
+            .map(|c| {
+                let cid = c["id"].as_str().unwrap_or("");
+                if cid == id || c.get("specFault").is_some() {
+                    json!({ "id": id, "error": "CANCELLED", "message": why })
+                } else {
+                    let args = c.get("args").cloned().unwrap_or(json!({})).to_string();
+                    call_result(cid, registry().call(cid, &args))
+                }
+            })
+            .collect();
+        format!("Function results: {}", Value::Array(results))
     }
 
     /// The conversation so far, oldest first, for the Store.
@@ -115,6 +230,10 @@ fn apply_reply(reply: &str, renderer: &mut Renderer) -> Vec<Value> {
             calls.push(call.clone());
             continue;
         }
+        if value.get("specFault").is_some() {
+            calls.push(value);
+            continue;
+        }
         // Be lenient: recreating a surface replaces it.
         if let Some(id) = value.pointer("/createSurface/surfaceId").and_then(Value::as_str) {
             let delete = json!({"version": "1.0", "deleteSurface": {"surfaceId": id}});
@@ -145,19 +264,91 @@ fn call_result(id: &str, result: Result<String, function::Error>) -> Value {
 impl Generator {
     /// Run one Function call. A call to a Function that does not exist is a
     /// function fault: generate a Cell for it, register it, and retry.
-    fn call(&mut self, call: &Value) -> Value {
+    fn call(&mut self, call: &Value) -> Called {
+        if let Some(fault) = call.get("specFault") {
+            return self.spec_fault(fault);
+        }
         let id = call["id"].as_str().unwrap_or("");
         let args = call.get("args").cloned().unwrap_or(json!({})).to_string();
         crate::println!("gen: model calls {id} {args}");
         let mut result = registry().call(id, &args);
         if matches!(result, Err(function::Error::NotFound)) && is_function_id(id) {
             crate::println!("gen: function fault: {id} does not exist, generating a Cell");
-            match self.generate_cell(id, &args) {
+            let generated = match self.toolchain.spec(id) {
+                Some(spec) => self.generate_proved_cell(id, &args, &spec),
+                None => match self.contract_for(id, &args) {
+                    Ok(Some(draft)) if draft.needs_confirmation() => {
+                        return Called::Confirm { id: String::from(id), args, draft };
+                    }
+                    Ok(Some(draft)) => {
+                        crate::println!("gen: the contract for {id} is low risk; accepted without asking");
+                        self.generate_from(id, &args, &draft)
+                    }
+                    Ok(None) => self.generate_cell(id, &args),
+                    Err(e) => Err(e),
+                },
+            };
+            match generated {
                 Ok(()) => result = registry().call(id, &args),
                 Err(e) => crate::println!("gen: could not generate {id}: {e}"),
             }
         }
-        call_result(id, result)
+        Called::Done(call_result(id, result))
+    }
+
+    /// A spec for `id` from the spec model, checked by Lean; `None` when the
+    /// host cannot check proofs or the Function does not fit the Cell language.
+    fn contract_for(&mut self, id: &str, args: &str) -> Result<Option<Draft>, String> {
+        let Some(language) = self.toolchain.prover() else {
+            return Ok(None);
+        };
+        let intent = self
+            .history
+            .iter()
+            .rev()
+            .find(|m| m.role == "user" && m.content.starts_with("Intent"))
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        crate::println!("gen: asking for a spec for {id} first");
+        let conversation = alloc::vec![contract::first_request(id, args, &intent)];
+        contract::draft(&mut *self.backend, &mut *self.toolchain, &language, conversation)
+    }
+
+    fn generate_from(&mut self, id: &str, args: &str, draft: &Draft) -> Result<(), String> {
+        let spec = Spec {
+            spec: draft.lean.clone(),
+            language: self.toolchain.prover().unwrap_or_default(),
+            theorem: draft.theorem.clone(),
+            generated: Some(draft.spec.to_string()),
+        };
+        self.generate_proved_cell(id, args, &spec)
+    }
+
+    /// The user says a generated Function gave a wrong answer: the spec was
+    /// wrong, not the code (the code is proved to meet it). Drop the
+    /// Function and revise its contract with the user.
+    fn spec_fault(&mut self, fault: &Value) -> Called {
+        let id = fault["id"].as_str().unwrap_or("");
+        let args = fault.get("args").cloned().unwrap_or(json!({})).to_string();
+        let reason = fault["reason"].as_str().unwrap_or("");
+        crate::println!("gen: spec fault: the user says {id} is wrong: {reason}");
+        let spec = match registry().get(id).map(|f| &f.implementation) {
+            Some(Implementation::ProvedCell { spec, .. }) if !spec.is_empty() => spec.clone(),
+            _ => {
+                return Called::Done(json!({ "id": id, "error": "NOT_SUPPORTED",
+                    "message": "only Functions generated from a contract can be revised" }));
+            }
+        };
+        let Some(language) = self.toolchain.prover() else {
+            return Called::Done(json!({ "id": id, "error": "NOT_SUPPORTED" }));
+        };
+        registry().remove(id);
+        let conversation = contract::fault_conversation(id, &args, &spec, reason);
+        match contract::draft(&mut *self.backend, &mut *self.toolchain, &language, conversation) {
+            Ok(Some(draft)) => Called::Confirm { id: String::from(id), args, draft },
+            Ok(None) => Called::Done(json!({ "id": id, "error": "CANCELLED" })),
+            Err(e) => Called::Done(json!({ "id": id, "error": "CELL_FAILED", "message": e })),
+        }
     }
 
     /// Ask the model for a Cell implementing `id`, assemble it, test it with
@@ -219,16 +410,17 @@ impl Generator {
     /// proved to meet it. Lean's messages go back to the model for repair.
     fn generate_proved_cell(&mut self, id: &str, args: &str, spec: &Spec) -> Result<(), String> {
         crate::println!("gen: {id} has a spec, so its Cell must come with a proof");
+        let what = if spec.generated.is_some() { "the accepted contract for" } else { "the spec of" };
         let mut conversation = alloc::vec![Message {
             role: "user",
             content: format!(
-                "Write a proof-carrying Cell implementing the Function `{id}`. It will first be called with arguments {args}."
+                "Write a proof-carrying Cell implementing the Function `{id}` to meet {what} it. It will first be called with arguments {args}."
             ),
         }];
         for attempt in 1..=MAX_PROOF_ATTEMPTS {
             let reply = self.backend.complete(&proved_cell_system_prompt(spec), &conversation)?;
             conversation.push(Message { role: "assistant", content: reply.clone() });
-            let feedback = match self.try_proved_cell(id, args, &reply) {
+            let feedback = match self.try_proved_cell(id, args, &reply, spec) {
                 Ok(()) => return Ok(()),
                 Err(feedback) => feedback,
             };
@@ -240,7 +432,7 @@ impl Generator {
         Err(String::from("no proved Cell after several attempts"))
     }
 
-    fn try_proved_cell(&mut self, id: &str, args: &str, reply: &str) -> Result<(), String> {
+    fn try_proved_cell(&mut self, id: &str, args: &str, reply: &str, spec: &Spec) -> Result<(), String> {
         let cell = reply
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
@@ -248,7 +440,7 @@ impl Generator {
             .ok_or("no line with a \"cell\" object")?;
         let program = cell["program"].as_str().ok_or("cell.program is missing")?;
         let proof = cell["proof"].as_str().ok_or("cell.proof is missing")?;
-        let proved = self.toolchain.prove(id, program, proof, args)?;
+        let proved = self.toolchain.prove(id, program, proof, args, spec.generated.as_deref())?;
         crate::println!("gen: Lean accepted the proof for {id}; compiled to {} bytes", proved.code.len());
         // Lean checked the program; this run checks the compiler.
         match function::proved_args(&proved.params, args) {
@@ -270,7 +462,11 @@ impl Generator {
             params: Vec::new(),
             returns: Type::Object,
             enabled: true,
-            implementation: Implementation::ProvedCell { code: proved.code, params: proved.params },
+            implementation: Implementation::ProvedCell {
+                code: proved.code,
+                params: proved.params,
+                spec: spec.generated.clone().unwrap_or_default(),
+            },
             uses: 0,
             last_used: registry().clock,
         });
@@ -327,6 +523,15 @@ strings, newlines as
         spec = spec.spec,
         theorem = spec.theorem,
     )
+}
+
+/// Replace the screen with `message` (a createSurface).
+fn show(renderer: &mut Renderer, message: &str) {
+    let delete = json!({"version": "1.0", "deleteSurface": {"surfaceId": "main"}});
+    let _ = renderer.apply(&delete.to_string());
+    if let Err(e) = renderer.apply(message) {
+        crate::println!("gen: A2UI error in the contract screen: {e}");
+    }
 }
 
 /// `package#name`, with letters, digits and underscores on both sides.
@@ -419,6 +624,9 @@ Function calls: {{"callFunction":{{"id":"package#name","args":{{...}}}}}}
 If you call Functions, send only the calls; their results come back in the
 next message, then draw. Available Functions:
 {functions}
+If the user says the result of a Function generated with a proof is not what
+they meant, send {{"specFault":{{"id":"package#name","args":{{...}},"reason":"what the user says"}}}}
+instead of a call: its contract is revised with the user.
 If you need a capability that is not listed, call it anyway with a clear id
 such as "dice#roll": the system generates missing Functions on demand.
 Prefer small Functions that return JSON."##

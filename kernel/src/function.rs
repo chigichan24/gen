@@ -52,7 +52,13 @@ pub enum Implementation {
     /// Generated with a Lean proof that it meets its Function's spec, and
     /// compiled from the proved program (docs/verification.md). It takes
     /// integer arguments by name and calls no other Function.
-    ProvedCell { code: Vec<u8>, params: Vec<String> },
+    ProvedCell {
+        code: Vec<u8>,
+        params: Vec<String>,
+        /// The contract the user accepted (spec object as JSON), or empty
+        /// for a spec kept with the system.
+        spec: String,
+    },
 }
 
 /// Decode a proved Cell's arguments, in `params` order. Each must be a
@@ -97,6 +103,10 @@ impl Registry {
         self.functions.push(function);
     }
 
+    pub fn remove(&mut self, id: &str) {
+        self.functions.retain(|f| f.id != id);
+    }
+
     pub fn get(&self, id: &str) -> Option<&Function> {
         self.functions.iter().find(|f| f.id == id)
     }
@@ -139,7 +149,7 @@ impl Registry {
             Implementation::Device(f) => f(args),
             Implementation::Cell { code, grants } => crate::cell::run_function(code, grants, args)
                 .map_err(|e| Error::Cell(alloc::format!("{e}"))),
-            Implementation::ProvedCell { code, params } => {
+            Implementation::ProvedCell { code, params, .. } => {
                 let args = proved_args(params, args)?;
                 crate::cell::run_proved(code, &args).map_err(|e| Error::Cell(alloc::format!("{e}")))
             }

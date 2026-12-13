@@ -130,15 +130,159 @@ def lean_messages(output, limit=4000):
     return text if len(text) <= limit else text[:limit] + "\n... (cut)"
 
 
-def check(function_id, program, proof, test_args):
-    """Check `proof` for `program` against the spec of `function_id`.
+# ------------------------------------------------------- generated specs
+#
+# A Function nobody wrote a spec for gets one from a spec model. The model
+# writes only the bodies of `pre` and `post` (and optional helper defs); the
+# signatures, `spec` itself and the example theorems are written here, so a
+# generated spec always has this shape:
+#
+#   def pre (x y : Int) : Prop := ...
+#   def post (x y : Int) (out : List (String × Value)) : Prop := ...
+#   def spec (p : Program) : Prop :=
+#     p.params = ["x", "y"] ∧ ∀ x y : Int, pre x y → post x y (p.run [x, y])
+#
+# Every example the user is shown becomes a theorem `pre args ∧ post args
+# result`, and every wrong answer a theorem `pre args ∧ ¬ post args result`.
+# A spec that does not accept its examples or does not reject its wrong
+# answers never reaches the user.
+
+DYN_MODULE, DYN_NAMESPACE = "GenDynSpec", "Gen.Dyn.Spec"
+IDENT = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+LEAN_KEYWORDS = {"at", "by", "do", "end", "fun", "have", "if", "in", "let", "match", "open", "show",
+                 "then", "else", "with", "from", "where", "def", "theorem", "out", "pre", "post", "spec", "p"}
+EXAMPLE_TACTIC = "first | decide | (simp [{names}]) | (simp [{names}] <;> omega) | (simp [{names}] <;> decide)"
+
+
+def lean_value(result, what):
+    if not isinstance(result, dict) or not result:
+        raise Rejected(f"{what}: a result must be a non-empty JSON object")
+    fields = []
+    for key, value in result.items():
+        if isinstance(value, int) and not isinstance(value, bool):
+            fields.append(f"({json.dumps(key, ensure_ascii=False)}, .int ({value}))")
+        elif isinstance(value, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in value):
+            fields.append(f"({json.dumps(key, ensure_ascii=False)}, .list [{', '.join(f'({v})' for v in value)}])")
+        else:
+            raise Rejected(f"{what}: field {key!r} must be an integer or a list of integers")
+    return "[" + ", ".join(fields) + "]"
+
+
+def dyn_source(spec):
+    """The Lean module for a generated spec (dict from the spec model)."""
+    if isinstance(spec, str):
+        spec = json.loads(spec)
+    params = spec.get("params")
+    if (not isinstance(params, list) or not 1 <= len(params) <= 8 or len(set(params)) != len(params)
+            or not all(isinstance(x, str) and IDENT.match(x) and x not in LEAN_KEYWORDS for x in params)):
+        raise Rejected("params must be 1 to 8 distinct lowercase identifiers (not Lean keywords)")
+    pre, post, helpers = spec.get("pre"), spec.get("post"), spec.get("helpers", "")
+    if not isinstance(pre, str) or not isinstance(post, str) or not isinstance(helpers, str):
+        raise Rejected("pre and post must be Lean source strings")
+    for text, what in ((pre, "pre"), (post, "post"), (helpers, "helpers")):
+        screen(text, what)
+    examples, wrong = spec.get("examples", []), spec.get("wrong", [])
+    if not isinstance(examples, list) or not 1 <= len(examples) <= 6:
+        raise Rejected("give 1 to 6 examples")
+    if not isinstance(wrong, list) or len(wrong) > 6:
+        raise Rejected("give at most 6 wrong answers")
+
+    ps = " ".join(params)
+    names = ", ".join(["pre", "post", *re.findall(r"\bdef\s+(\w+)", helpers)])
+    tactic = EXAMPLE_TACTIC.format(names=names)
+
+    def args_of(case, what):
+        args = case.get("args") if isinstance(case, dict) else None
+        if not isinstance(args, dict) or set(args) != set(params) or not all(
+                isinstance(v, int) and not isinstance(v, bool) and I64_MIN <= v <= I64_MAX for v in args.values()):
+            raise Rejected(f"{what}: args must give every parameter ({', '.join(params)}) as a 64-bit integer")
+        return " ".join(f"({args[x]})" for x in params)
+
+    theorems = []
+    for i, case in enumerate(examples, 1):
+        a = args_of(case, f"example {i}")
+        out = lean_value(case.get("result"), f"example {i}")
+        theorems.append(f"/-- Example {i}: the spec accepts this answer. -/\n"
+                        f"theorem example_{i} : pre {a} ∧ post {a} {out} := by\n  {tactic}")
+    for i, case in enumerate(wrong, 1):
+        a = args_of(case, f"wrong answer {i}")
+        out = lean_value(case.get("result"), f"wrong answer {i}")
+        theorems.append(f"/-- Wrong answer {i}: the spec rejects this answer. -/\n"
+                        f"theorem wrong_{i} : pre {a} ∧ ¬ post {a} {out} := by\n  {tactic}")
+
+    body = f"""import Gen
+
+namespace {DYN_NAMESPACE}
+open Gen
+
+{helpers.strip()}
+
+def pre ({ps} : Int) : Prop :=
+{pre.strip()}
+
+def post ({ps} : Int) (out : List (String × Value)) : Prop :=
+{post.strip()}
+
+def spec (p : Program) : Prop :=
+  p.params = {json.dumps(params)} ∧
+  ∀ {ps} : Int, pre {ps} → post {ps} (p.run [{', '.join(params)}])
+
+{chr(10).join(chr(10) + t for t in theorems).strip()}
+
+end {DYN_NAMESPACE}
+"""
+    return body
+
+
+def compile_dyn(spec, tmp, lean, built):
+    """Compile a generated spec into `tmp`; raise Rejected with Lean's messages."""
+    source = dyn_source(spec)
+    with open(os.path.join(tmp, DYN_MODULE + ".lean"), "w") as f:
+        f.write(source)
+    env = dict(os.environ, LEAN_PATH=os.pathsep.join([built, tmp]))
+    run = subprocess.run([lean, DYN_MODULE + ".lean", "-o", DYN_MODULE + ".olean"], cwd=tmp, env=env,
+                         capture_output=True, text=True, timeout=LEAN_TIMEOUT)
+    out = run.stdout + run.stderr
+    if run.returncode != 0 or ERROR.search(out):
+        # Line numbers point into the module; show it so they make sense.
+        lines = source.splitlines()
+        numbered = "\n".join(f"{n:3} | {line}" for n, line in enumerate(lines, 1))
+        # Name the example or wrong answer whose theorem failed.
+        verdicts = []
+        for n in sorted({int(m) for m in re.findall(DYN_MODULE + r"\.lean:(\d+):", out)}):
+            owner = next((l for l in reversed(lines[:n]) if l.startswith("theorem ")), "")
+            m = re.match(r"theorem (example|wrong)_(\d+)", owner)
+            if m and m.group(1) == "example":
+                verdicts.append(f"example {m.group(2)} is not accepted by the spec (or its args fail pre)")
+            elif m:
+                verdicts.append(f"wrong answer {m.group(2)} is not rejected by the spec (or its args fail pre)")
+        summary = "".join(v + "\n" for v in dict.fromkeys(verdicts))
+        raise Rejected("Lean rejected the spec:\n" + summary + lean_messages(out.replace(DYN_MODULE + ".lean", "spec"))
+                       + "\n\nThe spec module as checked:\n" + numbered)
+    return source
+
+
+def check_spec(spec):
+    """Check a generated spec. Returns what the implementation model needs."""
+    lean, built = lean_env()
+    with tempfile.TemporaryDirectory() as tmp:
+        source = compile_dyn(spec, tmp, lean, built)
+    return {"lean": source, "theorem": f"theorem cell_correct : {DYN_NAMESPACE}.spec cell"}
+
+
+def check(function_id, program, proof, test_args, dyn=None):
+    """Check `proof` for `program` against the spec of `function_id`, or
+    against the generated spec `dyn` when given.
 
     Returns (program as a dict, expected result JSON text for `test_args`).
     Raises Rejected with Lean's messages when the check fails."""
-    entry = specs().get(function_id)
-    if entry is None:
-        raise Rejected(f"{function_id} has no spec")
-    module, constant, _, _ = entry
+    if dyn is not None:
+        module, constant = DYN_MODULE, DYN_NAMESPACE + ".spec"
+    else:
+        entry = specs().get(function_id)
+        if entry is None:
+            raise Rejected(f"{function_id} has no spec")
+        module, constant, _, _ = entry
     screen(program, "the program")
     screen(proof, "the proof")
     if not re.search(r"\btheorem\s+cell_correct\b", proof):
@@ -149,7 +293,10 @@ def check(function_id, program, proof, test_args):
 
     lean, built = lean_env()
     with tempfile.TemporaryDirectory() as tmp:
-        cell = (f"import Gen\n\nnamespace Cell\nopen Gen\n\n"
+        if dyn is not None:
+            compile_dyn(dyn, tmp, lean, built)
+        imports = f"import {module}\n" if dyn is not None else ""
+        cell = (f"import Gen\n{imports}\nnamespace Cell\nopen Gen\n\n"
                 f"def cell : Gen.Program :=\n{program}\n\n{proof}\n\nend Cell\n")
         with open(os.path.join(tmp, "Cell.lean"), "w") as f:
             f.write(cell)
@@ -471,7 +618,7 @@ def compile_program(prog):
 
 # --------------------------------------------------------------- the bridge
 
-def prove(function_id, program, proof, test_args):
+def prove(function_id, program, proof, test_args, spec=None):
     """Everything the kernel needs: assembly, params and the expected result.
     `test_args` may be JSON text; only its integer fields are used."""
     if isinstance(test_args, str):
@@ -482,7 +629,7 @@ def prove(function_id, program, proof, test_args):
     if isinstance(test_args, dict):
         test_args = {k: v for k, v in test_args.items()
                      if isinstance(v, int) and not isinstance(v, bool) and I64_MIN <= v <= I64_MAX}
-    prog, expected = check(function_id, program, proof, test_args)
+    prog, expected = check(function_id, program, proof, test_args, dyn=spec)
     return {"asm": compile_program(prog), "params": prog["params"], "expected": expected}
 
 

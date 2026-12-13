@@ -1,0 +1,6 @@
+{"params":["bill","percent"],
+ "pre":"0 ≤ bill ∧ 0 ≤ percent ∧ percent ≤ 100",
+ "post":"match out with\n  | [(\"tip\", .int t), (\"total\", .int s)] => t = bill * percent / 100 ∧ s = bill + t\n  | _ => False",
+ "examples":[{"args":{"bill":4000,"percent":15},"result":{"tip":600,"total":4600}},
+             {"args":{"bill":1234,"percent":10},"result":{"tip":123,"total":1357}}],
+ "wrong":[{"args":{"bill":1234,"percent":10},"result":{"tip":124,"total":1358},"why":"rounds up"}]}

@@ -33,7 +33,28 @@ pub trait Toolchain {
 
     /// Check a model's program and proof against `id`'s spec and compile
     /// the program. `args` are the arguments of the call being tested.
-    fn prove(&mut self, _id: &str, _program: &str, _proof: &str, _args: &str) -> Result<Proved, String> {
+    /// `generated` is the spec object of a generated spec (JSON), or
+    /// `None` for a spec kept with the system.
+    fn prove(
+        &mut self,
+        _id: &str,
+        _program: &str,
+        _proof: &str,
+        _args: &str,
+        _generated: Option<&str>,
+    ) -> Result<Proved, String> {
+        Err(String::from("this toolchain has no proof checker"))
+    }
+
+    /// The Cell language (Lean source) if this toolchain can check proofs.
+    fn prover(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Check a generated spec (JSON): Lean must accept its examples and
+    /// reject its wrong answers. Returns the spec as Lean source and the
+    /// theorem an implementation must prove.
+    fn check_spec(&mut self, _spec: &str) -> Result<(String, String), String> {
         Err(String::from("this toolchain has no proof checker"))
     }
 }
@@ -47,6 +68,8 @@ pub struct Spec {
     /// The theorem the proof must state, such as
     /// `theorem cell_correct : Gen.Specs.MoneySplit.spec cell`.
     pub theorem: String,
+    /// For a generated spec, the spec object (JSON) the user confirmed.
+    pub generated: Option<String>,
 }
 
 /// A program whose proof Lean accepted, compiled.

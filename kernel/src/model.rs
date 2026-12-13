@@ -46,7 +46,28 @@ pub trait Toolchain {
 
     /// Check a model's program and proof against `id`'s spec and compile
     /// the program. `args` are the arguments of the call being tested.
-    fn prove(&mut self, _id: &str, _program: &str, _proof: &str, _args: &str) -> Result<Proved, String> {
+    /// `generated` is the spec object of a generated spec (JSON), or
+    /// `None` for a spec kept with the system.
+    fn prove(
+        &mut self,
+        _id: &str,
+        _program: &str,
+        _proof: &str,
+        _args: &str,
+        _generated: Option<&str>,
+    ) -> Result<Proved, String> {
+        Err(String::from("this toolchain has no proof checker"))
+    }
+
+    /// The Cell language (Lean source) if this toolchain can check proofs.
+    fn prover(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Check a generated spec (JSON): Lean must accept its examples and
+    /// reject its wrong answers. Returns the spec as Lean source and the
+    /// theorem an implementation must prove.
+    fn check_spec(&mut self, _spec: &str) -> Result<(String, String), String> {
         Err(String::from("this toolchain has no proof checker"))
     }
 }
@@ -60,6 +81,8 @@ pub struct Spec {
     /// The theorem the proof must state, such as
     /// `theorem cell_correct : Gen.Specs.MoneySplit.spec cell`.
     pub theorem: String,
+    /// For a generated spec, the spec object (JSON) the user confirmed.
+    pub generated: Option<String>,
 }
 
 /// A program whose proof Lean accepted, compiled.
@@ -130,7 +153,20 @@ impl Toolchain for HostToolchain {
         let reply = self.0.borrow_mut().request(json!({ "type": "spec", "function": id })).ok()?;
         let spec = reply.get("spec").filter(|s| !s.is_null())?;
         let text = |key: &str| String::from(spec[key].as_str().unwrap_or(""));
-        Some(Spec { spec: text("spec"), language: text("language"), theorem: text("theorem") })
+        Some(Spec { spec: text("spec"), language: text("language"), theorem: text("theorem"), generated: None })
+    }
+
+    fn prover(&mut self) -> Option<String> {
+        let reply = self.0.borrow_mut().request(json!({ "type": "prover" })).ok()?;
+        reply["available"].as_bool().filter(|a| *a)?;
+        reply["language"].as_str().map(String::from)
+    }
+
+    fn check_spec(&mut self, spec: &str) -> Result<(String, String), String> {
+        let spec: Value = serde_json::from_str(spec).map_err(|e| e.to_string())?;
+        let reply = self.0.borrow_mut().request(json!({ "type": "check_spec", "spec": spec }))?;
+        let text = |key: &str| reply[key].as_str().map(String::from).ok_or_else(|| alloc::format!("no {key} in reply"));
+        Ok((text("lean")?, text("theorem")?))
     }
 
     fn specs(&mut self) -> Vec<(String, String)> {
@@ -145,10 +181,14 @@ impl Toolchain for HostToolchain {
             .collect()
     }
 
-    fn prove(&mut self, id: &str, program: &str, proof: &str, args: &str) -> Result<Proved, String> {
-        let reply = self.0.borrow_mut().request(json!({
+    fn prove(&mut self, id: &str, program: &str, proof: &str, args: &str, generated: Option<&str>) -> Result<Proved, String> {
+        let mut request = json!({
             "type": "prove", "function": id, "program": program, "proof": proof, "args": args,
-        }))?;
+        });
+        if let Some(spec) = generated {
+            request["spec"] = serde_json::from_str(spec).map_err(|e| e.to_string())?;
+        }
+        let reply = self.0.borrow_mut().request(request)?;
         Ok(Proved {
             code: from_hex(reply["code"].as_str().ok_or("no code in reply")?)?,
             params: reply["params"]

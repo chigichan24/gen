@@ -72,7 +72,11 @@ impl Store {
                 f[key].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
             };
             let implementation = if f.get("params").is_some() {
-                Implementation::ProvedCell { code, params: strings("params") }
+                Implementation::ProvedCell {
+                    code,
+                    params: strings("params"),
+                    spec: f.get("spec").filter(|s| !s.is_null()).map(Value::to_string).unwrap_or_default(),
+                }
             } else {
                 Implementation::Cell { code, grants: strings("grants") }
             };
@@ -126,10 +130,11 @@ impl Store {
                     "uses": f.uses,
                     "lastUsed": f.last_used,
                 })),
-                Implementation::ProvedCell { code, params } => Some(json!({
+                Implementation::ProvedCell { code, params, spec } => Some(json!({
                     "id": f.id,
                     "instructions": f.instructions,
                     "params": params,
+                    "spec": serde_json::from_str::<Value>(spec).unwrap_or(Value::Null),
                     "code": to_hex(code),
                     "uses": f.uses,
                     "lastUsed": f.last_used,

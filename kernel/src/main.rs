@@ -18,6 +18,7 @@ mod cells_builtin;
 #[cfg(feature = "conformance")]
 mod conformance;
 mod console;
+mod contract;
 mod device_functions;
 mod exceptions;
 mod font;

@@ -30,6 +30,8 @@ mod a2ui;
 mod a2ui_process;
 #[path = "../../../kernel/src/a2ui_schema.rs"]
 mod a2ui_schema;
+#[path = "../../../kernel/src/contract.rs"]
+mod contract;
 #[path = "../../../kernel/src/device_functions.rs"]
 mod device_functions;
 #[path = "../../../kernel/src/function.rs"]
@@ -200,7 +202,7 @@ pub extern "C" fn gen_inspect() -> usize {
                 "lastUsed": f.last_used, "grants": grants, "bytes": code.len(),
                 "code": code.iter().map(|b| alloc::format!("{b:02x}")).collect::<String>(),
             }),
-            function::Implementation::ProvedCell { code, params } => json!({
+            function::Implementation::ProvedCell { code, params, .. } => json!({
                 "id": f.id, "kind": "proved-cell", "instructions": f.instructions, "uses": f.uses,
                 "lastUsed": f.last_used, "params": params, "bytes": code.len(),
                 "code": code.iter().map(|b| alloc::format!("{b:02x}")).collect::<String>(),
