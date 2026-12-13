@@ -22,13 +22,10 @@ const QUEUE_NUM_MAX: usize = 0x034;
 const QUEUE_NUM: usize = 0x038;
 const QUEUE_READY: usize = 0x044;
 const QUEUE_NOTIFY: usize = 0x050;
-const INTERRUPT_STATUS: usize = 0x060;
-const INTERRUPT_ACK: usize = 0x064;
 const STATUS: usize = 0x070;
 const QUEUE_DESC: usize = 0x080;
 const QUEUE_DRIVER: usize = 0x090;
 const QUEUE_DEVICE: usize = 0x0a0;
-pub const CONFIG: usize = 0x100;
 
 const STATUS_ACKNOWLEDGE: u32 = 1;
 const STATUS_DRIVER: u32 = 2;
@@ -110,11 +107,6 @@ impl Device {
     pub fn notify(&self, queue: u32) {
         fence(Ordering::SeqCst);
         self.write(QUEUE_NOTIFY, queue);
-    }
-
-    pub fn ack_interrupt(&self) {
-        let pending = self.read(INTERRUPT_STATUS);
-        self.write(INTERRUPT_ACK, pending);
     }
 }
 

@@ -8,16 +8,21 @@
 
 extern crate alloc;
 
+mod a2ui;
 mod cell;
 mod cells_builtin;
 mod device_functions;
 mod exceptions;
 mod function;
+mod gfx;
 mod gic;
 mod gpu;
 mod heap;
+mod input;
 mod irq;
 mod mmu;
+mod rtc;
+mod shell;
 mod timer;
 mod uart;
 mod virtio;
@@ -113,20 +118,18 @@ extern "C" fn kmain() -> ! {
         cell::run(cells_builtin::clock(), &["clock#now", "weather#today"])
     );
 
-    match gpu::Gpu::init(360, 720) {
-        Some(mut gpu) => {
-            let (w, h) = (gpu.width as usize, gpu.height as usize);
-            for (i, p) in gpu.pixels().iter_mut().enumerate() {
-                let (x, y) = (i % w, i / w);
-                *p = (((x * 255 / w) as u32) << 16) | (((y * 255 / h) as u32) << 8) | 0x80;
-            }
-            gpu.present();
-            println!("gen: display {w}x{h} ready");
-        }
-        None => println!("gen: no display"),
+    let gpu = gpu::Gpu::init(360, 720);
+    let input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
+    println!(
+        "gen: display {}, touch {}",
+        if gpu.is_some() { "ready" } else { "missing" },
+        if input.is_some() { "ready" } else { "missing" }
+    );
+    println!("gen: nothing is installed; everything will be generated on demand");
+    if let Some(gpu) = gpu {
+        shell::run(gpu, input);
     }
 
-    println!("gen: nothing is installed; everything will be generated on demand");
     loop {
         // SAFETY: sleeps until the next interrupt.
         unsafe { asm!("wfi") };
