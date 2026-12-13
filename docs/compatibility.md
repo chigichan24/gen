@@ -13,7 +13,7 @@ conformance harness that checks it on every push.
 
 | Level | Interface | gen is compatible when | Checked by |
 | --- | --- | --- | --- |
-| A1 | A2UI messages | The renderer processes A2UI 1.0 messages into the same surface state as the reference SDKs | The upstream A2UI conformance suite (`message_processor_v1_0.yaml`) |
+| A1 | A2UI messages | The renderer processes A2UI 1.0 messages into the same surface state, and rejects the same messages with the same error category, as the reference SDKs | The upstream A2UI conformance suites (`conformance/core/*.yaml`, eight files) |
 | A2 | A2UI events | Every message gen sends to an agent (`action`, `error`) validates against `renderer_to_agent.json` | _Planned_ |
 | F1 | AppFunctions metadata | gen reads and writes AppFunctions metadata (the content of `app_functions_v2.xml`) without loss | Round trip of every golden file from the androidx AppFunctions compiler |
 | F2 | AppFunctions execution | Executing a Function returns what `ExecuteAppFunctionResponse` would hold, and fails with the same `AppFunctionException` error codes | gen's own cases in `conformance/cases/`, written from the androidx sources |
@@ -32,14 +32,38 @@ same YAML cases against its own renderer, inside the kernel. A case sends
 messages, then checks which surfaces exist, their components, their data
 model, or that an error was raised.
 
-Known differences in how gen grades a case:
+The renderer checks components against the published Basic Catalog and
+common types (JSON Schema, vendored in `kernel/spec/a2ui/` and embedded in
+the kernel), checks composition rules, references, cycles, depth and data
+model pointers, and reports failures with the reference SDKs' categories
+(`ValidationError`, `IntegrityError`, `CatalogError`, `RecursionError`,
+`DataError`). The harness sets up catalogs and validation modes the way the
+Python reference harness does, and grades an expected error by category
+(with the same category hierarchy) and message.
 
-- An expected error passes if gen raised any error. The error _category_
-  (`IntegrityError`, `ValidationError`, ...) is not compared yet.
-- Components are compared as the raw JSON the renderer holds. The reference
+Known gaps:
+
+- gen speaks A2UI 1.0 only. The case that sends a v0.9.1 message fails.
+- `validation_result.yaml` needs the client-side function evaluator
+  (`checks`, `and`/`or`/`not`, ...) that computes `isValid`. gen does not
+  evaluate functions yet, so all seven cases fail.
+- Components are compared as the JSON the renderer holds. The reference
   SDKs compare resolved properties; the two agree for literal values.
-- gen supports only the Basic Catalog. Cases that define their own catalog
-  run against the Basic Catalog anyway, and most of them fail.
+
+#### Held-out suites
+
+A harness that is tuned on the cases it is graded by can pass them without
+being right. To guard against that, the suites were added in batches, and
+each new batch was first run before any code was changed for it:
+
+| Batch | Suites | First blind run | After fixes |
+| --- | --- | --- | --- |
+| Tuned on | `message_processor_v1_0` | 35/78 | 78/79 |
+| Held out 1 | `validator_v1_0`, `error_responses` | 25/50, 16/23 (two kernel hangs on deep JSON) | 50/50, 24/24 |
+| Held out 2 | `composition_constraints`, `reserved_keys`, `data_model_pointers`, `data_deletion`, `validation_result` | 10/41 | 34/41 |
+
+New suites from upstream should be added the same way: vendor them, run once
+and record the blind score here, then fix.
 
 ### AppFunctions (levels F1, F2)
 
@@ -123,8 +147,7 @@ tools/conformance.py --update-baseline
 ## Later
 
 - A2 and F3, above.
-- Compare A2UI error categories, and run the `validator_v1_0.yaml` and
-  `data_model.yaml` suites.
+- Evaluate A2UI functions on the client, for `validation_result.yaml`.
 - Write `app_functions_v2.xml` byte for byte, so gen's Functions can be read
   by Android tooling directly.
 - Check against a real device: run the same AppFunctions cases on an Android
