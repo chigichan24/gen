@@ -89,6 +89,38 @@ template:   .ascii "{\"value\":0}"
 """
 
 
+# Characters whose glyphs differ between the four CJK locales.
+HAN_SAMPLE = "直骨誤今化海"
+
+
+def han_unification():
+    """One screen per CJK locale for tools/cjk_check.py: the same code points,
+    drawn as Japanese, Simplified Chinese, Traditional Chinese and Korean,
+    plus wrapped paragraphs that exercise CJK line breaking."""
+    rows = [("ja", "ja 日本語"), ("zh-Hans", "zh-Hans 简体中文"),
+            ("zh-Hant", "zh-Hant 繁體中文"), ("ko", "ko 한국어")]
+    comps = [{"id": "root", "component": "Column",
+              "children": ["title", *[f"{k}{i}" for i in range(len(rows)) for k in ("label", "han")],
+                           "ja_text", "zh_text", "ko_text", "back"]},
+             {"id": "title", "component": "Text", "text": "# 漢字 Han unification"}]
+    for i, (lang, label) in enumerate(rows):
+        meta = {"extensions": {"gen_locale": lang}}
+        comps.append({"id": f"label{i}", "component": "Text", "variant": "caption",
+                      "text": label, "@metadata": meta})
+        comps.append({"id": f"han{i}", "component": "Text",
+                      "text": "# " + HAN_SAMPLE, "@metadata": meta})
+    comps += [
+        {"id": "ja_text", "component": "Text",
+         "text": "「今日は、直線と骨格の誤差を確認します。」行頭に句読点や小さい「っ」が来ないように折り返します。"},
+        {"id": "zh_text", "component": "Text", "@metadata": {"extensions": {"gen_locale": "zh-Hans"}},
+         "text": "今天检查直线和骨架的误差。标点不会出现在行首。"},
+        {"id": "ko_text", "component": "Text", "@metadata": {"extensions": {"gen_locale": "ko"}},
+         "text": "한국어는 띄어쓰기 단위로 줄을 바꿉니다. 誤差 骨格"},
+        *back_button(),
+    ]
+    return surface(comps)
+
+
 def fake_cell(messages):
     """A Cell for dice#roll. The first attempt reads kernel memory on purpose,
     so the repair loop runs; the second is correct."""
@@ -151,6 +183,8 @@ def fake_complete(system, messages):
         text = "home"
 
     lowered = text.lower()
+    if "han" in lowered or "漢字" in text:
+        return han_unification()
     if "dice" in lowered or "die" in lowered or "roll" in lowered:
         return json.dumps({"callFunction": {"id": "dice#roll", "args": {}}})
     if "time" in lowered:
@@ -167,11 +201,11 @@ def fake_complete(system, messages):
             {"id": "tap_label", "component": "Text", "text": "Tap"},
             *back_button(),
         ], {"count": 0})
-    if "shopping" in lowered:
-        items = ["Milk", "Eggs", "Bread"]
+    if "shopping" in lowered or "買い物" in text:
+        items = ["牛乳", "卵", "食パン"]
         comps = [{"id": "root", "component": "Column",
                   "children": ["title", *[f"item{i}" for i in range(len(items))], "back"]},
-                 {"id": "title", "component": "Text", "text": "# Shopping list"}]
+                 {"id": "title", "component": "Text", "text": "# 買い物リスト"}]
         comps += [{"id": f"item{i}", "component": "CheckBox", "label": it, "value": False}
                   for i, it in enumerate(items)]
         return surface(comps + back_button())

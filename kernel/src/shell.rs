@@ -26,8 +26,8 @@ const HOME: &str = r##"{"version":"1.0","createSurface":{
     {"id":"intro","component":"Text","text":"Nothing is installed. Say what you need."},
     {"id":"s1","component":"Button","child":"s1_label","action":{"event":{"name":"suggestion","context":{"text":"What time is it?"}}}},
     {"id":"s1_label","component":"Text","text":"What time is it?"},
-    {"id":"s2","component":"Button","child":"s2_label","action":{"event":{"name":"suggestion","context":{"text":"Make a shopping list"}}}},
-    {"id":"s2_label","component":"Text","text":"Make a shopping list"},
+    {"id":"s2","component":"Button","child":"s2_label","action":{"event":{"name":"suggestion","context":{"text":"買い物リストを作って"}}}},
+    {"id":"s2_label","component":"Text","text":"買い物リストを作って"},
     {"id":"s3","component":"Button","child":"s3_label","action":{"event":{"name":"suggestion","context":{"text":"Count my taps"}}}},
     {"id":"s3_label","component":"Text","text":"Count my taps"},
     {"id":"hint","component":"Text","variant":"caption","text":"Or type on the serial console and press Enter."}

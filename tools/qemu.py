@@ -5,7 +5,7 @@ Examples:
   tools/qemu.py                                  # run, serial on stdout
   tools/qemu.py --seconds 4 --screenshot out.png # run 4 s, save the screen
   tools/qemu.py --tap 180,400 --screenshot a.png # tap at (x, y) in pixels
-  tools/qemu.py --model fake --type "make a shopping list" --screenshot s.png
+  tools/qemu.py --model fake --type "買い物リストを作って" --screenshot s.png
   tools/qemu.py --model anthropic --interactive   # type intents yourself
   tools/qemu.py --model fake --disk tmp/gen.img   # keep the Store across runs
   tools/qemu.py --model manual --control tmp/ctl  # you are the model; drive
@@ -78,7 +78,8 @@ def tap(f, x, y):
 
 
 def screenshot(f, path):
-    reply = qmp(f, "screendump", filename=os.path.abspath(path), format="png")
+    fmt = "ppm" if path.endswith(".ppm") else "png"
+    reply = qmp(f, "screendump", filename=os.path.abspath(path), format=fmt)
     if "error" in reply:
         print(reply["error"], file=sys.stderr)
 
@@ -86,7 +87,7 @@ def screenshot(f, path):
 def follow(f, serial_in, path):
     """Run commands appended to `path` until one says quit."""
     open(path, "a").close()
-    with open(path) as commands:
+    with open(path, encoding="utf-8") as commands:
         while True:
             start = commands.tell()
             line = commands.readline()
@@ -184,7 +185,7 @@ def main():
     if args.interactive:
         proc.wait()
         return
-    serial_in = open(base + ".in", "w")
+    serial_in = open(base + ".in", "w", encoding="utf-8")
     serial_out = open(base + ".out", "rb", buffering=0)
 
     def pump():
