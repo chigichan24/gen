@@ -12,6 +12,7 @@ mod exceptions;
 mod gic;
 mod heap;
 mod irq;
+mod mmu;
 mod timer;
 mod uart;
 
@@ -51,6 +52,18 @@ extern "C" fn kmain() -> ! {
     println!("gen: running at EL{}", current_el());
 
     exceptions::init();
+    mmu::init();
+    println!(
+        "gen: MMU on, user window {:#x} ({} KiB)",
+        mmu::USER_WINDOW,
+        mmu::USER_WINDOW_SIZE / 1024
+    );
+    for va in [0x0900_0000u64, 0x4008_0000, mmu::USER_WINDOW, 0x8000_0000] {
+        match mmu::translate(va) {
+            Some(pa) => println!("gen:   {va:#011x} -> {pa:#011x}"),
+            None => println!("gen:   {va:#011x} -> unmapped"),
+        }
+    }
     // SAFETY: a breakpoint traps into our handler, which skips it.
     unsafe { asm!("brk #42") };
 
