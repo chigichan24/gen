@@ -11,9 +11,11 @@ extern crate alloc;
 mod a2ui;
 mod cell;
 mod cells_builtin;
+mod console;
 mod device_functions;
 mod exceptions;
 mod function;
+mod generator;
 mod gfx;
 mod gic;
 mod gpu;
@@ -21,6 +23,7 @@ mod heap;
 mod input;
 mod irq;
 mod mmu;
+mod model;
 mod rtc;
 mod shell;
 mod timer;
@@ -126,8 +129,12 @@ extern "C" fn kmain() -> ! {
         if input.is_some() { "ready" } else { "missing" }
     );
     println!("gen: nothing is installed; everything will be generated on demand");
+    let generator = console::Console::init().map(|c| {
+        println!("gen: model backend: host bridge");
+        generator::Generator::new(alloc::boxed::Box::new(model::HostBridge::new(c)))
+    });
     if let Some(gpu) = gpu {
-        shell::run(gpu, input);
+        shell::run(gpu, input, generator);
     }
 
     loop {
