@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Proof-carrying Cells: check a model's proof with Lean, then compile.
+
+A Function with a spec in proofs/Gen/Specs/ gets a proof-carrying Cell. The
+model answers with a program in gen's Cell language (proofs/Gen/Cell.lean)
+and a Lean proof that the program meets the spec. This module
+
+  1. rejects source that could change how Lean reads the check (macros,
+     options, axioms, `#` commands and the like),
+  2. elaborates the program and proof as their own module, then checks, in
+     a module written here, that the proof has exactly the spec's type and
+     uses no axioms beyond Lean's standard three,
+  3. asks Lean for the program as JSON and for its result on the test
+     arguments, and
+  4. compiles the program to AArch64 assembly (trusted, see `compile`).
+
+The kernel test-runs the compiled Cell and compares its output with Lean's
+result, so a compiler bug shows up as a failed Cell, not a wrong answer.
+See docs/verification.md.
+
+Usage:
+  tools/pcc.py specs
+  tools/pcc.py check money#split PROGRAM.lean PROOF.lean '{"total":1000,"people":3}'
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROOFS = os.path.join(ROOT, "proofs")
+SPECS = os.path.join(PROOFS, "Gen", "Specs")
+LEAN_TIMEOUT = 120
+ERROR = re.compile(r":\d+:\d+: error")
+ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+
+# Words that could change what Lean checks, run code at check time, or
+# assume instead of prove. The model's text may contain none of them.
+FORBIDDEN = [
+    r"#", r"@\[", r"\bimport\b", r"\bnamespace\b", r"\bsection\b", r"\bend\b",
+    r"\bmacro\b", r"\bmacro_rules\b", r"\bsyntax\b", r"\belab\b", r"\belab_rules\b",
+    r"\bnotation\b", r"\binfixl?\b", r"\binfixr\b", r"\bprefix\b", r"\bpostfix\b",
+    r"\bset_option\b", r"\baxiom\b", r"\bunsafe\b", r"\bpartial\b", r"\bopaque\b",
+    r"\bextern\b", r"\bimplemented_by\b", r"\binitialize\b", r"\bbuiltin_initialize\b",
+    r"\battribute\b", r"\brun_\w+", r"\bsorry\b", r"\badmit\b", r"\bnative_decide\b",
+    r"\bLean\.", r"\bdeclare_\w+", r"\bscoped\b", r"\blocal\b",
+]
+
+
+class Rejected(Exception):
+    """The program or proof was not accepted; the message goes to the model."""
+
+
+# ------------------------------------------------------------------- specs
+
+def specs():
+    """{function id: (Lean module, spec constant, source)} from proofs/Gen/Specs."""
+    found = {}
+    for name in sorted(os.listdir(SPECS)):
+        if not name.endswith(".lean"):
+            continue
+        with open(os.path.join(SPECS, name)) as f:
+            source = f.read()
+        m = re.search(r"^-- function: (\S+)$", source, re.M)
+        ns = re.search(r"^namespace (\S+)$", source, re.M)
+        if m and ns:
+            module = "Gen.Specs." + name[:-5]
+            found[m.group(1)] = (module, ns.group(1) + ".spec", source)
+    return found
+
+
+def language_source():
+    """The part of Cell.lean the model needs: the language and its meaning."""
+    with open(os.path.join(PROOFS, "Gen", "Cell.lean")) as f:
+        source = f.read()
+    return source.split("/-! ## Export for the compiler")[0].rstrip() + "\n\nend Gen\n"
+
+
+def spec_for(function_id):
+    entry = specs().get(function_id)
+    if entry is None:
+        return None
+    module, constant, source = entry
+    return {"spec": source, "language": language_source(), "theorem": f"theorem cell_correct : {constant} cell"}
+
+
+# ------------------------------------------------------------------- Lean
+
+def lean_env():
+    lean = shutil.which("lean") or os.environ.get("GEN_LEAN")
+    if not lean:
+        raise RuntimeError("Lean is not installed on the host (see proofs/README.md)")
+    built = os.path.join(PROOFS, ".lake", "build", "lib", "lean")
+    if not os.path.exists(os.path.join(built, "Gen.olean")):
+        lake = shutil.which("lake") or os.path.join(os.path.dirname(lean), "lake")
+        subprocess.run([lake, "build"], cwd=PROOFS, check=True, capture_output=True, timeout=600)
+    return lean, built
+
+
+def screen(text, what):
+    for pattern in FORBIDDEN:
+        m = re.search(pattern, text)
+        if m:
+            raise Rejected(f"{what} uses `{m.group(0)}`, which is not allowed in a proof-carrying Cell")
+
+
+def lean_messages(output, limit=4000):
+    text = output.strip()
+    return text if len(text) <= limit else text[:limit] + "\n... (cut)"
+
+
+def check(function_id, program, proof, test_args):
+    """Check `proof` for `program` against the spec of `function_id`.
+
+    Returns (program as a dict, expected result JSON text for `test_args`).
+    Raises Rejected with Lean's messages when the check fails."""
+    entry = specs().get(function_id)
+    if entry is None:
+        raise Rejected(f"{function_id} has no spec")
+    module, constant, _ = entry
+    screen(program, "the program")
+    screen(proof, "the proof")
+    if not re.search(r"\btheorem\s+cell_correct\b", proof):
+        raise Rejected("the proof must declare `theorem cell_correct`")
+    if not isinstance(test_args, dict) or not all(
+            isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) for k, v in test_args.items()):
+        raise Rejected("test arguments must be a JSON object of integers")
+
+    lean, built = lean_env()
+    with tempfile.TemporaryDirectory() as tmp:
+        cell = (f"import Gen\n\nnamespace Cell\nopen Gen\n\n"
+                f"def cell : Gen.Program :=\n{program}\n\n{proof}\n\nend Cell\n")
+        with open(os.path.join(tmp, "Cell.lean"), "w") as f:
+            f.write(cell)
+        env = dict(os.environ, LEAN_PATH=os.pathsep.join([built, tmp]))
+        run = subprocess.run([lean, "Cell.lean", "-o", "Cell.olean"], cwd=tmp, env=env,
+                             capture_output=True, text=True, timeout=LEAN_TIMEOUT)
+        if run.returncode != 0 or ERROR.search(run.stdout):
+            raise Rejected("Lean rejected the Cell:\n" + lean_messages(run.stdout + run.stderr))
+
+        pairs = ", ".join(f"({json.dumps(k)}, ({v} : Int))" for k, v in test_args.items())
+        check_src = f"""import Gen
+import Cell
+
+theorem gen_check : @_root_.{constant} _root_.Cell.cell := _root_.Cell.cell_correct
+
+#print axioms gen_check
+
+def gen_test_args : List (String × Int) := [{pairs}]
+#eval IO.println ("GEN-PROGRAM " ++ _root_.Gen.Program.toJson _root_.Cell.cell)
+#eval IO.println ("GEN-EXPECTED " ++ _root_.Gen.resultJson (_root_.Cell.cell.run
+  (_root_.Cell.cell.params.map fun n => (gen_test_args.lookup n).getD 0)))
+"""
+        with open(os.path.join(tmp, "Check.lean"), "w") as f:
+            f.write(check_src.replace("import Gen\n", f"import Gen\nimport {module}\n", 1))
+        run = subprocess.run([lean, "Check.lean"], cwd=tmp, env=env,
+                             capture_output=True, text=True, timeout=LEAN_TIMEOUT)
+        out = run.stdout
+        if run.returncode != 0 or ERROR.search(out):
+            raise Rejected("the proof does not prove the spec:\n" + lean_messages(out + run.stderr))
+        axioms = re.search(r"depends on axioms: \[([^\]]*)\]", out)
+        used = {a.strip() for a in axioms.group(1).split(",")} if axioms else set()
+        if not used <= ALLOWED_AXIOMS:
+            raise Rejected(f"the proof relies on axioms {sorted(used - ALLOWED_AXIOMS)}")
+        prog = re.search(r"^GEN-PROGRAM (.*)$", out, re.M)
+        expected = re.search(r"^GEN-EXPECTED (.*)$", out, re.M)
+        if not prog or not expected:
+            raise Rejected("Lean did not print the program:\n" + lean_messages(out))
+        return json.loads(prog.group(1)), expected.group(1)
+
+
+# --------------------------------------------------------------- compiler
+#
+# Trusted. Calling convention of a compiled Cell (set up by the kernel,
+# cell::run_proved):
+#   x0 = pointer to the arguments as i64, in `params` order; x1 = their count
+#   x2 = result buffer, x3 = its size
+# The Cell writes the JSON object `Gen.resultJson (cell.run args)` and exits
+# with its length. If a 64-bit operation would overflow, or the result does
+# not fit, it writes {"error":"OVERFLOW"} or {"error":"RESULT_TOO_LARGE"}
+# instead, so it never returns a value different from Lean's.
+
+I64_MIN, I64_MAX = -(1 << 63), (1 << 63) - 1
+MAX_DEPTH = 64
+MAX_FIELDS = 32
+
+
+class Compiler:
+    def __init__(self, params):
+        self.params = params
+        self.lines = []
+        self.labels = 0
+        self.strings = []
+
+    def emit(self, line):
+        self.lines.append("    " + line)
+
+    def label(self):
+        self.labels += 1
+        return f".L{self.labels}"
+
+    def string(self, text):
+        name = f"s_{len(self.strings)}"
+        self.strings.append((name, text))
+        return name
+
+    def mov_imm(self, reg, value):
+        bits = value & ((1 << 64) - 1)
+        self.emit(f"movz {reg}, #{bits & 0xffff}")
+        for shift in (16, 32, 48):
+            part = (bits >> shift) & 0xffff
+            if part:
+                self.emit(f"movk {reg}, #{part}, lsl #{shift}")
+
+    def expr(self, e, depth=0):
+        """Evaluate `e` into x0. Uses x1..x3 and the stack."""
+        if depth > MAX_DEPTH:
+            raise Rejected("the program is nested too deeply")
+        if not isinstance(e, list) or not e:
+            raise Rejected(f"bad expression {e!r}")
+        op, args = e[0], e[1:]
+        binary = {"add", "sub", "mul", "div", "mod", "lt", "eq"}
+        if op == "lit":
+            n = args[0]
+            if not I64_MIN <= n <= I64_MAX:
+                raise Rejected(f"literal {n} does not fit in 64 bits")
+            self.mov_imm("x0", n)
+        elif op == "arg":
+            k = args[0]
+            if k < len(self.params):
+                self.emit(f"ldr x0, [x19, #{8 * k}]")
+            else:
+                self.emit("mov x0, #0")  # List.getD k 0
+        elif op == "idx":
+            self.emit("mov x0, x23")
+        elif op in binary:
+            self.expr(args[0], depth + 1)
+            self.emit("str x0, [sp, #-16]!")
+            self.expr(args[1], depth + 1)
+            self.emit("mov x1, x0")
+            self.emit("ldr x0, [sp], #16")
+            self.binary(op)
+        elif op == "ite":
+            other, done = self.label(), self.label()
+            self.expr(args[0], depth + 1)
+            self.emit(f"cbz x0, {other}")
+            self.expr(args[1], depth + 1)
+            self.emit(f"b {done}")
+            self.lines.append(f"{other}:")
+            self.expr(args[2], depth + 1)
+            self.lines.append(f"{done}:")
+        else:
+            raise Rejected(f"unknown expression {op!r}")
+
+    def binary(self, op):
+        """x0 = x0 <op> x1, with Lean's Int semantics or a jump to overflow."""
+        if op == "add":
+            self.emit("adds x0, x0, x1")
+            self.emit("b.vs overflow")
+        elif op == "sub":
+            self.emit("subs x0, x0, x1")
+            self.emit("b.vs overflow")
+        elif op == "mul":
+            self.emit("mul x2, x0, x1")
+            self.emit("smulh x3, x0, x1")
+            self.emit("cmp x3, x2, asr #63")
+            self.emit("b.ne overflow")
+            self.emit("mov x0, x2")
+        elif op in ("div", "mod"):
+            self.emit("bl ediv" if op == "div" else "bl emod")
+        elif op == "lt":
+            self.emit("cmp x0, x1")
+            self.emit("cset x0, lt")
+        elif op == "eq":
+            self.emit("cmp x0, x1")
+            self.emit("cset x0, eq")
+
+    def program(self, fields):
+        if len(fields) > MAX_FIELDS:
+            raise Rejected("too many result fields")
+        self.emit("mov x23, #0")
+        self.put("{")
+        for i, (name, field) in enumerate(fields):
+            if not isinstance(name, str):
+                raise Rejected("field names must be strings")
+            self.put(("," if i else "") + json.dumps(name, ensure_ascii=False) + ":")
+            kind = field[0]
+            if kind == "int":
+                self.emit("mov x23, #0")
+                self.expr(field[1])
+                self.emit("bl put_int")
+            elif kind == "list":
+                loop, first, done = self.label(), self.label(), self.label()
+                self.emit("mov x23, #0")
+                self.expr(field[1])
+                self.emit("mov x24, x0")       # length; <= 0 means empty
+                self.put("[")
+                self.emit("mov x23, #0")
+                self.lines.append(f"{loop}:")
+                self.emit("cmp x23, x24")
+                self.emit(f"b.ge {done}")
+                self.emit(f"cbz x23, {first}")
+                self.put(",")
+                self.lines.append(f"{first}:")
+                self.emit("str x24, [sp, #-16]!")
+                self.expr(field[2])
+                self.emit("bl put_int")
+                self.emit("ldr x24, [sp], #16")
+                self.emit("add x23, x23, #1")
+                self.emit(f"b {loop}")
+                self.lines.append(f"{done}:")
+                self.put("]")
+            else:
+                raise Rejected(f"unknown field kind {kind!r}")
+        self.put("}")
+
+    def put(self, text):
+        name = self.string(text)
+        self.emit(f"adr x0, {name}")
+        self.emit(f"mov x1, #{len(text.encode())}")
+        self.emit("bl put_str")
+
+
+RUNTIME = r"""
+finish:
+    mov x0, x22
+    mov x8, #0
+    svc #0
+overflow:
+    mov x22, #0
+    adr x0, s_overflow
+    mov x1, #20
+    bl put_raw
+    b finish
+too_large:
+    mov x22, #0
+    adr x0, s_too_large
+    mov x1, #28
+    bl put_raw
+    b finish
+
+// put_str(x0 = bytes, x1 = length): append to the result or stop.
+put_str:
+    add x9, x22, x1
+    add x9, x9, #28                 // always leave room for an error object
+    cmp x9, x21
+    b.hi too_large
+put_raw:
+    cbz x1, 2f
+1:  ldrb w9, [x0], #1
+    strb w9, [x20, x22]
+    add x22, x22, #1
+    subs x1, x1, #1
+    b.ne 1b
+2:  ret
+
+// put_int(x0): append x0 in decimal. Uses x9..x12 and 32 bytes of stack.
+put_int:
+    str x30, [sp, #-48]!
+    mov x10, x0
+    cmp x10, #0
+    b.ge 1f
+    neg x10, x10                    // INT64_MIN stays 2^63 as unsigned
+1:  add x11, sp, #48                // digits are written backwards
+    mov x12, #10
+2:  udiv x9, x10, x12
+    msub x13, x9, x12, x10
+    add x13, x13, #48
+    strb w13, [x11, #-1]!
+    mov x10, x9
+    cbnz x10, 2b
+    cmp x0, #0
+    b.ge 3f
+    mov x13, #45                    // '-'
+    strb w13, [x11, #-1]!
+3:  mov x0, x11
+    add x1, sp, #48
+    sub x1, x1, x11
+    bl put_str
+    ldr x30, [sp], #48
+    ret
+
+// ediv(x0 = a, x1 = b) -> x0 = a / b as Lean's Int division.
+ediv:
+    cbz x1, 2f
+    mov x9, #-1
+    cmp x1, x9
+    b.ne 1f
+    mov x9, #0x8000000000000000
+    cmp x0, x9
+    b.eq overflow                   // INT64_MIN / -1
+1:  sdiv x9, x0, x1
+    msub x10, x9, x1, x0            // truncated remainder
+    cmp x10, #0
+    b.ge 3f
+    cmp x1, #0
+    b.gt 4f
+    add x9, x9, #1
+    b 3f
+4:  sub x9, x9, #1
+3:  mov x0, x9
+    ret
+2:  mov x0, #0                      // x / 0 = 0
+    ret
+
+// emod(x0 = a, x1 = b) -> x0 = a % b as Lean's Int remainder.
+emod:
+    cbz x1, 2f                      // x % 0 = x
+    sdiv x9, x0, x1                 // INT64_MIN / -1 gives INT64_MIN: fine here
+    msub x10, x9, x1, x0
+    cmp x10, #0
+    b.ge 1f
+    cmp x1, #0
+    b.gt 3f
+    sub x10, x10, x1                // + |b| for b < 0
+    b 1f
+3:  add x10, x10, x1
+1:  mov x0, x10
+2:  ret
+
+s_overflow:  .ascii "{\"error\":\"OVERFLOW\"}"
+s_too_large: .ascii "{\"error\":\"RESULT_TOO_LARGE\"}"
+"""
+
+
+def asm_string(text):
+    return text.encode().decode("latin-1").replace("\\", "\\\\").replace('"', '\\"')
+
+
+def compile_program(prog):
+    """AArch64 assembly (GNU syntax) for a program exported by Lean."""
+    params = prog.get("params")
+    fields = prog.get("fields")
+    if not isinstance(params, list) or not isinstance(fields, list):
+        raise Rejected("bad program")
+    c = Compiler(params)
+    c.lines.append("_start:")
+    c.emit("mov x19, x0")    # arguments (i64 array)
+    c.emit("mov x20, x2")    # result buffer
+    c.emit("mov x21, x3")    # its size
+    c.emit("mov x22, #0")    # bytes written
+    c.emit(f"cmp x1, #{len(params)}")
+    c.emit("b.ne overflow")  # the kernel decoded a different number of params
+    c.program(fields)
+    c.emit("b finish")
+    out = "\n".join(c.lines) + "\n" + RUNTIME
+    out += "\n".join(f'{name}: .ascii "{asm_string(text)}"' for name, text in c.strings) + "\n"
+    return out
+
+
+# --------------------------------------------------------------- the bridge
+
+def prove(function_id, program, proof, test_args):
+    """Everything the kernel needs: assembly, params and the expected result."""
+    prog, expected = check(function_id, program, proof, test_args)
+    return {"asm": compile_program(prog), "params": prog["params"], "expected": expected}
+
+
+def main(argv):
+    if len(argv) >= 1 and argv[0] == "specs":
+        for fid, (module, constant, _) in specs().items():
+            print(f"{fid}: {constant} ({module})")
+        return 0
+    if len(argv) == 5 and argv[0] == "check":
+        _, fid, program, proof, args = argv
+        with open(program) as f:
+            program = f.read()
+        with open(proof) as f:
+            proof = f.read()
+        try:
+            result = prove(fid, program, proof, json.loads(args))
+        except Rejected as e:
+            print(f"rejected: {e}")
+            return 1
+        print(result["asm"])
+        print(f"// params: {result['params']}\n// expected: {result['expected']}")
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
