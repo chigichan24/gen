@@ -13,7 +13,8 @@ Read [docs/concepts.md](docs/concepts.md) for the design and
 
 ## Status
 
-Step 0: the kernel boots on QEMU `virt` (AArch64) and prints over the UART.
+Step 1 is done: the kernel boots on QEMU `virt` (AArch64), handles exceptions
+and timer interrupts, has a heap, and runs with the MMU on.
 
 ```sh
 cd kernel && cargo run
