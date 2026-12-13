@@ -453,9 +453,10 @@ theorem gen_expected :
     if run.returncode != 0 or ERROR.search(run.stdout):
         raise Rejected("Lean's kernel does not agree with what it printed:\n" + lean_messages(run.stdout + run.stderr))
 
-    # Replay every declaration of the model's module, and of the
-    # certificate, in Lean's kernel from the .olean files.
-    for mod in ("Cell", "Validate"):
+    # Replay every declaration of the model's modules (a generated spec
+    # too), and of the certificate, in Lean's kernel from the .olean files.
+    modules = ([module] if module == DYN_MODULE else []) + ["Cell", "Validate"]
+    for mod in modules:
         run = subprocess.run([tool("leanchecker", lean), mod], cwd=tmp, env=env,
                              capture_output=True, text=True, timeout=CERT_TIMEOUT)
         if run.returncode != 0:

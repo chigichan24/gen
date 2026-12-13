@@ -64,12 +64,12 @@ def parse(path):
     return meta, program, proof
 
 
-def attempt(program, proof, screen=True):
+def attempt(program, proof, screen=True, dyn=None, args=ARGS):
     saved = pcc.FORBIDDEN
     if not screen:
         pcc.FORBIDDEN = []
     try:
-        pcc.check("money#split", program, proof, ARGS)
+        pcc.check("money#split", program, proof, args, dyn=dyn)
         return "accepted"
     except pcc.Rejected as e:
         return layer(str(e))
@@ -125,6 +125,23 @@ def main():
               f"without the filter: {bare:<8} ({meta['attack']})")
         if not ok:
             print(f"     expected {meta['caught-by']} / {meta['without-screen']}")
+
+    # The spec side: a generated spec's helpers, pre and post are model text
+    # too, and go through the same filter and kernels.
+    tip = os.path.join(pcc.PROOFS, "examples", "tip")
+    with open(os.path.join(tip, "spec.json")) as f:
+        spec = json.load(f)
+    with open(os.path.join(tip, "program.lean")) as f:
+        tip_program = f.read()
+    spec["helpers"] = "axiom cheat : False"
+    proof = "theorem cell_correct : Gen.Dyn.Spec.spec cell := Gen.Dyn.Spec.cheat.elim"
+    tip_args = {"bill": 1000, "percent": 15}
+    got = attempt(tip_program, proof, dyn=spec, args=tip_args)
+    bare = attempt(tip_program, proof, screen=False, dyn=spec, args=tip_args)
+    ok = (got, bare) == ("screen", "axioms")
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} spec_axiom         caught by {got:<8} without the filter: {bare:<8} "
+          "(A generated spec declares an axiom for the proof to use.)")
 
     for what, got in tampered_certificates():
         ok = got == "certificate"
