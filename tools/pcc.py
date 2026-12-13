@@ -11,8 +11,13 @@ and a Lean proof that the program meets the spec. This module
      a module written here, that the proof has exactly the spec's type and
      uses no axioms beyond Lean's standard three,
   3. asks Lean for the program as JSON and for its result on the test
-     arguments, and
-  4. compiles the program to AArch64 assembly (trusted, see `compile`).
+     arguments,
+  4. certifies those answers: Lean's kernel proves by `rfl` that the JSON
+     is the proved `cell` and that the result is `cell.run` of the
+     arguments, then the whole result is checked again by two more kernels
+     (`leanchecker` replays it, `nanoda`, an independent checker written in
+     Rust, re-checks the exported declarations; see `certify`), and
+  5. compiles the program to AArch64 assembly (trusted, see `compile`).
 
 The kernel test-runs the compiled Cell and compares its output with Lean's
 result, so a compiler bug shows up as a failed Cell, not a wrong answer.
@@ -334,7 +339,152 @@ def gen_test_args : List (String × Int) := [{pairs}]
         expected = re.search(r"^GEN-EXPECTED (.*)$", out, re.M)
         if not prog or not expected:
             raise Rejected("Lean did not print the program:\n" + lean_messages(out))
-        return json.loads(prog.group(1)), expected.group(1)
+        prog_json, expected_text = json.loads(prog.group(1)), expected.group(1)
+        certify(lean, env, tmp, module, constant, prog_json, expected_text, test_args)
+        return prog_json, expected_text
+
+
+# ------------------------------------------------------------ certificate
+#
+# `#eval` above runs Lean's compiler, not its kernel, and the program JSON it
+# prints is what gets compiled. `certify` closes that gap and does not rely
+# on one checker: it writes `Validate.lean`, whose theorems say (by `rfl`,
+# so the kernel evaluates them) that the printed JSON *is* `Cell.cell` and
+# the printed result *is* `Cell.cell.run` of the test arguments. Then it
+# replays the modules in the kernel with `leanchecker` and has `nanoda`, an
+# independent type checker that ships with the Lean toolchain, check the
+# spec theorem and both certificates from an export. Every step fails closed.
+
+CERT_TIMEOUT = 120
+
+
+def lean_str(s):
+    """A Lean string literal for `s`. Only printable text is accepted."""
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in s):
+        raise Rejected(f"name {s!r} contains control characters")
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def lean_int(n):
+    if not isinstance(n, int) or isinstance(n, bool):
+        raise Rejected(f"bad integer {n!r}")
+    return f"({n} : Int)"
+
+
+def lean_expr(e):
+    if not isinstance(e, list) or not e:
+        raise Rejected(f"bad expression {e!r}")
+    op, args = e[0], e[1:]
+    arity = {"lit": 1, "arg": 1, "idx": 0, "ite": 3}.get(op, 2)
+    if len(args) != arity:
+        raise Rejected(f"bad expression {e!r}")
+    if op == "lit":
+        return f"(Gen.Expr.lit {lean_int(args[0])})"
+    if op == "arg":
+        if not isinstance(args[0], int) or isinstance(args[0], bool) or args[0] < 0:
+            raise Rejected(f"bad expression {e!r}")
+        return f"(Gen.Expr.arg {args[0]})"
+    if op == "idx":
+        return "Gen.Expr.idx"
+    if op not in ("add", "sub", "mul", "div", "mod", "lt", "eq", "ite"):
+        raise Rejected(f"unknown expression {op!r}")
+    return f"(Gen.Expr.{op} " + " ".join(lean_expr(a) for a in args) + ")"
+
+
+def lean_program(prog):
+    """`prog` (as exported) written back as a Lean term."""
+    fields = []
+    for entry in prog["fields"]:
+        name, f = entry
+        if f[0] == "int" and len(f) == 2:
+            body = f"Gen.Field.int {lean_expr(f[1])}"
+        elif f[0] == "list" and len(f) == 3:
+            body = f"Gen.Field.list {lean_expr(f[1])} {lean_expr(f[2])}"
+        else:
+            raise Rejected(f"bad field {f!r}")
+        fields.append(f"({lean_str(name)}, {body})")
+    params = ", ".join(lean_str(p) for p in prog["params"])
+    return f"({{ params := [{params}], fields := [{', '.join(fields)}] }} : Gen.Program)"
+
+
+def lean_result(expected_text):
+    """Lean's printed result (`Gen.resultJson`) as a `List (String × Value)` term."""
+    try:
+        pairs = json.loads(expected_text, object_pairs_hook=list)
+    except ValueError:
+        raise Rejected("Lean printed a result that is not JSON")
+    items = []
+    for name, v in pairs:
+        if isinstance(v, list):
+            value = "Gen.Value.list [" + ", ".join(lean_int(x) for x in v) + "]"
+        else:
+            value = f"Gen.Value.int {lean_int(v)}"
+        items.append(f"({lean_str(name)}, {value})")
+    return "([" + ", ".join(items) + "] : List (String × Gen.Value))"
+
+
+def tool(name, lean):
+    """A binary from the same Lean toolchain as `lean`."""
+    path = os.path.join(os.path.dirname(lean), name)
+    if not os.path.exists(path):
+        raise RuntimeError(f"{name} is missing from the Lean toolchain at {os.path.dirname(lean)}")
+    return path
+
+
+def certify(lean, env, tmp, module, constant, prog, expected_text, test_args):
+    args = [test_args.get(p, 0) for p in prog["params"]]
+    validate = f"""import Gen
+import {module}
+import Cell
+
+set_option maxRecDepth 100000
+
+theorem gen_check : @_root_.{constant} _root_.Cell.cell := _root_.Cell.cell_correct
+
+theorem gen_program : _root_.Cell.cell = {lean_program(prog)} := rfl
+
+theorem gen_expected :
+    _root_.Cell.cell.run [{", ".join(lean_int(a) for a in args)}] = {lean_result(expected_text)} := rfl
+"""
+    with open(os.path.join(tmp, "Validate.lean"), "w") as f:
+        f.write(validate)
+    run = subprocess.run([lean, "Validate.lean", "-o", "Validate.olean"], cwd=tmp, env=env,
+                         capture_output=True, text=True, timeout=CERT_TIMEOUT)
+    if run.returncode != 0 or ERROR.search(run.stdout):
+        raise Rejected("Lean's kernel does not agree with what it printed:\n" + lean_messages(run.stdout + run.stderr))
+
+    # Replay every declaration of the model's module, and of the
+    # certificate, in Lean's kernel from the .olean files.
+    for mod in ("Cell", "Validate"):
+        run = subprocess.run([tool("leanchecker", lean), mod], cwd=tmp, env=env,
+                             capture_output=True, text=True, timeout=CERT_TIMEOUT)
+        if run.returncode != 0:
+            raise Rejected(f"leanchecker rejected {mod}:\n" + lean_messages(run.stdout + run.stderr))
+
+    # A second, independent kernel: export the three theorems with
+    # everything they depend on, and check them with nanoda.
+    names = ["gen_check", "gen_program", "gen_expected"]
+    export = os.path.join(tmp, "cell.ndjson")
+    with open(export, "w") as f:
+        run = subprocess.run([tool("leanexport", lean), "Validate", "--"] + names, cwd=tmp, env=env,
+                             stdout=f, stderr=subprocess.PIPE, text=True, timeout=CERT_TIMEOUT)
+    if run.returncode != 0:
+        raise Rejected("leanexport failed:\n" + lean_messages(run.stderr))
+    config = os.path.join(tmp, "nanoda.json")
+    with open(config, "w") as f:
+        json.dump({"export_file_path": export, "use_stdin": False,
+                   "permitted_axioms": sorted(ALLOWED_AXIOMS), "unpermitted_axiom_hard_error": True,
+                   "nat_extension": True, "string_extension": True,
+                   "pp_declars": ["gen_check"], "pp_to_stdout": True,
+                   "pp_options": {"proofs": False, "width": 1000},
+                   "print_success_message": True}, f)
+    run = subprocess.run([tool("nanoda_bin", lean), config], cwd=tmp,
+                         capture_output=True, text=True, timeout=CERT_TIMEOUT)
+    if run.returncode != 0 or "with no errors" not in run.stdout:
+        raise Rejected("the independent checker (nanoda) rejected the proof:\n" + lean_messages(run.stdout + run.stderr))
+    statement = f"theorem gen_check : {constant} Cell.cell"
+    if not re.search(r"^" + re.escape(statement) + r" :=", run.stdout, re.M):
+        raise Rejected("the independent checker saw a different statement:\n" + lean_messages(run.stdout))
 
 
 # --------------------------------------------------------------- compiler
