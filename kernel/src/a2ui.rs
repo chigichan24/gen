@@ -135,6 +135,19 @@ impl Renderer {
         layout.draw("root", MARGIN, MARGIN + 8, width, INK);
     }
 
+    /// Height in pixels the top surface needs at `width`, measured without
+    /// drawing. Used to tell the agent when a screen does not fit.
+    pub fn content_height(&self, width: u32) -> u32 {
+        let Some(surface) = self.surfaces.last() else {
+            return 0;
+        };
+        let mut nothing: [u32; 0] = [];
+        let mut canvas = Canvas { pixels: &mut nothing, width, height: 0 };
+        let mut hits = Vec::new();
+        let mut layout = Layout { surface, canvas: &mut canvas, hits: &mut hits, dry: true };
+        MARGIN + 8 + layout.draw("root", MARGIN, MARGIN + 8, width - 2 * MARGIN, INK) + MARGIN
+    }
+
     /// Turn a tap at (x, y) into an A2UI `action` message, if it hit a
     /// Button whose action sends an event to the agent.
     pub fn tap(&self, x: u32, y: u32) -> Option<String> {
