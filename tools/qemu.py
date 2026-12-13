@@ -5,6 +5,8 @@ Examples:
   tools/qemu.py                                  # run, serial on stdout
   tools/qemu.py --seconds 4 --screenshot out.png # run 4 s, save the screen
   tools/qemu.py --tap 180,400 --screenshot a.png # tap at (x, y) in pixels
+  tools/qemu.py --model fake --type "make a shopping list" --screenshot s.png
+  tools/qemu.py --model anthropic --interactive   # type intents yourself
 
 The kernel never exits on its own; this script stops QEMU when done.
 """
@@ -16,7 +18,11 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import model_bridge  # noqa: E402
 
 WIDTH, HEIGHT = 360, 720
 KERNEL = "kernel/target/aarch64-unknown-none/debug/gen-kernel"
@@ -52,7 +58,7 @@ def qmp(f, command, **arguments):
 
 def tap(f, x, y):
     # virtio-tablet takes absolute positions scaled to 0..0x7fff.
-    ax, ay = x * 0x7FFF // (WIDTH - 1), y * 0x7FFF // (HEIGHT - 1)
+    ax, ay = round(x * 0x7FFF / (WIDTH - 1)), round(y * 0x7FFF / (HEIGHT - 1))
     move = [
         {"type": "abs", "data": {"axis": "x", "value": ax}},
         {"type": "abs", "data": {"axis": "y", "value": ay}},
@@ -67,31 +73,80 @@ def tap(f, x, y):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=3.0)
+    ap.add_argument("--wait", type=float, default=1.5,
+                    help="seconds to wait after each typed line or tap")
     ap.add_argument("--screenshot")
     ap.add_argument("--tap", action="append", default=[],
                     help="x,y in screen pixels; repeatable")
+    ap.add_argument("--type", action="append", default=[],
+                    help="a line to type on the serial console; repeatable")
+    ap.add_argument("--model", choices=["fake", "anthropic"],
+                    help="model backend behind the host bridge")
+    ap.add_argument("--interactive", action="store_true",
+                    help="keep running until QEMU exits; type on stdin")
     ap.add_argument("--kernel", default=KERNEL)
     args = ap.parse_args()
 
     tmp = tempfile.mkdtemp()
     sock = os.path.join(tmp, "qmp.sock")
+    model_sock = os.path.join(tmp, "model.sock")
+    if args.model:
+        complete = model_bridge.backend(args.model)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(model_sock)
+        srv.listen(1)
+
+        def accept():
+            conn, _ = srv.accept()
+            model_bridge.serve(conn, complete)
+
+        threading.Thread(target=accept, daemon=True).start()
     cmd = [
         "qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a72",
         "-m", "128M", "-semihosting", "-display", "none",
-        "-serial", "stdio", "-monitor", "none",
+        "-serial", "stdio" if args.interactive else "pipe:" + os.path.join(tmp, "serial"),
+        "-monitor", "none",
         "-global", "virtio-mmio.force-legacy=false",
         "-device", f"virtio-gpu-device,xres={WIDTH},yres={HEIGHT}",
         "-device", "virtio-tablet-device",
         "-qmp", f"unix:{sock},server=on,wait=off",
         "-kernel", args.kernel,
     ]
+    if args.model:
+        cmd += [
+            "-device", "virtio-serial-device",
+            "-chardev", f"socket,id=model,path={model_sock}",
+            "-device", "virtconsole,chardev=model",
+        ]
+    serial_in = None
+    if not args.interactive:
+        # A pipe pair for the serial port: we write typed lines, print output.
+        base = os.path.join(tmp, "serial")
+        os.mkfifo(base + ".in")
+        os.mkfifo(base + ".out")
     proc = subprocess.Popen(cmd)
+    if args.interactive:
+        proc.wait()
+        return
+    serial_in = open(base + ".in", "w")
+    serial_out = open(base + ".out", "rb", buffering=0)
+
+    def pump():
+        while chunk := serial_out.read(1):
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.flush()
+
+    threading.Thread(target=pump, daemon=True).start()
     _, f = qmp_connect(sock, time.time() + 10)
     time.sleep(args.seconds)
+    for line in args.type:
+        serial_in.write(line + "\r")
+        serial_in.flush()
+        time.sleep(args.wait)
     for t in args.tap:
         x, y = (int(v) for v in t.split(","))
         tap(f, x, y)
-        time.sleep(1.0)
+        time.sleep(args.wait)
     if args.screenshot:
         out = os.path.abspath(args.screenshot)
         reply = qmp(f, "screendump", filename=out, format="png")
