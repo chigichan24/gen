@@ -1,0 +1,23 @@
+[package]
+name = "gen-web"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "gen's Generator, Store and A2UI renderer compiled to WebAssembly for the demo site"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# Same crates and versions as the kernel (kernel/Cargo.toml).
+font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+codegen-units = 1
