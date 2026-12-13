@@ -104,6 +104,13 @@ def lean_env():
     lean = shutil.which("lean") or os.environ.get("GEN_LEAN")
     if not lean:
         raise RuntimeError("Lean is not installed on the host (see proofs/README.md)")
+    # With elan, `lean` is a shim that picks the toolchain from the current
+    # directory's lean-toolchain; checks run in a temporary directory, so
+    # resolve the real binary for proofs/ once here.
+    prefix = subprocess.run([lean, "--print-prefix"], cwd=PROOFS, capture_output=True, text=True, timeout=600)
+    real = os.path.join(prefix.stdout.strip(), "bin", "lean")
+    if prefix.returncode == 0 and os.path.exists(real):
+        lean = real
     built = os.path.join(PROOFS, ".lake", "build", "lib", "lean")
     if not os.path.exists(os.path.join(built, "Gen.olean")):
         lake = shutil.which("lake") or os.path.join(os.path.dirname(lean), "lake")
@@ -493,7 +500,7 @@ def main(argv):
         try:
             result = prove(fid, program, proof, json.loads(args))
         except Rejected as e:
-            print(f"rejected: {e}")
+            print(f"rejected: {e}", file=sys.stderr)
             return 1
         print(result["asm"])
         print(f"// params: {result['params']}\n// expected: {result['expected']}")
