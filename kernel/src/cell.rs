@@ -67,13 +67,15 @@ global_asm!(
 .section .text
 .global enter_user
 enter_user:
-    sub     sp, sp, #(12 * 8)
+    sub     sp, sp, #(14 * 8)
     stp     x19, x20, [sp, #(0 * 8)]
     stp     x21, x22, [sp, #(2 * 8)]
     stp     x23, x24, [sp, #(4 * 8)]
     stp     x25, x26, [sp, #(6 * 8)]
     stp     x27, x28, [sp, #(8 * 8)]
     stp     x29, x30, [sp, #(10 * 8)]
+    mrs     x9, daif                // leave_user runs inside an exception,
+    str     x9, [sp, #(12 * 8)]     // where IRQs are masked: restore later
     adrp    x9, KERNEL_SP
     mov     x10, sp
     str     x10, [x9, :lo12:KERNEL_SP]
@@ -95,7 +97,9 @@ leave_user:
     ldp     x25, x26, [sp, #(6 * 8)]
     ldp     x27, x28, [sp, #(8 * 8)]
     ldp     x29, x30, [sp, #(10 * 8)]
-    add     sp, sp, #(12 * 8)
+    ldr     x9, [sp, #(12 * 8)]
+    msr     daif, x9
+    add     sp, sp, #(14 * 8)
     ret
 "#
 );
