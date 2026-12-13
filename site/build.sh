@@ -9,6 +9,7 @@ python3 tools/build_cells.py
 python3 tools/subset_fonts.py
 cp ../kernel/fonts/OFL.txt web/demo/fonts/OFL.txt
 node test/smoke.mjs > /dev/null && echo "smoke test passed"
+node test/assembler.mjs
 rm -rf ../docs/demo
 cp -r web/demo ../docs/demo
 cp web/index.html ../docs/index.html

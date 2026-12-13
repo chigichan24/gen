@@ -189,7 +189,11 @@ fn user_str(ptr: u64, len: u64) -> Option<&'static str> {
 
 fn syscall(x: &[u64; 31]) -> Result<u64, Outcome> {
     let (nr, result) = match x[8] {
-        sys::EXIT => return Err(Outcome::Exited(x[0])),
+        sys::EXIT => {
+            // SAFETY: single thread.
+            unsafe { TRACE.push(json!({ "call": "exit", "detail": null, "result": format!("{}", x[0]) })) };
+            return Err(Outcome::Exited(x[0]));
+        }
         sys::LOG => ("log", log(x[0], x[1])),
         sys::CALL => ("call", call(x[0], x[1], x[2], x[3], x[4], x[5])),
         _ => ("unknown", ERR_NO_SUCH_CALL),

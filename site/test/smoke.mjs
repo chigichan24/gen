@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { loadGen } from "../web/demo/gen-core.js";
 import { makeFakeModel } from "../web/demo/fake-model.js";
+import { assemble } from "../web/demo/assembler.js";
 
 const dir = new URL("../web/demo/", import.meta.url);
 const cells = JSON.parse(readFileSync(new URL("cells.json", dir)));
@@ -51,4 +52,41 @@ if (!log.includes("gen: store: loaded 2 generated Cells")) fail("store did not k
 gen.frame();
 gen.intent("text", "roll a die");
 if (log.some((l) => l.includes("function fault"))) fail("function fault after reboot");
+
+// A Cell nobody assembled ahead of time goes through the page's assembler,
+// as with a live model. This one answers {"sum":N} for {"a":..,"b":..} with
+// single digits, enough to show the path works end to end.
+const fake = makeFakeModel(cells);
+const ADD = String.raw`
+    ldrb w9, [x0, #5]       // {"a":3,"b":4}
+    ldrb w10, [x0, #11]
+    sub w9, w9, #'0'
+    add w9, w9, w10         // one digit plus one ASCII digit
+    adr x11, out
+    mov x12, #0
+1:  ldrb w13, [x11, x12]
+    strb w13, [x2, x12]
+    add x12, x12, #1
+    cmp x12, #(end - out)
+    b.lo 1b
+    strb w9, [x2, #7]
+    mov x0, #(end - out)
+    mov x8, #0
+    svc #0
+out: .ascii "{\"sum\":0}"
+end:`;
+log.length = 0;
+gen = await loadGen(wasm, {
+  complete: (system, messages) => {
+    if (system.startsWith("You write Cells")) return JSON.stringify({ cell: { instructions: "adds", grants: [], asm: ADD } });
+    const last = messages[messages.length - 1].content;
+    if (last.startsWith("Intent (typed by the user): add")) return JSON.stringify({ callFunction: { id: "math#add", args: { a: 3, b: 4 } } });
+    return fake(system, messages);
+  },
+  assemble: (src) => cells.assembled[src] || assemble(src),
+  onLog: (l) => log.push(l), onEvent() {}, onDisk() {},
+});
+gen.boot(null, fonts);
+gen.intent("text", "add 3 and 4");
+if (!log.some((l) => l.includes('Cell for math#add passed its test run: {"sum":7}'))) fail("browser-assembled Cell: " + log.join("\n"));
 console.log("\nOK");
