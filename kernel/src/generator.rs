@@ -171,6 +171,8 @@ impl Generator {
             returns: Type::Object,
             enabled: true,
             implementation: Implementation::Cell { code, grants },
+            uses: 0,
+            last_used: registry().clock,
         });
         Ok(())
     }

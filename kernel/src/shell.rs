@@ -10,7 +10,9 @@ use crate::a2ui::Renderer;
 use crate::generator::{Generator, Intent};
 use crate::gfx::Canvas;
 use crate::gpu::Gpu;
+use crate::function::registry;
 use crate::input::Input;
+use crate::store::Store;
 use crate::uart::Uart;
 
 const HOME: &str = r##"{"version":"1.0","createSurface":{
@@ -29,9 +31,19 @@ const HOME: &str = r##"{"version":"1.0","createSurface":{
     {"id":"hint","component":"Text","variant":"caption","text":"Or type on the serial console and press Enter."}
   ]}}"##;
 
-pub fn run(mut gpu: Gpu, mut input: Option<Input>, mut generator: Option<Generator>) -> ! {
+pub fn run(
+    mut gpu: Gpu,
+    mut input: Option<Input>,
+    mut generator: Option<Generator>,
+    mut store: Option<Store>,
+    saved_surface: Option<String>,
+) -> ! {
     let mut renderer = Renderer::new();
-    if let Err(e) = renderer.apply(HOME) {
+    // Come back to the screen the user left; fall back to home.
+    let restored = saved_surface.is_some_and(|s| renderer.apply(&s).is_ok());
+    if restored {
+        crate::println!("gen: store: restored the last screen");
+    } else if let Err(e) = renderer.apply(HOME) {
         crate::println!("gen: bad home surface: {e}");
     }
     draw(&mut renderer, &mut gpu);
@@ -73,6 +85,11 @@ pub fn run(mut gpu: Gpu, mut input: Option<Input>, mut generator: Option<Generat
             crate::println!("gen: generator error: {e}");
         }
         draw(&mut renderer, &mut gpu);
+        if let Some(store) = store.as_mut() {
+            if let Err(e) = store.save(registry(), &renderer) {
+                crate::println!("gen: store: could not save: {e}");
+            }
+        }
     }
 }
 

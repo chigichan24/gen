@@ -9,6 +9,7 @@
 extern crate alloc;
 
 mod a2ui;
+mod blk;
 mod cell;
 mod cells_builtin;
 mod console;
@@ -26,6 +27,7 @@ mod mmu;
 mod model;
 mod rtc;
 mod shell;
+mod store;
 mod timer;
 mod uart;
 mod virtio;
@@ -128,7 +130,20 @@ extern "C" fn kmain() -> ! {
         if gpu.is_some() { "ready" } else { "missing" },
         if input.is_some() { "ready" } else { "missing" }
     );
-    println!("gen: nothing is installed; everything will be generated on demand");
+    let mut store = store::Store::open();
+    let mut surface = None;
+    match store.as_mut().map(|s| (s.capacity(), s.load(function::registry()))) {
+        None => println!("gen: no disk; nothing will survive a reboot"),
+        Some((bytes, Ok(None))) => println!("gen: store: empty disk ({} KiB)", bytes / 1024),
+        Some((_, Ok(Some(saved)))) => {
+            println!("gen: store: loaded {} generated Cells", saved.cells);
+            surface = saved.surface;
+        }
+        Some((_, Err(e))) => println!("gen: store: unreadable, starting empty: {e}"),
+    }
+    if function::registry().iter().all(|f| !matches!(f.implementation, function::Implementation::Cell { .. })) {
+        println!("gen: nothing is installed; everything will be generated on demand");
+    }
     let generator = console::Console::init().map(|c| {
         println!("gen: model backend: host bridge");
         let link = model::HostLink::new(c);
@@ -138,7 +153,7 @@ extern "C" fn kmain() -> ! {
         )
     });
     if let Some(gpu) = gpu {
-        shell::run(gpu, input, generator);
+        shell::run(gpu, input, generator, store, surface);
     }
 
     loop {
