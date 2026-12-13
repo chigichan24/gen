@@ -38,6 +38,8 @@ pub enum Error {
     NotFound,
     /// The Function exists but is disabled.
     Disabled,
+    /// The Cell behind the Function failed.
+    Cell(String),
 }
 
 pub type DeviceFn = fn(args: &str) -> Result<String, Error>;
@@ -45,6 +47,8 @@ pub type DeviceFn = fn(args: &str) -> Result<String, Error>;
 pub enum Implementation {
     /// Ships with the core and wraps hardware.
     Device(DeviceFn),
+    /// Generated: native code run as a Cell with its own grants.
+    Cell { code: Vec<u8>, grants: Vec<String> },
 }
 
 pub struct Function {
@@ -83,8 +87,10 @@ impl Registry {
         if !function.enabled {
             return Err(Error::Disabled);
         }
-        match function.implementation {
+        match &function.implementation {
             Implementation::Device(f) => f(args),
+            Implementation::Cell { code, grants } => crate::cell::run_function(code, grants, args)
+                .map_err(|e| Error::Cell(alloc::format!("{e}"))),
         }
     }
 }
