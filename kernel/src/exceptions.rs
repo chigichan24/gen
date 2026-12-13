@@ -140,6 +140,12 @@ extern "C" fn handle_exception(frame: &mut TrapFrame, index: u64) {
     }
     let class = (esr >> 26) & 0x3f;
 
+    // Anything synchronous from EL0 belongs to the running Cell.
+    if kind == 0 && origin == 2 {
+        crate::cell::handle_from_el0(frame, esr, far);
+        return;
+    }
+
     // BRK from the kernel: report it and step over the instruction.
     if kind == 0 && class == 0x3c {
         crate::println!(
