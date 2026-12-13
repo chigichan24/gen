@@ -51,15 +51,26 @@ impl core::fmt::Display for Outcome {
             Outcome::Exited(code) => write!(f, "exited with {code}"),
             Outcome::Faulted { class, elr, far } => write!(
                 f,
-                "faulted: exception class {class:#x} at {elr:#x}, address {far:#x}"
+                "faulted: exception class {class:#x} at {elr:#x} (offset {:#x} into the Cell), address {far:#x}",
+                elr.wrapping_sub(USER_WINDOW)
             ),
         }
     }
 }
 
+// User window layout while a Cell runs:
+//   [0, 1 MiB)            code
+//   [1 MiB, +64 KiB)      arguments (JSON) for a Cell that implements a Function
+//   [+64 KiB, +64 KiB)    result buffer
+//   ... stack, growing down from the top of the window
+const CODE_MAX: usize = 1024 * 1024;
+const ARGS_AT: u64 = USER_WINDOW + CODE_MAX as u64;
+const IO_SIZE: u64 = 64 * 1024;
+const OUT_AT: u64 = ARGS_AT + IO_SIZE;
 const STACK_TOP: u64 = USER_WINDOW + USER_WINDOW_SIZE;
+static mut RUNNING: bool = false;
 
-// enter_user(entry, user_sp) saves the kernel's callee-saved registers and
+// enter_user(entry, user_sp, a0..a3) saves the kernel's callee-saved registers and
 // stack, then drops to EL0. leave_user(value) is the way back: it restores
 // that state and makes enter_user return `value`.
 global_asm!(
@@ -82,8 +93,38 @@ enter_user:
     msr     elr_el1, x0
     msr     sp_el0, x1
     msr     spsr_el1, xzr       // EL0t with interrupts unmasked
-    mov     x0, xzr
-    mov     x1, xzr
+    mov     x0, x2              // the Cell's four arguments
+    mov     x1, x3
+    mov     x2, x4
+    mov     x3, x5
+    // Clear everything else so no kernel value leaks into the Cell.
+    mov     x4, xzr
+    mov     x5, xzr
+    mov     x6, xzr
+    mov     x7, xzr
+    mov     x8, xzr
+    mov     x9, xzr
+    mov     x10, xzr
+    mov     x11, xzr
+    mov     x12, xzr
+    mov     x13, xzr
+    mov     x14, xzr
+    mov     x15, xzr
+    mov     x16, xzr
+    mov     x17, xzr
+    mov     x18, xzr
+    mov     x19, xzr
+    mov     x20, xzr
+    mov     x21, xzr
+    mov     x22, xzr
+    mov     x23, xzr
+    mov     x24, xzr
+    mov     x25, xzr
+    mov     x26, xzr
+    mov     x27, xzr
+    mov     x28, xzr
+    mov     x29, xzr
+    mov     x30, xzr
     eret
 
 .global leave_user
@@ -108,7 +149,7 @@ leave_user:
 static mut KERNEL_SP: u64 = 0;
 
 unsafe extern "C" {
-    fn enter_user(entry: u64, user_sp: u64) -> u64;
+    fn enter_user(entry: u64, user_sp: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64;
     fn leave_user(value: u64) -> !;
 }
 
@@ -121,7 +162,59 @@ const FAULTED: u64 = u64::MAX;
 /// Copy `code` into the user window and run it at EL0 until it finishes.
 /// The Cell may call only the Functions named in `grants`.
 pub fn run(code: &[u8], grants: &[&str]) -> Outcome {
-    assert!(code.len() as u64 <= USER_WINDOW_SIZE / 2, "Cell too large");
+    run_with(code, grants, [0; 4])
+}
+
+/// Run a Cell that implements a Function. It starts with
+/// x0 = args pointer, x1 = args length, x2 = result buffer, x3 = its size,
+/// writes JSON to the buffer, and exits with the JSON's length.
+pub fn run_function(code: &[u8], grants: &[String], args: &str) -> Result<String, CellError> {
+    if args.len() as u64 > IO_SIZE {
+        return Err(CellError::BadOutput(String::from("arguments too large")));
+    }
+    // SAFETY: the user window is mapped and no Cell is running.
+    unsafe {
+        if RUNNING {
+            return Err(CellError::Busy);
+        }
+        core::ptr::copy_nonoverlapping(args.as_ptr(), ARGS_AT as *mut u8, args.len());
+    }
+    let grants: Vec<&str> = grants.iter().map(String::as_str).collect();
+    match run_with(code, &grants, [ARGS_AT, args.len() as u64, OUT_AT, IO_SIZE]) {
+        Outcome::Exited(len) if len <= IO_SIZE => {
+            // SAFETY: the Cell has finished; the buffer is in the user window.
+            let out = unsafe { core::slice::from_raw_parts(OUT_AT as *const u8, len as usize) };
+            let text = core::str::from_utf8(out).map_err(|_| CellError::BadOutput(String::from("result is not UTF-8")))?;
+            match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(_) => Ok(String::from(text)),
+                Err(e) => Err(CellError::BadOutput(alloc::format!("result is not JSON ({e}): {text}"))),
+            }
+        }
+        Outcome::Exited(code) => Err(CellError::BadOutput(alloc::format!("exit code {code:#x} is not a result length"))),
+        fault => Err(CellError::Fault(fault)),
+    }
+}
+
+#[derive(Debug)]
+pub enum CellError {
+    /// A Cell is already running (Cells do not nest yet).
+    Busy,
+    Fault(Outcome),
+    BadOutput(String),
+}
+
+impl core::fmt::Display for CellError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CellError::Busy => write!(f, "another Cell is running"),
+            CellError::Fault(outcome) => write!(f, "{outcome}"),
+            CellError::BadOutput(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+fn run_with(code: &[u8], grants: &[&str], args: [u64; 4]) -> Outcome {
+    assert!(code.len() <= CODE_MAX, "Cell too large");
     let dst = USER_WINDOW as *mut u8;
     // SAFETY: the user window is mapped, writable by the kernel, and no
     // Cell is running, so nothing else uses it.
@@ -130,7 +223,9 @@ pub fn run(code: &[u8], grants: &[&str]) -> Outcome {
         sync_icache(USER_WINDOW, code.len() as u64);
         LAST_FAULT = None;
         GRANTS = grants.iter().map(|g| String::from(*g)).collect();
-        let value = enter_user(USER_WINDOW, STACK_TOP);
+        RUNNING = true;
+        let value = enter_user(USER_WINDOW, STACK_TOP, args[0], args[1], args[2], args[3]);
+        RUNNING = false;
         match LAST_FAULT {
             Some((class, elr, far)) if value == FAULTED => Outcome::Faulted { class, elr, far },
             _ => Outcome::Exited(value),
@@ -220,5 +315,9 @@ fn call(id_ptr: u64, id_len: u64, args_ptr: u64, args_len: u64, out_ptr: u64, ou
             ERR_BAD_ARGUMENT
         }
         Err(function::Error::Disabled) => ERR_NOT_FOUND,
+        Err(function::Error::Cell(why)) => {
+            crate::println!("gen: {id} failed: {why}");
+            ERR_BAD_ARGUMENT
+        }
     }
 }
