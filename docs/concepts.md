@@ -112,8 +112,19 @@ exist, the call **faults**, much like a page fault in a classic kernel:
 This **function fault** is the heart of gen. It is how the system starts
 empty and still does what the user asks.
 
-_Open:_ where the model runs. A remote model is the fastest way to start; an
-on-device model is the goal for latency, privacy and offline use.
+The language model behind the Generator sits behind one small interface,
+the **model backend**, so where it runs can change without touching anything
+else:
+
+```text
+complete(request) -> stream of tokens
+  request = { system, messages, catalog, constraints }
+```
+
+The Generator only builds requests and parses A2UI, Function calls and Cell
+code out of the stream. The first backend is a remote model reached over the
+network; an on-device backend replaces it later for latency, privacy and
+offline use. The kernel never sees the model.
 
 ### Store
 
