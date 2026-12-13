@@ -103,7 +103,7 @@ impl Renderer {
             return;
         };
         let width = canvas.width - 2 * MARGIN;
-        let mut layout = Layout { surface, canvas, hits: &mut self.hits };
+        let mut layout = Layout { surface, canvas, hits: &mut self.hits, dry: false };
         layout.draw("root", MARGIN, MARGIN + 8, width, INK);
     }
 
@@ -135,12 +135,6 @@ impl Renderer {
             action["userMessage"] = surface.resolve(message);
         }
         Some(json!({ "version": "1.0", "action": action }).to_string())
-    }
-
-    /// Read a value from the top surface's data model.
-    pub fn data(&self, surface: &str, path: &str) -> Option<Value> {
-        let s = self.surfaces.iter().find(|s| s.id == surface)?;
-        s.data.pointer(if path == "/" { "" } else { path }).cloned()
     }
 }
 
@@ -199,9 +193,38 @@ struct Layout<'a, 'c> {
     surface: &'a Surface,
     canvas: &'a mut Canvas<'c>,
     hits: &'a mut Vec<Hit>,
+    /// When set, compute sizes without drawing (used to size containers
+    /// before drawing their background).
+    dry: bool,
 }
 
 impl Layout<'_, '_> {
+    fn fill(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
+        if !self.dry {
+            self.canvas.fill(x, y, w, h, color);
+        }
+    }
+
+    fn outline(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
+        if !self.dry {
+            self.canvas.outline(x, y, w, h, color);
+        }
+    }
+
+    fn text(&mut self, x: u32, y: u32, text: &str, scale: u32, color: u32, max_x: u32) {
+        if !self.dry {
+            self.canvas.text(x, y, text, scale, color, max_x);
+        }
+    }
+
+    /// Height of component `id` at width `w`, without drawing it.
+    fn measure(&mut self, id: &str, w: u32) -> u32 {
+        let was = core::mem::replace(&mut self.dry, true);
+        let h = self.draw(id, 0, 0, w, INK);
+        self.dry = was;
+        h
+    }
+
     /// Draw component `id` at (x, y) in `w` pixels of width; return its height.
     fn draw(&mut self, id: &str, x: u32, y: u32, w: u32, ink: u32) -> u32 {
         let Some(c) = self.surface.components.get(id) else {
@@ -236,7 +259,7 @@ impl Layout<'_, '_> {
                 let child = c["child"].as_str().unwrap_or("");
                 // Draw the child first to learn the height, then the border.
                 let h = self.draw(child, x + PAD, y + PAD, w - 2 * PAD, ink) + 2 * PAD;
-                self.canvas.outline(x, y, w, h, BORDER);
+                self.outline(x, y, w, h, BORDER);
                 h
             }
             "Text" => {
@@ -255,7 +278,7 @@ impl Layout<'_, '_> {
                 let line_h = GLYPH * scale + 4;
                 let lines = wrap(&text, w, scale);
                 for (i, line) in lines.iter().enumerate() {
-                    self.canvas.text(x, y + i as u32 * line_h, line, scale, color, x + w);
+                    self.text(x, y + i as u32 * line_h, line, scale, color, x + w);
                 }
                 lines.len() as u32 * line_h - 4
             }
@@ -263,49 +286,49 @@ impl Layout<'_, '_> {
                 let primary = c["variant"].as_str() == Some("primary");
                 let child = c["child"].as_str().unwrap_or("");
                 let label_ink = if primary { ON_ACCENT } else { ACCENT };
-                // Measure by drawing off-screen is costly; buttons hold one
-                // line of text, so their height is fixed.
-                let h = GLYPH * 2 + 2 * PAD;
+                let h = self.measure(child, w - 2 * PAD).max(GLYPH * 2) + 2 * PAD;
                 if primary {
-                    self.canvas.fill(x, y, w, h, ACCENT);
+                    self.fill(x, y, w, h, ACCENT);
                 } else {
-                    self.canvas.outline(x, y, w, h, ACCENT);
+                    self.outline(x, y, w, h, ACCENT);
                 }
                 self.draw(child, x + PAD, y + PAD, w - 2 * PAD, label_ink);
-                self.hits.push(Hit { x, y, w, h, component: String::from(id) });
+                if !self.dry {
+                    self.hits.push(Hit { x, y, w, h, component: String::from(id) });
+                }
                 h
             }
             "Divider" => {
-                self.canvas.fill(x, y + 4, w, 1, BORDER);
+                self.fill(x, y + 4, w, 1, BORDER);
                 9
             }
             "TextField" => {
                 let label = self.surface.text(&c["label"]);
                 let value = self.surface.text(&c["value"]);
-                self.canvas.text(x, y, &label, 1, QUIET, x + w);
+                self.text(x, y, &label, 1, QUIET, x + w);
                 let bh = GLYPH * 2 + 2 * 8;
-                self.canvas.outline(x, y + 12, w, bh, BORDER);
-                self.canvas.text(x + 8, y + 20, &value, 2, ink, x + w - 8);
+                self.outline(x, y + 12, w, bh, BORDER);
+                self.text(x + 8, y + 20, &value, 2, ink, x + w - 8);
                 12 + bh
             }
             "CheckBox" => {
                 let label = self.surface.text(&c["label"]);
                 let checked = self.surface.resolve(&c["value"]) == Value::Bool(true);
-                self.canvas.outline(x, y, 16, 16, QUIET);
+                self.outline(x, y, 16, 16, QUIET);
                 if checked {
-                    self.canvas.fill(x + 4, y + 4, 8, 8, ACCENT);
+                    self.fill(x + 4, y + 4, 8, 8, ACCENT);
                 }
-                self.canvas.text(x + 24, y, &label, 2, ink, x + w);
+                self.text(x + 24, y, &label, 2, ink, x + w);
                 16
             }
             "Icon" => {
                 let name = self.surface.text(&c["name"]);
-                self.canvas.text(x, y, &format!("[{name}]"), 2, QUIET, x + w);
+                self.text(x, y, &format!("[{name}]"), 2, QUIET, x + w);
                 16
             }
             other => {
-                self.canvas.outline(x, y, w, 28, BORDER);
-                self.canvas.text(x + 6, y + 10, &format!("[{other}]"), 1, QUIET, x + w);
+                self.outline(x, y, w, 28, BORDER);
+                self.text(x + 6, y + 10, &format!("[{other}]"), 1, QUIET, x + w);
                 28
             }
         }
