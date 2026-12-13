@@ -1,0 +1,120 @@
+# gen's own AppFunctions cases (levels F1 and F2 in docs/compatibility.md).
+#
+# Android has no conformance suite for executing AppFunctions, so these are
+# written from the androidx sources: ExecuteAppFunctionRequest,
+# ExecuteAppFunctionResponse (PROPERTY_RETURN_VALUE =
+# "androidAppfunctionsReturnValue") and AppFunctionException (error codes).
+#
+# Each case is a list of ops run in one boot, in order, and an `expect` list
+# with one entry per op. An expected object matches if each of its keys
+# matches; an expected list matches if each item matches some observed item.
+# `{$type: integer}` matches any integer; `{$present: true}` any value.
+# Cases marked "guess" have no Android source that settles them.
+
+- name: execute_returns_value
+  description: A result comes back under androidAppfunctionsReturnValue.
+  ops:
+    - op: appfunctions.execute
+      request: {targetPackageName: gen, functionIdentifier: "clock#now", parameters: {}}
+  expect:
+    - response: {androidAppfunctionsReturnValue: {uptimeMs: {$type: integer}}}
+
+- name: execute_invalid_argument
+  description: Arguments the Function does not take are ERROR_INVALID_ARGUMENT (1001).
+  ops:
+    - op: appfunctions.execute
+      request: {targetPackageName: gen, functionIdentifier: "clock#now", parameters: {unexpected: 1}}
+  expect:
+    - response: {errorCode: 1001}
+
+- name: execute_parameters_not_an_object
+  description: Parameters are a document (an object); anything else is ERROR_INVALID_ARGUMENT (1001).
+  ops:
+    - op: appfunctions.execute
+      request: {targetPackageName: gen, functionIdentifier: "clock#now", parameters: [1, 2]}
+  expect:
+    - response: {errorCode: 1001}
+
+- name: execute_function_not_found
+  description: A Function that does not exist, with no model to generate it, is ERROR_FUNCTION_NOT_FOUND (1003).
+  ops:
+    - op: appfunctions.execute
+      request: {targetPackageName: gen, functionIdentifier: "nothing#here", parameters: {}}
+  expect:
+    - response: {errorCode: 1003}
+
+- name: execute_unknown_package
+  description: (guess) A package gen does not have is ERROR_FUNCTION_NOT_FOUND (1003).
+  ops:
+    - op: appfunctions.execute
+      request: {targetPackageName: com.example.notes, functionIdentifier: "clock#now", parameters: {}}
+  expect:
+    - response: {errorCode: 1003}
+
+- name: execute_disabled
+  description: A Function whose metadata says enabledByDefault=false is ERROR_DISABLED (1002).
+  ops:
+    - op: appfunctions.import
+      document:
+        appfunction:
+          - id: "notes#create"
+            functionId: "notes#create"
+            enabledByDefault: "false"
+            response:
+              id: unused
+              valueType: {id: unused, type: "0", isNullable: "false"}
+    - op: appfunctions.execute
+      request: {targetPackageName: gen, functionIdentifier: "notes#create", parameters: {}}
+  expect:
+    - imported: 1
+    - response: {errorCode: 1002}
+
+- name: export_describes_device_functions
+  description: gen's own Functions are described as AppFunctions metadata.
+  ops:
+    - op: appfunctions.export
+  expect:
+    - document:
+        appfunction:
+          - id: "clock#now"
+            functionId: "clock#now"
+            enabledByDefault: "true"
+            description: {$present: true}
+            response: {valueType: {type: "3", isNullable: "false"}}
+
+- name: import_rejects_unknown_field
+  description: Metadata with a field gen does not model is refused, not silently dropped.
+  ops:
+    - op: appfunctions.import
+      document:
+        appfunction:
+          - id: "a#b"
+            functionId: "a#b"
+            somethingNew: "x"
+            response: {id: unused, valueType: {id: unused, type: "0", isNullable: "false"}}
+  expect:
+    - error: {$present: true}
+
+- name: import_rejects_unknown_type_code
+  description: Data type codes outside AppFunctionDataTypeMetadata.TYPE_* are refused.
+  ops:
+    - op: appfunctions.import
+      document:
+        appfunction:
+          - id: "a#b"
+            functionId: "a#b"
+            response: {id: unused, valueType: {id: unused, type: "99", isNullable: "false"}}
+  expect:
+    - error: {$present: true}
+
+- name: import_rejects_array_without_item_type
+  description: An array type (10) must say what its items are.
+  ops:
+    - op: appfunctions.import
+      document:
+        appfunction:
+          - id: "a#b"
+            functionId: "a#b"
+            response: {id: unused, valueType: {id: unused, type: "10", isNullable: "false"}}
+  expect:
+    - error: {$present: true}
