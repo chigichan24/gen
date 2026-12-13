@@ -24,11 +24,17 @@ Generator has a Cell written, assembled, test-run at EL0 and registered, then
 retries the call. Generated Cells and the last screen are kept on a
 virtio-blk disk, so they survive a reboot; Cells nobody uses are evicted.
 
-![The home surface](docs/images/home-surface.png)
+| Home | Same characters in ja, zh-Hans, zh-Hant, ko |
+| --- | --- |
+| ![The home surface](docs/images/home-surface.png) | ![Han unification](docs/images/han-unification.png) |
+
+Text is UTF-8 end to end, and Chinese, Japanese and Korean are first-class:
+each locale is drawn with its own glyphs for unified Han characters. See
+[docs/text.md](docs/text.md).
 
 ```sh
 cargo build --manifest-path kernel/Cargo.toml
-tools/qemu.py --model fake --tap 180,264 --screenshot screen.png
+tools/qemu.py --model fake --tap 180,204 --screenshot screen.png
 ```
 
 See [docs/roadmap.md](docs/roadmap.md#running-the-kernel) for more ways to run it.

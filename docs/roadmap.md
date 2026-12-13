@@ -32,7 +32,7 @@ the model backend (`tools/model_bridge.py`):
 cargo build --manifest-path kernel/Cargo.toml
 
 # A deterministic fake model, no network: tap "Count my taps", then "Tap" twice.
-tools/qemu.py --model fake --tap 180,264 --tap 180,136 --tap 180,136 --screenshot s.png
+tools/qemu.py --model fake --tap 180,204 --tap 180,136 --tap 180,136 --screenshot s.png
 
 # Claude (needs `pip install anthropic` and `ant auth login` or ANTHROPIC_API_KEY).
 # Type intents on the serial console and press Enter.
@@ -47,6 +47,12 @@ tools/qemu.py --model manual --control tmp/ctl --disk tmp/gen.img
 | Home (static) | After "Count my taps" and two taps | After typing "roll a die" |
 | --- | --- | --- |
 | ![Home](images/home-surface.png) | ![Counter](images/counter.png) | ![Dice](images/dice.png) |
+| **After tapping "買い物リストを作って"** | **After typing "漢字"** | |
+| ![Shopping list](images/shopping.png) | ![Han unification](images/han-unification.png) | |
+
+Text is UTF-8 throughout, and CJK text is drawn with the glyphs of its
+language (Japanese, Simplified or Traditional Chinese, Korean); see
+[text.md](text.md).
 
 Typing "roll a die" shows a function fault. `dice#roll` does not exist, so
 the Generator asks the model for a Cell, assembles it on the host, and test
@@ -66,7 +72,7 @@ again" uses the stored Cell with no function fault:
 
 ```sh
 tools/qemu.py --model fake --disk tmp/gen.img --type "roll a die"
-tools/qemu.py --model fake --disk tmp/gen.img --tap 180,165
+tools/qemu.py --model fake --disk tmp/gen.img --tap 180,173
 ```
 
 ```
