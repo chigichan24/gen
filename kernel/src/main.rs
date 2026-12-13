@@ -14,11 +14,13 @@ mod device_functions;
 mod exceptions;
 mod function;
 mod gic;
+mod gpu;
 mod heap;
 mod irq;
 mod mmu;
 mod timer;
 mod uart;
+mod virtio;
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
@@ -111,8 +113,24 @@ extern "C" fn kmain() -> ! {
         cell::run(cells_builtin::clock(), &["clock#now", "weather#today"])
     );
 
+    match gpu::Gpu::init(360, 720) {
+        Some(mut gpu) => {
+            let (w, h) = (gpu.width as usize, gpu.height as usize);
+            for (i, p) in gpu.pixels().iter_mut().enumerate() {
+                let (x, y) = (i % w, i / w);
+                *p = (((x * 255 / w) as u32) << 16) | (((y * 255 / h) as u32) << 8) | 0x80;
+            }
+            gpu.present();
+            println!("gen: display {w}x{h} ready");
+        }
+        None => println!("gen: no display"),
+    }
+
     println!("gen: nothing is installed; everything will be generated on demand");
-    exit_qemu(0)
+    loop {
+        // SAFETY: sleeps until the next interrupt.
+        unsafe { asm!("wfi") };
+    }
 }
 
 /// The exception level we run at (EL1 = kernel, EL0 = user programs).
