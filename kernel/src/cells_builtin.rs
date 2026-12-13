@@ -59,8 +59,72 @@ cell_snoop_start:
 2:
 .balign 4
 cell_snoop_end:
+
+// Calls clock#now, then two Functions it may not or cannot use.
+.global cell_clock_start, cell_clock_end
+cell_clock_start:
+    sub     sp, sp, #256            // result buffer on the Cell's stack
+    adr     x0, .Lid_clock
+    mov     x1, #(.Lid_clock_end - .Lid_clock)
+    bl      .Lcall
+    mov     x1, x0                  // log the JSON result
+    mov     x0, sp
+    mov     x8, #1
+    svc     #0
+
+    adr     x0, .Lid_contacts
+    mov     x1, #(.Lid_contacts_end - .Lid_contacts)
+    bl      .Lcall
+    cmn     x0, #3                  // ERR_NOT_GRANTED
+    b.ne    1f
+    adr     x0, .Lmsg_not_granted
+    mov     x1, #(.Lmsg_not_granted_end - .Lmsg_not_granted)
+    mov     x8, #1
+    svc     #0
+
+1:  adr     x0, .Lid_weather
+    mov     x1, #(.Lid_weather_end - .Lid_weather)
+    bl      .Lcall
+    cmn     x0, #4                  // ERR_NOT_FOUND
+    b.ne    2f
+    adr     x0, .Lmsg_not_found
+    mov     x1, #(.Lmsg_not_found_end - .Lmsg_not_found)
+    mov     x8, #1
+    svc     #0
+
+2:  mov     x0, #0
+    mov     x8, #0
+    svc     #0
+
+// call(id in x0/x1) with empty arguments, writing the result at sp
+.Lcall:
+    adr     x2, .Largs
+    mov     x3, #2
+    mov     x4, sp
+    mov     x5, #256
+    mov     x8, #2
+    svc     #0
+    ret
+
+.Lid_clock:         .ascii "clock#now"
+.Lid_clock_end:
+.Lid_contacts:      .ascii "contacts#list"
+.Lid_contacts_end:
+.Lid_weather:       .ascii "weather#today"
+.Lid_weather_end:
+.Largs:             .ascii "{{}}"
+.Lmsg_not_granted:  .ascii "contacts#list: not granted to this Cell"
+.Lmsg_not_granted_end:
+.Lmsg_not_found:    .ascii "weather#today: granted but does not exist yet"
+.Lmsg_not_found_end:
+.balign 4
+cell_clock_end:
 "#
 );
+
+pub fn clock() -> &'static [u8] {
+    cell_bytes!(cell_clock_start, cell_clock_end)
+}
 
 pub fn hello() -> &'static [u8] {
     cell_bytes!(cell_hello_start, cell_hello_end)

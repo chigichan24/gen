@@ -9,7 +9,11 @@
 
 use core::arch::{asm, global_asm};
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::exceptions::TrapFrame;
+use crate::function::{self, registry};
 use crate::mmu::{USER_WINDOW, USER_WINDOW_SIZE};
 
 /// Cell system call numbers. This list is the whole kernel surface a Cell sees.
@@ -18,10 +22,19 @@ pub mod sys {
     pub const EXIT: u64 = 0;
     /// log(ptr, len) -> 0, or an error if the buffer is outside the Cell
     pub const LOG: u64 = 1;
+    /// call(id_ptr, id_len, args_ptr, args_len, out_ptr, out_cap)
+    ///   -> bytes of JSON written to out, or an error
+    pub const CALL: u64 = 2;
 }
 
 pub const ERR_BAD_BUFFER: u64 = u64::MAX;
 pub const ERR_NO_SUCH_CALL: u64 = u64::MAX - 1;
+/// The Function is not in this Cell's grants.
+pub const ERR_NOT_GRANTED: u64 = u64::MAX - 2;
+/// No such Function. Step 6 turns this into a function fault.
+pub const ERR_NOT_FOUND: u64 = u64::MAX - 3;
+pub const ERR_BAD_ARGUMENT: u64 = u64::MAX - 4;
+pub const ERR_OUT_TOO_SMALL: u64 = u64::MAX - 5;
 
 /// How a Cell finished.
 #[derive(Debug)]
@@ -97,10 +110,13 @@ unsafe extern "C" {
 
 // `leave_user` can only return a u64, so the outcome waits here.
 static mut LAST_FAULT: Option<(u64, u64, u64)> = None;
+// The Functions the running Cell may call: its catalog.
+static mut GRANTS: Vec<String> = Vec::new();
 const FAULTED: u64 = u64::MAX;
 
 /// Copy `code` into the user window and run it at EL0 until it finishes.
-pub fn run(code: &[u8]) -> Outcome {
+/// The Cell may call only the Functions named in `grants`.
+pub fn run(code: &[u8], grants: &[&str]) -> Outcome {
     assert!(code.len() as u64 <= USER_WINDOW_SIZE / 2, "Cell too large");
     let dst = USER_WINDOW as *mut u8;
     // SAFETY: the user window is mapped, writable by the kernel, and no
@@ -109,6 +125,7 @@ pub fn run(code: &[u8]) -> Outcome {
         core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
         sync_icache(USER_WINDOW, code.len() as u64);
         LAST_FAULT = None;
+        GRANTS = grants.iter().map(|g| String::from(*g)).collect();
         let value = enter_user(USER_WINDOW, STACK_TOP);
         match LAST_FAULT {
             Some((class, elr, far)) if value == FAULTED => Outcome::Faulted { class, elr, far },
@@ -145,24 +162,59 @@ pub fn handle_from_el0(frame: &mut TrapFrame, esr: u64, far: u64) {
     frame.x[0] = match args[8] {
         sys::EXIT => unsafe { leave_user(args[0]) },
         sys::LOG => log(args[0], args[1]),
+        sys::CALL => call(args[0], args[1], args[2], args[3], args[4], args[5]),
         _ => ERR_NO_SUCH_CALL,
     };
 }
 
-fn log(ptr: u64, len: u64) -> u64 {
+/// Borrow a buffer from the Cell, if it lies entirely inside the user window.
+fn user_bytes(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
     let inside = ptr >= USER_WINDOW
         && len <= USER_WINDOW_SIZE
         && ptr.checked_add(len).is_some_and(|end| end <= USER_WINDOW + USER_WINDOW_SIZE);
-    if !inside {
-        return ERR_BAD_BUFFER;
-    }
-    // SAFETY: the range was checked to lie inside the user window.
-    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
-    match core::str::from_utf8(bytes) {
-        Ok(text) => {
+    // SAFETY: the range was checked to lie inside the user window, which
+    // only the running Cell and this call use.
+    inside.then(|| unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
+}
+
+fn user_str(ptr: u64, len: u64) -> Option<&'static str> {
+    core::str::from_utf8(user_bytes(ptr, len)?).ok()
+}
+
+fn log(ptr: u64, len: u64) -> u64 {
+    match user_str(ptr, len) {
+        Some(text) => {
             crate::println!("cell: {text}");
             0
         }
-        Err(_) => ERR_BAD_BUFFER,
+        None => ERR_BAD_BUFFER,
+    }
+}
+
+fn call(id_ptr: u64, id_len: u64, args_ptr: u64, args_len: u64, out_ptr: u64, out_cap: u64) -> u64 {
+    let (Some(id), Some(args), Some(out)) = (
+        user_str(id_ptr, id_len),
+        user_str(args_ptr, args_len),
+        user_bytes(out_ptr, out_cap),
+    ) else {
+        return ERR_BAD_BUFFER;
+    };
+    // SAFETY: GRANTS is only written by `run` before the Cell starts.
+    let granted = unsafe { (*(&raw const GRANTS)).iter().any(|g| g == id) };
+    if !granted {
+        return ERR_NOT_GRANTED;
+    }
+    match registry().call(id, args) {
+        Ok(result) if result.len() <= out.len() => {
+            out[..result.len()].copy_from_slice(result.as_bytes());
+            result.len() as u64
+        }
+        Ok(_) => ERR_OUT_TOO_SMALL,
+        Err(function::Error::NotFound) => ERR_NOT_FOUND,
+        Err(function::Error::InvalidArgument(why)) => {
+            crate::println!("gen: {id} rejected its arguments: {why}");
+            ERR_BAD_ARGUMENT
+        }
+        Err(function::Error::Disabled) => ERR_NOT_FOUND,
     }
 }

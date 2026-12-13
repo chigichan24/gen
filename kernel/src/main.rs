@@ -10,7 +10,9 @@ extern crate alloc;
 
 mod cell;
 mod cells_builtin;
+mod device_functions;
 mod exceptions;
+mod function;
 mod gic;
 mod heap;
 mod irq;
@@ -89,9 +91,25 @@ extern "C" fn kmain() -> ! {
         heap::used()
     );
     println!("gen: running Cell 'hello'");
-    println!("gen: -> {}", cell::run(cells_builtin::hello()));
+    println!("gen: -> {}", cell::run(cells_builtin::hello(), &[]));
     println!("gen: running Cell 'snoop'");
-    println!("gen: -> {}", cell::run(cells_builtin::snoop()));
+    println!("gen: -> {}", cell::run(cells_builtin::snoop(), &[]));
+
+    device_functions::register_all(function::registry());
+    for f in function::registry().iter() {
+        println!(
+            "gen: function {} ({} params, returns {:?}): {}",
+            f.id,
+            f.params.len(),
+            f.returns,
+            f.instructions
+        );
+    }
+    println!("gen: running Cell 'clock' with grants [clock#now, weather#today]");
+    println!(
+        "gen: -> {}",
+        cell::run(cells_builtin::clock(), &["clock#now", "weather#today"])
+    );
 
     println!("gen: nothing is installed; everything will be generated on demand");
     exit_qemu(0)
