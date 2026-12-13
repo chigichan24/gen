@@ -9,6 +9,7 @@ const PL011_BASE: usize = 0x0900_0000;
 const DR: usize = 0x00; // data register
 const FR: usize = 0x18; // flag register
 const FR_TXFF: u32 = 1 << 5; // transmit FIFO full
+const FR_RXFE: u32 = 1 << 4; // receive FIFO empty
 
 pub struct Uart;
 
@@ -27,6 +28,20 @@ impl Uart {
     }
 }
 
+impl Uart {
+    /// A byte typed on the serial console, if one is waiting.
+    pub fn try_read_byte(&mut self) -> Option<u8> {
+        // SAFETY: PL011 MMIO on QEMU `virt`.
+        unsafe {
+            if Self::reg(FR).read_volatile() & FR_RXFE != 0 {
+                None
+            } else {
+                Some(Self::reg(DR).read_volatile() as u8)
+            }
+        }
+    }
+}
+
 impl fmt::Write for Uart {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for b in s.bytes() {
@@ -37,6 +52,14 @@ impl fmt::Write for Uart {
         }
         Ok(())
     }
+}
+
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        use core::fmt::Write as _;
+        let _ = write!($crate::uart::Uart, $($arg)*);
+    }};
 }
 
 #[macro_export]
