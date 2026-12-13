@@ -13,8 +13,9 @@ Read [docs/concepts.md](docs/concepts.md) for the design and
 
 ## Status
 
-Step 1 is done: the kernel boots on QEMU `virt` (AArch64), handles exceptions
-and timer interrupts, has a heap, and runs with the MMU on.
+Step 2 is done: the kernel boots on QEMU `virt` (AArch64) with exceptions,
+timer interrupts, a heap and the MMU, and runs hand-written Cells at EL0.
+A Cell that touches kernel memory is stopped and its fault is reported.
 
 ```sh
 cd kernel && cargo run
