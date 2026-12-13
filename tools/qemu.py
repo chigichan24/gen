@@ -8,6 +8,11 @@ Examples:
   tools/qemu.py --model fake --type "make a shopping list" --screenshot s.png
   tools/qemu.py --model anthropic --interactive   # type intents yourself
   tools/qemu.py --model fake --disk tmp/gen.img   # keep the Store across runs
+  tools/qemu.py --model manual --control tmp/ctl  # you are the model; drive
+                                                  # QEMU by appending to tmp/ctl
+
+Control file commands, one per line, run as they are appended:
+  type TEXT | tap X,Y | screenshot PATH | sleep SECONDS | quit
 
 The kernel never exits on its own; this script stops QEMU when done.
 """
@@ -72,6 +77,40 @@ def tap(f, x, y):
         time.sleep(0.1)
 
 
+def screenshot(f, path):
+    reply = qmp(f, "screendump", filename=os.path.abspath(path), format="png")
+    if "error" in reply:
+        print(reply["error"], file=sys.stderr)
+
+
+def follow(f, serial_in, path):
+    """Run commands appended to `path` until one says quit."""
+    open(path, "a").close()
+    with open(path) as commands:
+        while True:
+            start = commands.tell()
+            line = commands.readline()
+            if not line.endswith("\n"):
+                time.sleep(0.2)
+                commands.seek(start)  # wait for the rest of the line
+                continue
+            verb, _, rest = line.strip().partition(" ")
+            print(f"\n[control] {line.strip()}", file=sys.stderr, flush=True)
+            if verb == "quit":
+                return
+            if verb == "type":
+                serial_in.write(rest + "\r")
+                serial_in.flush()
+            elif verb == "tap":
+                tap(f, *(int(v) for v in rest.split(",")))
+            elif verb == "screenshot":
+                screenshot(f, rest)
+            elif verb == "sleep":
+                time.sleep(float(rest))
+            elif verb:
+                print(f"[control] unknown command {verb}", file=sys.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=3.0)
@@ -82,11 +121,15 @@ def main():
                     help="x,y in screen pixels; repeatable")
     ap.add_argument("--type", action="append", default=[],
                     help="a line to type on the serial console; repeatable")
-    ap.add_argument("--model", choices=["fake", "anthropic"],
+    ap.add_argument("--model", choices=["fake", "anthropic", "manual"],
                     help="model backend behind the host bridge")
     ap.add_argument("--interactive", action="store_true",
                     help="keep running until QEMU exits; type on stdin")
     ap.add_argument("--kernel", default=KERNEL)
+    ap.add_argument("--manual-dir", default="tmp/manual",
+                    help="where --model manual writes requests and reads responses")
+    ap.add_argument("--control",
+                    help="file of commands to follow until 'quit' (see above)")
     ap.add_argument("--disk",
                     help="raw disk image for the Store (created if missing)")
     args = ap.parse_args()
@@ -95,7 +138,7 @@ def main():
     sock = os.path.join(tmp, "qmp.sock")
     model_sock = os.path.join(tmp, "model.sock")
     if args.model:
-        complete = model_bridge.backend(args.model)
+        complete = model_bridge.backend(args.model, directory=args.manual_dir)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(model_sock)
         srv.listen(1)
@@ -161,10 +204,9 @@ def main():
         tap(f, x, y)
         time.sleep(args.wait)
     if args.screenshot:
-        out = os.path.abspath(args.screenshot)
-        reply = qmp(f, "screendump", filename=out, format="png")
-        if "error" in reply:
-            print(reply["error"], file=sys.stderr)
+        screenshot(f, args.screenshot)
+    if args.control:
+        follow(f, serial_in, args.control)
     qmp(f, "quit")
     proc.wait(timeout=10)
 
