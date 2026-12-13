@@ -7,8 +7,10 @@ cargo build --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo
 cp wasm/target/wasm32-unknown-unknown/release/gen_web.wasm web/demo/gen.wasm
 python3 tools/build_cells.py
 python3 tools/subset_fonts.py
+cp ../kernel/fonts/OFL.txt web/demo/fonts/OFL.txt
 node test/smoke.mjs > /dev/null && echo "smoke test passed"
 rm -rf ../docs/demo
 cp -r web/demo ../docs/demo
 cp web/index.html ../docs/index.html
+touch ../docs/.nojekyll
 echo "built docs/index.html and docs/demo/"

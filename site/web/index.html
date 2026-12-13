@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gen — an OS that generates what you need</title>
+<meta name="description" content="Play with gen, a mobile operating system that ships almost nothing and generates screens and capabilities on demand. The kernel's own Generator, Store and renderer run in your browser.">
+<link rel="stylesheet" href="demo/style.css">
+</head>
+<body>
+<header class="hero">
+  <div class="wrap">
+    <p class="kicker">An experimental operating system</p>
+    <h1>gen</h1>
+    <p class="lede">A mobile OS that ships almost nothing. When you ask for something, it
+      generates the screen and the capability that moment needs, keeps what proved useful,
+      and lets the rest go.</p>
+    <p class="hero-links">
+      <a class="button primary" href="#demo">Try it below</a>
+      <a class="button" href="#how">How it works</a>
+      <a class="button" href="https://github.com/chigichan24/gen">Source on GitHub</a>
+    </p>
+  </div>
+</header>
+
+<main>
+<section id="demo" class="wrap">
+  <h2>Try it</h2>
+  <p class="intro">This is not a mock-up. The kernel's own Rust code for the
+    <strong>Generator</strong>, the <strong>Function registry</strong>, the <strong>Store</strong>
+    and the <strong>A2UI renderer</strong> is compiled to WebAssembly and runs in your browser.
+    Generated <strong>Cells</strong> are real AArch64 machine code, run by an interpreter that
+    enforces the kernel's isolation rules. Tap the screen, or type what you need.</p>
+
+  <div class="demo">
+    <div class="device-col">
+      <div class="device">
+        <canvas id="screen" width="360" height="720" aria-label="gen's screen. Tap buttons on it."></canvas>
+      </div>
+      <form id="intent-form" class="intent">
+        <input id="intent" autocomplete="off" placeholder="Type what you need…" aria-label="Intent">
+        <button class="button primary" type="submit">Send</button>
+      </form>
+      <div class="chips">
+        <span>Try:</span>
+        <button type="button" data-intent="roll a die">roll a die</button>
+        <button type="button" data-intent="split 4500 among 7">split 4500 among 7</button>
+        <button type="button" data-intent="what time is it">what time is it</button>
+        <button type="button" data-intent="日本語でこんにちは">日本語でこんにちは</button>
+      </div>
+      <div class="device-actions">
+        <button type="button" class="button" id="reboot">Reboot</button>
+        <button type="button" class="button" id="wipe">Erase disk</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <nav class="tabs" role="tablist">
+        <button type="button" data-tab="timeline" class="on">What happened</button>
+        <button type="button" data-tab="store">Functions &amp; Store</button>
+        <button type="button" data-tab="surface">Screen JSON</button>
+        <button type="button" data-tab="console">Serial console</button>
+        <button type="button" data-tab="model">Model</button>
+      </nav>
+      <div data-panel="timeline">
+        <p class="hint">Each Intent and every step the Generator takes, newest first. Open
+          <em>details</em> to see the exact prompt, the model's reply and the system calls.</p>
+        <ol id="timeline"></ol>
+      </div>
+      <div data-panel="store" hidden>
+        <p id="store-summary" class="hint"></p>
+        <ul id="functions"></ul>
+      </div>
+      <div data-panel="surface" hidden>
+        <p class="hint">The top A2UI surface, as the Store saves it. <span id="surface-height"></span></p>
+        <pre id="surface-json"></pre>
+      </div>
+      <div data-panel="console" hidden>
+        <pre id="console"></pre>
+      </div>
+      <div data-panel="model" hidden>
+        <label class="field">Model backend
+          <select id="model-kind">
+            <option value="fake">Offline demo model (no key, no network)</option>
+            <option value="claude">Claude, with your own API key</option>
+          </select>
+        </label>
+        <div class="live-only">
+          <label class="field">Anthropic API key
+            <input id="api-key" type="password" autocomplete="off" placeholder="sk-ant-…">
+          </label>
+          <label class="check"><input id="remember-key" type="checkbox"> Keep it for this tab session</label>
+          <label class="field">Model
+            <select id="model-id">
+              <option value="claude-opus-5-5">claude-opus-5-5</option>
+              <option value="claude-sonnet-5-5">claude-sonnet-5-5</option>
+              <option value="claude-haiku-5-5">claude-haiku-5-5</option>
+            </select>
+          </label>
+          <p class="hint">The key stays in this page and is sent only to api.anthropic.com,
+            straight from your browser. Requests are billed to your account.</p>
+        </div>
+        <p id="model-note" class="hint"></p>
+        <p class="hint">The offline model is the kernel's own fake model
+          (<code>tools/model_bridge.py</code>), ported to JavaScript: it knows a few intents
+          and answers anything else by echoing it. Its <code>dice#roll</code> Cell faults on
+          purpose the first time, so the repair loop runs. The <code>money#split</code> Cell
+          was written by Claude in an isolated test session that saw only gen's Cell prompt.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="how" class="wrap prose">
+  <h2>How it works</h2>
+  <p>gen has no app store and no preinstalled apps. A small core draws screens, checks
+    capabilities and runs generated code. Everything else is produced by a model at the
+    moment it is needed. Two existing, declarative standards are its native interfaces,
+    so generated things are data the core can check, not code it has to trust.</p>
+
+  <div class="two">
+    <div class="card">
+      <h3>Screens are A2UI surfaces</h3>
+      <p><a href="https://github.com/google/A2UI">A2UI</a> describes UI as JSON messages built
+        from a known catalog of components. The model sends <code>createSurface</code> or
+        <code>updateDataModel</code>; gen's renderer draws them natively, and a tap on a Button
+        goes back to the model as an A2UI <code>action</code>. No code crosses the boundary.</p>
+    </div>
+    <div class="card">
+      <h3>Capabilities are Functions</h3>
+      <p>Every capability is a Function shaped like an
+        <a href="https://developer.android.com/ai/appfunctions">Android AppFunction</a>: an id such
+        as <code>clock#now</code>, a schema and instructions for the model. The core ships only
+        device Functions. Everything else is a Cell that was generated when first needed.</p>
+    </div>
+  </div>
+
+  <h3>The loop</h3>
+  <ol class="loop">
+    <li><strong>Intent.</strong> You type, or tap a Button. Either becomes a message to the Generator.</li>
+    <li><strong>Generator.</strong> It sends the conversation, the screen size and the list of
+      Functions to the model through one small interface, the <em>model backend</em>.</li>
+    <li><strong>Reply.</strong> The model answers with JSON lines: A2UI messages to draw, or
+      <code>callFunction</code> to use a capability.</li>
+    <li><strong>Call.</strong> The registry runs the Function and the result goes back to the
+      model, which then draws the screen.</li>
+    <li><strong>Store.</strong> The Cells, the screen and the conversation are written to disk,
+      so a reboot comes back to where you were.</li>
+  </ol>
+
+  <h3>The function fault</h3>
+  <p>When the model calls a Function that does not exist, the call <em>faults</em>, much like
+    a page fault in a classic kernel. The system starts empty and still does what you ask:</p>
+  <ol>
+    <li>A call names a Function the registry does not hold, say <code>dice#roll</code>.</li>
+    <li>The Generator asks the model for a <strong>Cell</strong>: AArch64 assembly that
+      implements it, using only Functions that already exist.</li>
+    <li>The core assembles it and test-runs it, unprivileged, with the arguments of the call
+      that faulted. A crash or a result that is not JSON goes back to the model with the
+      details, for up to three attempts.</li>
+    <li>The Function is registered and the original call is retried. Next time there is no fault.</li>
+  </ol>
+  <p>Type <em>roll a die</em> above to watch it. The demo model's first Cell reads kernel memory
+    on purpose; the kernel stops it with a data abort (exception class <code>0x24</code> at
+    address <code>0x40080000</code>), the model gets that report back, and its second Cell passes.</p>
+
+  <h3>Cells and isolation</h3>
+  <p>A Cell is the only place generated code runs. On the device it runs at EL0, the
+    unprivileged level of an Arm CPU, in a 2 MiB window that is the only memory it can touch.
+    It reaches the kernel through three system calls: <code>exit</code>, <code>log</code> and
+    <code>call</code>, and <code>call</code> works only for Functions in the Cell's grants.
+    The rules live in <code>kernel/src/isolation.rs</code>, which is model-checked with Kani;
+    the browser build uses that same file.</p>
+  <div class="window-map" aria-label="The user window">
+    <div style="flex:16"><strong>code</strong><span>0x47e00000 · 1 MiB</span></div>
+    <div style="flex:1"><strong>args</strong><span>64 KiB</span></div>
+    <div style="flex:1"><strong>result</strong><span>64 KiB</span></div>
+    <div style="flex:14"><strong>stack ↓</strong><span>to 0x48000000</span></div>
+  </div>
+  <p>Run the kernel's own test Cells, the ones it runs at boot:</p>
+  <p class="cell-buttons">
+    <button type="button" class="button" data-cell="hello">hello: log and exit 7</button>
+    <button type="button" class="button" data-cell="snoop">snoop: try to read the kernel</button>
+    <button type="button" class="button" data-cell="clock">clock: call Functions by grant</button>
+  </p>
+
+  <h3>The layout fault</h3>
+  <p>The screen is 360×720 and does not scroll. If the model draws something taller, the
+    Generator measures it without drawing, tells the model how tall it was, and gives it one
+    chance to send a screen that fits.</p>
+
+  <h3>Text in every script</h3>
+  <p>Text is rasterized from Noto Sans CJK outlines, and every run of text carries a language.
+    Han unification gives Japanese and Chinese one code point for characters each draws
+    differently, such as 直, 骨 and 誤, so gen picks the glyph by language rather than mixing
+    forms. Type Japanese above and the demo model echoes it back.</p>
+  <figure>
+    <img src="images/han-unification.png" alt="The same code points drawn with Japanese, Simplified Chinese, Traditional Chinese and Korean glyphs" loading="lazy">
+  </figure>
+
+  <h3>What is real on this page</h3>
+  <table>
+    <thead><tr><th>Part</th><th>On the device (QEMU, AArch64)</th><th>On this page</th></tr></thead>
+    <tbody>
+      <tr><td>Generator, registry, Store, A2UI renderer, fonts</td><td>Rust, in the kernel</td><td>The same files, compiled to WebAssembly</td></tr>
+      <tr><td>Cells</td><td>Native code at EL0, isolated by the MMU</td><td>The same bytes, in an AArch64 interpreter with the same window and system calls</td></tr>
+      <tr><td>Assembler</td><td>clang on the host, through the bridge</td><td>Bytes assembled by clang when the site was built</td></tr>
+      <tr><td>Model</td><td>Fake, manual or Claude, through the host bridge</td><td>The fake model in JavaScript, or Claude with your key</td></tr>
+      <tr><td>Disk</td><td>virtio-blk</td><td>localStorage</td></tr>
+      <tr><td>Display</td><td>virtio-gpu framebuffer</td><td>The same pixels, on a canvas</td></tr>
+    </tbody>
+  </table>
+
+  <p class="more">Read more in the repository:
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/concepts.md">concepts</a>,
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/roadmap.md">roadmap</a>,
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/compatibility.md">compatibility</a>,
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/text.md">text</a>. This page is
+    built from <a href="https://github.com/chigichan24/gen/tree/main/site"><code>site/</code></a>.</p>
+</section>
+</main>
+
+<footer class="wrap">
+  <p>gen is open source under the Apache License 2.0. Fonts: Noto Sans CJK, SIL Open Font License 1.1.</p>
+</footer>
+<script type="module" src="demo/app.js"></script>
+</body>
+</html>
