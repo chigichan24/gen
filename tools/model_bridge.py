@@ -3,9 +3,15 @@
 
 The kernel sends one JSON line per request over virtio-console:
   {"type": "complete", "id": 1, "system": "...", "messages": [{"role", "content"}]}
+  {"type": "assemble", "id": 2, "source": "...AArch64 assembly..."}
 and gets back:
-  {"type": "completion", "id": 1, "text": "..."}   or
-  {"type": "error", "id": 1, "error": "..."}
+  {"type": "completion", "id": 1, "text": "..."}
+  {"type": "assembled", "id": 2, "code": "<hex machine code>"}
+  {"type": "error", "id": N, "error": "..."}
+
+Assembling needs clang (any recent one targets AArch64) or GNU
+aarch64-linux-gnu-as. The assembler lives on the host for now; it is a
+separate kernel interface (Toolchain) so it can move on-device later.
 
 Backends:
   fake       deterministic answers for testing the loop, no network
@@ -14,9 +20,14 @@ Backends:
 """
 
 import json
+import os
 import re
+import shutil
 import socket
+import struct
+import subprocess
 import sys
+import tempfile
 
 CATALOG = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
 
@@ -38,11 +49,79 @@ def back_button():
     ]
 
 
+DICE_CELL = r"""
+    mov     x19, x2                 // result buffer
+    sub     sp, sp, #64
+    adr     x0, id_clock
+    mov     x1, #9
+    adr     x2, empty_args
+    mov     x3, #2
+    mov     x4, sp
+    mov     x5, #64
+    mov     x8, #2                  // call clock#now
+    svc     #0
+    mov     w10, #'0'
+    cmp     x0, #64                 // an error, or too long: use '0'
+    b.hi    1f
+    sub     x9, x0, #2              // last digit, just before the '}'
+    ldrb    w10, [sp, x9]
+1:  {BUG}
+    sub     w10, w10, #'0'          // digit -> 1..6
+    mov     w11, #6
+    udiv    w12, w10, w11
+    msub    w10, w12, w11, w10
+    add     w10, w10, #'1'
+    adr     x13, template
+    mov     x14, #0
+2:  ldrb    w15, [x13, x14]
+    strb    w15, [x19, x14]
+    add     x14, x14, #1
+    cmp     x14, #11
+    b.lo    2b
+    strb    w10, [x19, #9]
+    mov     x0, #11
+    mov     x8, #0                  // exit(length)
+    svc     #0
+id_clock:   .ascii "clock#now"
+empty_args: .ascii "{}"
+template:   .ascii "{\"value\":0}"
+"""
+
+
+def fake_cell(messages):
+    """A Cell for dice#roll. The first attempt reads kernel memory on purpose,
+    so the repair loop runs; the second is correct."""
+    first = len(messages) == 1
+    bug = "movz x9, #0x4008, lsl #16\n    ldr x9, [x9]" if first else "nop"
+    return json.dumps({"cell": {
+        "instructions": "Rolls a six-sided die. Result: {\"value\": 1..6}.",
+        "grants": ["clock#now"],
+        "asm": DICE_CELL.replace("{BUG}", bug),
+    }})
+
+
 def fake_complete(system, messages):
+    if system.startswith("You write Cells"):
+        return fake_cell(messages)
     last = messages[-1]["content"]
 
     if last.startswith("Function results:"):
         results = json.loads(last[len("Function results:"):])
+        dice = next((r for r in results if r.get("id") == "dice#roll"), None)
+        if dice is not None:
+            value = dice.get("result", {}).get("value", "?")
+            return surface([
+                {"id": "root", "component": "Column", "children": ["title", "card", "note", "again", "back"]},
+                {"id": "title", "component": "Text", "text": "# Dice"},
+                {"id": "card", "component": "Card", "child": "value"},
+                {"id": "value", "component": "Text", "variant": "h1", "text": str(value)},
+                {"id": "note", "component": "Text", "variant": "caption",
+                 "text": "dice#roll did not exist; it was generated as a Cell when first needed."},
+                {"id": "again", "component": "Button", "variant": "primary", "child": "again_label",
+                 "action": {"event": {"name": "suggestion", "context": {"text": "roll a die"}}}},
+                {"id": "again_label", "component": "Text", "text": "Roll again"},
+                *back_button(),
+            ])
         uptime = next((r["result"]["uptimeMs"] for r in results
                        if r.get("id") == "clock#now" and "result" in r), None)
         return surface([
@@ -71,6 +150,8 @@ def fake_complete(system, messages):
         text = "home"
 
     lowered = text.lower()
+    if "dice" in lowered or "die" in lowered or "roll" in lowered:
+        return json.dumps({"callFunction": {"id": "dice#roll", "args": {}}})
     if "time" in lowered:
         return json.dumps({"callFunction": {"id": "clock#now", "args": {}}})
     if "count" in lowered or "tap" in lowered:
@@ -132,6 +213,47 @@ def make_anthropic_complete(model):
     return complete
 
 
+# ------------------------------------------------------------------ assembler
+
+def elf_text(path):
+    """Return the bytes of .text from a relocatable AArch64 ELF object, and
+    refuse objects that need relocations (the code must be position
+    independent)."""
+    data = open(path, "rb").read()
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+    sections = []
+    for i in range(shnum):
+        name, kind, _, _, off, size = struct.unpack_from("<IIQQQQ", data, shoff + i * shentsize)
+        sections.append((name, kind, off, size))
+    strtab = sections[shstrndx]
+    def name_of(n):
+        start = strtab[2] + n
+        return data[start:data.index(b"\0", start)].decode()
+    named = {name_of(n): (kind, off, size) for n, kind, off, size in sections}
+    if ".rela.text" in named:
+        raise ValueError("code needs relocations; use only pc-relative addressing")
+    _, off, size = named[".text"]
+    return data[off:off + size]
+
+
+def assemble(source):
+    with tempfile.TemporaryDirectory() as tmp:
+        src, obj = os.path.join(tmp, "cell.s"), os.path.join(tmp, "cell.o")
+        with open(src, "w") as f:
+            f.write(".text\n" + source + "\n")
+        if shutil.which("clang"):
+            cmd = ["clang", "--target=aarch64-none-elf", "-c", src, "-o", obj]
+        elif shutil.which("aarch64-linux-gnu-as"):
+            cmd = ["aarch64-linux-gnu-as", src, "-o", obj]
+        else:
+            raise RuntimeError("no AArch64 assembler on the host (install clang)")
+        run = subprocess.run(cmd, capture_output=True, text=True)
+        if run.returncode != 0:
+            raise ValueError(run.stderr.strip()[-2000:])
+        return elf_text(obj)
+
+
 # ------------------------------------------------------------------- serving
 
 def serve(conn, complete):
@@ -147,8 +269,12 @@ def serve(conn, complete):
                 continue
             req = json.loads(line)
             try:
-                text = complete(req["system"], req["messages"])
-                reply = {"type": "completion", "id": req["id"], "text": text}
+                if req["type"] == "assemble":
+                    code = assemble(req["source"])
+                    reply = {"type": "assembled", "id": req["id"], "code": code.hex()}
+                else:
+                    text = complete(req["system"], req["messages"])
+                    reply = {"type": "completion", "id": req["id"], "text": text}
             except Exception as e:  # report every failure to the kernel
                 reply = {"type": "error", "id": req["id"], "error": str(e)}
             conn.sendall((json.dumps(reply) + "\n").encode())
