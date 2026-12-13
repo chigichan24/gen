@@ -54,7 +54,7 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     for lang in ("ja", "zh-Hans", "zh-Hant", "ko"):
         src = os.path.join(SRC, lang + ".ttf")
-        font = TTFont(src)
+        font = TTFont(src, recalcTimestamp=False)  # reproducible output
         unicodes = sorted(wanted(lang) & set(font.getBestCmap()))
         options = subset.Options()
         options.hinting = False
