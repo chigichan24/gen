@@ -131,7 +131,11 @@ extern "C" fn kmain() -> ! {
     println!("gen: nothing is installed; everything will be generated on demand");
     let generator = console::Console::init().map(|c| {
         println!("gen: model backend: host bridge");
-        generator::Generator::new(alloc::boxed::Box::new(model::HostBridge::new(c)))
+        let link = model::HostLink::new(c);
+        generator::Generator::new(
+            alloc::boxed::Box::new(model::HostBridge(link.clone())),
+            alloc::boxed::Box::new(model::HostToolchain(link)),
+        )
     });
     if let Some(gpu) = gpu {
         shell::run(gpu, input, generator);
