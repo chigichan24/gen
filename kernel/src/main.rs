@@ -1,0 +1,76 @@
+//! gen kernel: boot stub.
+//!
+//! This is step 0 of the roadmap in `docs/roadmap.md`: boot on QEMU `virt`,
+//! report where we are, and exit. Nothing is generated yet.
+
+#![no_std]
+#![no_main]
+
+mod uart;
+
+use core::arch::{asm, global_asm};
+use core::panic::PanicInfo;
+
+// Entry point. QEMU starts every core here; only core 0 continues.
+global_asm!(
+    r#"
+.section .text.boot
+.global _start
+_start:
+    mrs     x1, mpidr_el1
+    and     x1, x1, #0xff
+    cbz     x1, 2f
+1:  wfe
+    b       1b
+2:  mov     x1, #(3 << 20)      // CPACR_EL1.FPEN: let Rust use FP/SIMD registers
+    msr     cpacr_el1, x1
+    isb
+    ldr     x1, =__stack_top
+    mov     sp, x1
+    ldr     x1, =__bss_start
+    ldr     x2, =__bss_end
+3:  cmp     x1, x2
+    b.hs    4f
+    str     xzr, [x1], #8
+    b       3b
+4:  bl      kmain
+    b       1b
+"#
+);
+
+#[unsafe(no_mangle)]
+extern "C" fn kmain() -> ! {
+    println!("gen: hello from the kernel");
+    println!("gen: running at EL{}", current_el());
+    println!("gen: nothing is installed; everything will be generated on demand");
+    exit_qemu(0)
+}
+
+/// The exception level we run at (EL1 = kernel, EL0 = user programs).
+fn current_el() -> u64 {
+    let el: u64;
+    // SAFETY: reading CurrentEL has no side effects.
+    unsafe { asm!("mrs {}, CurrentEL", out(reg) el) };
+    (el >> 2) & 0b11
+}
+
+/// Ask QEMU to exit through Arm semihosting (needs `-semihosting`).
+fn exit_qemu(code: u64) -> ! {
+    const SYS_EXIT: u64 = 0x18;
+    const ADP_STOPPED_APPLICATION_EXIT: u64 = 0x20026;
+    let block = [ADP_STOPPED_APPLICATION_EXIT, code];
+    // SAFETY: `hlt #0xf000` is the AArch64 semihosting call; QEMU handles it.
+    unsafe {
+        asm!("hlt #0xf000", in("w0") SYS_EXIT, in("x1") block.as_ptr());
+    }
+    loop {
+        // SAFETY: parks the core if semihosting is unavailable.
+        unsafe { asm!("wfe") };
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    println!("gen: panic: {info}");
+    exit_qemu(1)
+}
