@@ -1,0 +1,54 @@
+name: verification
+ 
+on:
+  push:
+  pull_request:
+ 
+jobs:
+  kani:
+    name: Kani (kernel isolation rules)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Model-check kernel/src/isolation.rs
+        uses: model-checking/kani-github-action@v1
+        with:
+          working-directory: verify
+      - name: Run the same functions on concrete values
+        working-directory: verify
+        run: cargo test
+ 
+  lean:
+    name: Lean (proof-carrying Cells)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lean (version from proofs/lean-toolchain)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+          sh elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build the Cell language and specs
+        working-directory: proofs
+        run: lake build
+      - name: Check the example proof for money#split
+        run: |
+          tools/pcc.py check money#split proofs/examples/money_split/program.lean \
+            proofs/examples/money_split/proof.lean '{"total":1000,"people":3}' > /dev/null
+      - name: Compare the compiler with Lean on random programs
+        run: |
+          pip install unicorn
+          tools/pcc_selftest.py --programs 200
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm
+      - name: Install the Rust toolchain
+        working-directory: kernel
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Generate money#split with a proof on the kernel (fake model)
+        run: |
+          cargo build --manifest-path kernel/Cargo.toml
+          tools/qemu.py --model fake --type "split 1000 between 3" --seconds 60 --wait 40 | tee qemu.log
+          grep -q "passed its test run: {\"shares\":\[334,333,333\]} (Lean agrees)" qemu.log
+ 
