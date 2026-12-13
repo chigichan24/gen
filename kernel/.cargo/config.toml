@@ -2,5 +2,4 @@
 target = "aarch64-unknown-none"
 
 [target.aarch64-unknown-none]
-rustflags = ["-C", "link-arg=-Tlinker.ld"]
 runner = "qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 128M -nographic -semihosting -global virtio-mmio.force-legacy=false -device virtio-gpu-device,xres=360,yres=720 -device virtio-tablet-device -kernel"

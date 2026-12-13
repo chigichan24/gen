@@ -1,0 +1,4 @@
+# Lets `cargo build --manifest-path kernel/Cargo.toml` work from the repository
+# root: Cargo reads this file from the current directory, not from kernel/.
+[build]
+target = "aarch64-unknown-none"
