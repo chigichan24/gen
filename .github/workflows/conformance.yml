@@ -1,0 +1,28 @@
+name: conformance
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  conformance:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and PyYAML
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm python3-yaml
+      - name: Install the Rust toolchain
+        working-directory: kernel
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build the kernel
+        run: cargo build --manifest-path kernel/Cargo.toml
+      - name: Check compatibility with A2UI and Android AppFunctions
+        run: tools/conformance.py --report conformance-report.json
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-report
+          path: conformance-report.json
