@@ -290,7 +290,7 @@ pub fn surface(id: &str, draft: &Draft, density: usize) -> String {
     json!({
         "version": "1.0",
         "createSurface": {
-            "surfaceId": "main",
+            "surfaceId": crate::permission::SYSTEM_SURFACE,
             "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
             "components": components,
         }

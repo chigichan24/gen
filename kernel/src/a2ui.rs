@@ -111,8 +111,10 @@ impl Renderer {
 
     /// The top surface as a `createSurface` message: its components and its
     /// data model, so it can be saved and applied again after a reboot.
+    /// A system surface (a permission prompt or a contract) is never saved:
+    /// what it waits for does not survive a reboot.
     pub fn export(&self) -> Option<Value> {
-        let surface = self.surfaces.last()?;
+        let surface = self.surfaces.iter().rev().find(|s| !crate::permission::is_system_surface(&s.id))?;
         let mut create = json!({
             "surfaceId": surface.id,
             "dataModel": surface.data,

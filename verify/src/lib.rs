@@ -7,6 +7,11 @@ pub mod isolation;
 #[path = "../../kernel/src/stage2.rs"]
 pub mod stage2;
 
+extern crate alloc;
+
+#[path = "../../kernel/src/permission.rs"]
+pub mod permission;
+
 #[cfg(test)]
 mod tests {
     use super::isolation::*;
@@ -51,5 +56,53 @@ mod tests {
         // The second GiB holds nothing gen uses.
         assert_eq!(w(0x4000_0000, El::El1, Access::Read), Walk::Fault);
         assert_eq!(w(RAM_START, El::El1, Access::Execute), Walk::Allowed { pa: RAM_START, device: false });
+    }
+
+    /// `Policy` keeps one `Entry` per package and changes only the package
+    /// an event names (the harnesses in permission.rs check `Entry`).
+    #[test]
+    fn policy_changes_only_the_named_package() {
+        use crate::permission::*;
+        let pkgs = ["a", "b", "c"];
+        let snapshot = |p: &Policy<&str>| pkgs.map(|x| p.entry(&x));
+        let mut policy: Policy<&str> = Policy::new();
+        // Every sequence of three events over three packages.
+        let events: Vec<(usize, u8)> = (0..3).flat_map(|p| (0..5).map(move |e| (p, e))).collect();
+        for a in &events {
+            for b in &events {
+                for c in &events {
+                    policy = Policy::new();
+                    for &(p, e) in [a, b, c] {
+                        let before = snapshot(&policy);
+                        let name = pkgs[p];
+                        match e {
+                            0 => policy.record(answer(SYSTEM_SURFACE, ALLOW, name).unwrap()),
+                            1 => policy.record(answer(SYSTEM_SURFACE, ALLOW_ONCE, name).unwrap()),
+                            2 => policy.record(answer(SYSTEM_SURFACE, DENY, name).unwrap()),
+                            3 => policy.revoke(&name),
+                            _ => policy.end_request(),
+                        }
+                        let after = snapshot(&policy);
+                        for i in 0..3 {
+                            let expected = match e {
+                                0 if i == p => before[i].answered(Choice::Allow),
+                                1 if i == p => before[i].answered(Choice::AllowOnce),
+                                2 if i == p => before[i].answered(Choice::Deny),
+                                3 if i == p => before[i].revoked(),
+                                4 => before[i].request_ended(),
+                                _ => before[i],
+                            };
+                            assert_eq!(after[i], expected, "event {e} on {name}");
+                        }
+                    }
+                    let saved = Policy::restore(policy.with(Entry::Allowed), policy.with(Entry::Denied));
+                    for x in pkgs {
+                        let kept = match policy.entry(&x) { Entry::Once => Entry::Unset, e => e };
+                        assert_eq!(saved.entry(&x), kept);
+                    }
+                }
+            }
+        }
+        let _ = policy;
     }
 }

@@ -40,6 +40,7 @@ mod irq;
 #[allow(dead_code)] // the hardware model in it is used only by the proofs
 mod isolation;
 mod mmu;
+mod permission;
 mod model;
 mod provider;
 mod rtc;
@@ -406,6 +407,16 @@ fn isolation_self_test() {
     assert!(
         matches!(outcome, Outcome::Faulted { class: isolation::EC_FP_ACCESS, .. }),
         "isolation self-test: a Cell must not reach FP/SIMD registers"
+    );
+
+    println!("gen: running Cell 'stash' (fills the window), then 'scan' (looks for it)");
+    let outcome = cell::run(cells_builtin::stash(), &[]);
+    assert!(matches!(outcome, Outcome::Exited(0)), "isolation self-test: stash must run: {outcome}");
+    let outcome = cell::run(cells_builtin::scan(), &[]);
+    println!("gen: -> {outcome}");
+    assert!(
+        matches!(outcome, Outcome::Exited(0)),
+        "isolation self-test: a Cell must not see what the previous Cell left in the window"
     );
 
     println!("gen: running Cell 'spin' (never exits) with a 3-tick budget");

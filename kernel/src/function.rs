@@ -10,6 +10,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::permission::{self, Kind, Policy, Verdict};
+
 /// Schema vocabulary for parameters and results. Not every type is used by
 /// a Function yet.
 #[allow(dead_code)]
@@ -62,6 +64,9 @@ pub enum Error {
     InvalidArgument(&'static str),
     /// `AppFunctionElementNotFoundException`
     NotFound,
+    /// The user has not allowed the Function's package (`ERROR_DENIED`),
+    /// or has not been asked yet (kernel/src/permission.rs).
+    Denied { package: String },
     /// The Function exists but is disabled.
     Disabled,
     /// The Cell behind the Function failed.
@@ -139,6 +144,8 @@ impl Function {
 
 pub struct Registry {
     functions: Vec<Function>,
+    /// What the user allows, per package. Checked on every call.
+    pub permissions: Policy<String>,
     /// A logical clock that advances on every call. It survives reboots in
     /// the Store, unlike the timer.
     pub clock: u64,
@@ -146,7 +153,7 @@ pub struct Registry {
 
 impl Registry {
     pub const fn new() -> Self {
-        Registry { functions: Vec::new(), clock: 0 }
+        Registry { functions: Vec::new(), permissions: Policy::new(), clock: 0 }
     }
 
     pub fn register(&mut self, function: Function) {
@@ -186,6 +193,46 @@ impl Registry {
         self.functions.iter()
     }
 
+    /// The package a Function belongs to for permissions, and who
+    /// implements it. An app's package is its Android package name.
+    pub fn subject(function: &Function) -> (String, Kind) {
+        match &function.implementation {
+            Implementation::External { package } => (package.clone(), Kind::App),
+            Implementation::Device(_) => (String::from(package_of(&function.id)), Kind::Core),
+            Implementation::Cell { .. } | Implementation::ProvedCell { .. } => {
+                (String::from(package_of(&function.id)), Kind::Generated)
+            }
+        }
+    }
+
+    /// May `function` run now, as far as the user is concerned?
+    pub fn verdict(&self, function: &Function) -> (String, Verdict) {
+        let (package, kind) = Self::subject(function);
+        let verdict = self.permissions.verdict(&package, kind, package == permission::PERMISSIONS);
+        (package, verdict)
+    }
+
+    /// The packages whose permission a call to `id` would need and nobody
+    /// has asked the user about yet: the Function's own, and, for a Cell,
+    /// those of the Functions it was granted (Cells do not nest, so one
+    /// level is all a Cell can reach).
+    pub fn to_ask(&self, id: &str) -> Vec<String> {
+        let mut ask = Vec::new();
+        let Some(function) = self.get(id) else { return ask };
+        let mut reached: Vec<&Function> = alloc::vec![function];
+        if let Implementation::Cell { grants, .. } = &function.implementation {
+            reached.extend(grants.iter().filter_map(|g| self.get(g)));
+        }
+        for f in reached {
+            if let (package, Verdict::Ask) = self.verdict(f) {
+                if !ask.contains(&package) {
+                    ask.push(package);
+                }
+            }
+        }
+        ask
+    }
+
     pub fn call(&mut self, id: &str, args: &str) -> Result<String, Error> {
         self.clock += 1;
         let clock = self.clock;
@@ -195,6 +242,12 @@ impl Registry {
         let function = self.get(id).ok_or(Error::NotFound)?;
         if !function.enabled {
             return Err(Error::Disabled);
+        }
+        // The user's permission comes before anything of the package runs,
+        // whoever calls: the Generator, a Cell, or an outside caller.
+        match self.verdict(function) {
+            (_, Verdict::Run) => {}
+            (package, _) => return Err(Error::Denied { package }),
         }
         match &function.implementation {
             Implementation::Device(f) => f(args),
@@ -207,6 +260,11 @@ impl Registry {
             Implementation::External { package } => crate::provider::call(package, id, args),
         }
     }
+}
+
+/// `package` of `package#name`.
+pub fn package_of(id: &str) -> &str {
+    id.split_once('#').map_or(id, |(p, _)| p)
 }
 
 static mut REGISTRY: Registry = Registry::new();

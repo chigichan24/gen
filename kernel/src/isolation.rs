@@ -282,6 +282,8 @@ pub const ERR_NOT_GRANTED: u64 = u64::MAX - 2;
 pub const ERR_NOT_FOUND: u64 = u64::MAX - 3;
 pub const ERR_BAD_ARGUMENT: u64 = u64::MAX - 4;
 pub const ERR_OUT_TOO_SMALL: u64 = u64::MAX - 5;
+/// The user has not allowed the callee's package (kernel/src/permission.rs).
+pub const ERR_DENIED: u64 = u64::MAX - 6;
 
 /// The permission part of `call`: given the Cell's buffers and grants and
 /// the length of the callee's result (`None` if it failed), what does the
@@ -312,6 +314,17 @@ pub enum CallStep {
     /// Run the callee, then decide again with its result length.
     Invoke,
     Return(u64),
+}
+
+/// Get the user window ready for the next Cell: every byte zero, except the
+/// Cell's code at the start and its arguments at `args_at`. Nothing a
+/// previous Cell left (results, stack, data) survives into the next one,
+/// as hardened allocators zero memory on free (docs/prior-art.md, A7).
+/// `cell.rs` calls this on the real window; the harness below on small ones.
+pub fn fresh_window(window: &mut [u8], code: &[u8], args_at: usize, args: &[u8]) {
+    window.fill(0);
+    window[..code.len()].copy_from_slice(code);
+    window[args_at..args_at + args.len()].copy_from_slice(args);
 }
 
 // ------------------------------------------------------------- CPU and FP
@@ -569,7 +582,7 @@ mod proofs {
     /// The error codes are all at or above ERR_MIN and distinct.
     #[kani::proof]
     fn errors_are_recognisable() {
-        let errs = [ERR_BAD_BUFFER, ERR_NO_SUCH_CALL, ERR_NOT_GRANTED, ERR_NOT_FOUND, ERR_BAD_ARGUMENT, ERR_OUT_TOO_SMALL];
+        let errs = [ERR_BAD_BUFFER, ERR_NO_SUCH_CALL, ERR_NOT_GRANTED, ERR_NOT_FOUND, ERR_BAD_ARGUMENT, ERR_OUT_TOO_SMALL, ERR_DENIED];
         let i = kani::any::<usize>() % errs.len();
         let j = kani::any::<usize>() % errs.len();
         assert!(errs[i] >= ERR_MIN);
@@ -618,5 +631,30 @@ mod proofs {
         assert!(user_range_ok(USER_WINDOW, CODE_MAX));
         assert!(user_range_ok(ARGS_AT, IO_SIZE));
         assert!(user_range_ok(OUT_AT, IO_SIZE));
+    }
+
+    /// Whatever the window held before, after `fresh_window` each byte is
+    /// the new Cell's code, its arguments, or zero.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn cells_start_with_a_clean_window() {
+        const N: usize = 8;
+        const ARGS: usize = 4;
+        let mut window: [u8; N] = kani::any(); // a previous Cell's leftovers
+        let code: [u8; 3] = kani::any();
+        let args: [u8; 3] = kani::any();
+        let code_len = kani::any::<usize>() % 4;
+        let args_len = kani::any::<usize>() % 4;
+        fresh_window(&mut window, &code[..code_len], ARGS, &args[..args_len]);
+        let i = kani::any::<usize>() % N;
+        kani::cover!(window[N - 1] == 0 && args_len == 3);
+        if i < code_len {
+            assert!(window[i] == code[i]);
+        } else if i >= ARGS && i < ARGS + args_len {
+            assert!(window[i] == args[i - ARGS]);
+        } else {
+            kani::cover!(i == ARGS - 1);
+            assert!(window[i] == 0);
+        }
     }
 }

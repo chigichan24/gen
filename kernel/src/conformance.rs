@@ -22,6 +22,7 @@ use crate::appfunctions::{self, Document};
 use crate::console::Console;
 use crate::function::{registry, Implementation};
 use crate::model::HostLink;
+use crate::permission::{self, Policy};
 
 /// The heap never frees, so stop and let the host reboot us before it fills.
 const HEAP_BUDGET: usize = 12 * 1024 * 1024;
@@ -63,6 +64,8 @@ fn run(console: Console) {
 }
 
 fn run_case(case: &Value) -> Vec<Value> {
+    // Every case starts with no permission decisions, as on a new device.
+    registry().permissions = Policy::new();
     let mut renderer = Renderer::new();
     let ops = case["ops"].as_array().cloned().unwrap_or_default();
     ops.iter().map(|op| run_op(op, &mut renderer)).collect()
@@ -153,6 +156,52 @@ fn run_op(op: &Value, renderer: &mut Renderer) -> Value {
             Ok(result) => json!({ "result": serde_json::from_str::<Value>(&result).unwrap_or(Value::String(result)) }),
             Err(e) => json!({ "error": alloc::format!("{e:?}") }),
         },
+        // A tap on a surface, as the Generator turns it into a permission
+        // answer for `package` (the package the prompt asks about).
+        "permissions.tap" => {
+            let package = String::from(op["package"].as_str().unwrap_or(""));
+            match permission::answer(op["surfaceId"].as_str().unwrap_or(""), op["action"].as_str().unwrap_or(""), package) {
+                Some(answer) => {
+                    registry().permissions.record(answer);
+                    json!({ "answer": true })
+                }
+                None => json!({ "answer": false }),
+            }
+        }
+        // The user taps "Allow" on gen's prompt for `package`.
+        "user.allow" => {
+            let package = String::from(op["package"].as_str().unwrap_or(""));
+            let answer = permission::answer(permission::SYSTEM_SURFACE, permission::ALLOW, package);
+            registry().permissions.record(answer.expect("a tap on the system surface is an answer"));
+            json!({ "allowed": true })
+        }
+        // The screen answered the user's request: "only this time" ends.
+        "permissions.end_request" => {
+            registry().permissions.end_request();
+            json!({ "ended": true })
+        }
+        // What the Generator would ask the user before calling `id`.
+        "permissions.to_ask" => json!({ "ask": registry().to_ask(op["id"].as_str().unwrap_or("")) }),
+        // A model reply, applied the way the Generator applies it: the
+        // surfaces afterwards and the Function calls it asked for.
+        "generator.reply" => {
+            let calls = crate::generator::apply_reply(op["reply"].as_str().unwrap_or(""), renderer);
+            let state = renderer.state();
+            let ids: Vec<Value> =
+                state.as_object().map(|m| m.keys().map(|k| Value::String(k.clone())).collect()).unwrap_or_default();
+            json!({ "surfaces": ids, "calls": calls.len() })
+        }
+        // A Cell granted `grants` calls `id` (cells_builtin::relay).
+        "cell.call" => {
+            let grants: Vec<String> = op["grants"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+                .unwrap_or_default();
+            match crate::cell::run_function(crate::cells_builtin::relay(), &grants, op["id"].as_str().unwrap_or("")) {
+                Ok(result) => json!({ "result": serde_json::from_str::<Value>(&result).unwrap_or(Value::String(result)) }),
+                Err(e) => json!({ "error": alloc::format!("{e}") }),
+            }
+        }
         other => json!({ "error": String::from("unsupported op ") + other }),
     }
 }
