@@ -12,7 +12,8 @@ pub fn handle() {
         }
         match id {
             timer::IRQ => timer::on_tick(),
-            crate::vm::TIMER_IRQ => crate::vm::on_timer_irq(),
+            // gen's virtual timer, armed only while a guest idles (vm.rs).
+            id if id == crate::vm::TIMER_IRQ => crate::vm::on_timer_irq(),
             other => crate::println!("gen: unexpected interrupt {other}"),
         }
         gic::end_of_interrupt(id);

@@ -202,7 +202,12 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     println!("gen: running Cell 'hello'");
     println!("gen: -> {}", cell::run(cells_builtin::hello(), &[]));
     isolation_self_test();
-    if hyp::available() {
+    // A guest has the virtual timer, so gen must tick with the physical one.
+    let tick_physical = matches!(board::TIMER, board::Timer::Physical { .. });
+    if hyp::available() && !tick_physical {
+        println!("gen: hypervisor at EL2 not used: gen ticks with the virtual timer, which a guest needs");
+    }
+    if hyp::available() && tick_physical {
         hyp::init();
         println!("gen: hypervisor at EL2, guest RAM {:#x}..{:#x}", isolation::GUEST_RAM_START, isolation::GUEST_RAM_END);
         vm::self_test();
