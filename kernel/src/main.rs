@@ -22,12 +22,13 @@ mod console;
 mod contract;
 mod device_functions;
 mod exceptions;
+mod fdt;
+mod fdt_read;
 mod font;
 mod function;
 mod generator;
 mod gfx;
 mod guest;
-mod fdt;
 mod gic;
 mod gpu;
 mod heap;
@@ -154,10 +155,10 @@ relocate:
 #[unsafe(no_mangle)]
 extern "C" fn kmain(device_tree: usize) -> ! {
     println!("gen: hello from the kernel");
-    if device_tree != 0 {
-        println!("gen: device tree at {device_tree:#x}");
-    }
     println!("gen: running at EL{} on {}", current_el(), board::NAME);
+    if device_tree != 0 {
+        check_memory(device_tree);
+    }
 
     exceptions::init();
     mmu::init();
@@ -308,6 +309,50 @@ fn boot_guest() {
 
 /// How long a guest may run at boot: 120 s of gen's ticks.
 const GUEST_BOOT_TICKS: u64 = 120 * timer::TICK_HZ;
+
+
+/// Check, against the device tree the bootloader passed, that the memory
+/// gen is about to use is RAM and holds nothing reserved (firmware, the
+/// display's buffer, TrustZone). On a phone, writing there can hang or
+/// reset the device, so a mismatch stops the boot with a clear message.
+fn check_memory(device_tree: usize) {
+    use fdt_read::{CheckError, Range};
+    // SAFETY: the bootloader passes a device tree here; its header is read
+    // first and only `total_size` bytes after it.
+    let blob = unsafe {
+        let Some(size) = fdt_read::total_size(device_tree) else {
+            panic!("no device tree at {device_tree:#x} (bad magic)");
+        };
+        core::slice::from_raw_parts(device_tree as *const u8, size)
+    };
+    let memory = fdt_read::memory(blob).unwrap_or_else(|e| panic!("device tree at {device_tree:#x}: {e}"));
+    let mut regions = alloc::vec![("kernel", Range { start: isolation::RAM_START, size: isolation::RAM_SIZE })];
+    if hyp::available() {
+        regions.push(("guest", Range { start: isolation::GUEST_RAM_START, size: isolation::GUEST_RAM_SIZE }));
+    }
+    for (name, region) in regions {
+        match fdt_read::check(&memory, region) {
+            Ok(()) => {}
+            Err(CheckError::NotRam) => panic!(
+                "{name} memory {:#x}..{:#x} is not RAM according to the device tree",
+                region.start,
+                region.end()
+            ),
+            Err(CheckError::Reserved(r)) => panic!(
+                "{name} memory {:#x}..{:#x} overlaps reserved {:#x}..{:#x}",
+                region.start,
+                region.end(),
+                r.start,
+                r.end()
+            ),
+        }
+    }
+    println!(
+        "gen: device tree at {device_tree:#x}: {} RAM ranges, {} reserved; gen's memory is free",
+        memory.ram.len,
+        memory.reserved.len
+    );
+}
 
 /// Run Cells that break the rules and check that each one is stopped the
 /// way docs/verification.md says. Kani proves the rules; this checks that
