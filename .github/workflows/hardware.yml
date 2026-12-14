@@ -2,7 +2,8 @@ name: hardware
 
 # Checks for running gen on real hardware (docs/hardware.md): every board
 # builds, QEMU boots each hardware difference, the boot code relocates from
-# any load address, and the Pixel 4 boot image matches AOSP's mkbootimg.
+# any load address, and the Pixel 8 and Pixel 4 boot images match AOSP's
+# mkbootimg.
 
 on:
   push:
@@ -21,11 +22,21 @@ jobs:
       - name: Install the Rust toolchain
         working-directory: kernel
         run: rustup show active-toolchain || rustup toolchain install
+      - name: Build the Pixel 8 kernel
+        run: cargo build --release --manifest-path kernel/Cargo.toml --features board-pixel8 --target-dir kernel/target/pixel8
       - name: Build the Pixel 4 kernel
         run: cargo build --release --manifest-path kernel/Cargo.toml --features board-pixel4 --target-dir kernel/target/pixel4
       - name: Boot every hardware configuration on QEMU
         run: tools/boot_check.py
       - name: Relocate from any load address (Unicorn)
-        run: tools/relocate_check.py
+        run: |
+          tools/relocate_check.py
+          tools/relocate_check.py kernel/target/pixel8/aarch64-unknown-none/release/gen-kernel
       - name: Pixel 4 boot image against AOSP's mkbootimg
         run: tools/pixel4_bootimg_check.py
+      - name: Pixel 8 boot image against AOSP's mkbootimg
+        run: tools/pixel8_bootimg_check.py
+      - name: Memory layout tests for each phone
+        run: |
+          cargo test --manifest-path verify/Cargo.toml --features board-pixel8
+          cargo test --manifest-path verify/Cargo.toml --features board-pixel4
