@@ -1,9 +1,10 @@
-/* QEMU `virt` places RAM at 0x4000_0000; a raw kernel is loaded at +0x80000. */
+/* KERNEL_BASE comes from build.rs: 512 KiB into the board's RAM
+   (QEMU `virt`: 0x4008_0000, where it loads a raw kernel). */
 ENTRY(_start)
 
 SECTIONS
 {
-    . = 0x40080000;
+    . = KERNEL_BASE;
 
     .text : {
         KEEP(*(.text.boot))

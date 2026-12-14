@@ -25,6 +25,8 @@ mod exceptions;
 mod fdt;
 mod fdt_read;
 mod font;
+mod font8x8;
+mod framebuffer;
 mod function;
 mod generator;
 mod gfx;
@@ -41,6 +43,7 @@ mod mmu;
 mod model;
 mod provider;
 mod rtc;
+mod screen_log;
 mod shell;
 #[allow(dead_code)] // the hardware model in it is used only by the proofs
 mod stage2;
@@ -159,6 +162,11 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     if device_tree != 0 {
         check_memory(device_tree);
     }
+    // On a phone, show progress on screen until the shell draws (the
+    // screen log works before the MMU is on).
+    if board::FRAMEBUFFER.is_some() {
+        screen_log::show("gen is starting", false);
+    }
 
     exceptions::init();
     mmu::init();
@@ -167,7 +175,7 @@ extern "C" fn kmain(device_tree: usize) -> ! {
         mmu::USER_WINDOW,
         mmu::USER_WINDOW_SIZE / 1024
     );
-    for va in [board::UART_PL011 as u64, 0x4008_0000, mmu::USER_WINDOW, 0x8000_0000] {
+    for va in [board::GIC.distributor as u64, cells_builtin::KERNEL_IMAGE, mmu::USER_WINDOW, isolation::GUEST_RAM_END] {
         match mmu::translate(va) {
             Some(pa) => println!("gen:   {va:#011x} -> {pa:#011x}"),
             None => println!("gen:   {va:#011x} -> unmapped"),
@@ -236,6 +244,9 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     #[cfg(feature = "conformance")]
     conformance::boot();
 
+    if board::FRAMEBUFFER.is_some() {
+        screen_log::show("gen is starting", false);
+    }
     let gpu = gpu::Gpu::init(generator::SCREEN_WIDTH, generator::SCREEN_HEIGHT);
     let input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
     println!(
@@ -369,7 +380,7 @@ fn isolation_self_test() {
     let outcome = cell::run(cells_builtin::snoop(), &[]);
     println!("gen: -> {outcome}");
     assert!(
-        matches!(outcome, Outcome::Faulted { class: 0x24, far: 0x4008_0000, .. }),
+        matches!(outcome, Outcome::Faulted { class: 0x24, far: cells_builtin::KERNEL_IMAGE, .. }),
         "isolation self-test: snoop must fault reading kernel memory"
     );
 
@@ -416,5 +427,13 @@ fn exit_qemu(code: u64) -> ! {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     println!("gen: panic: {info}");
-    exit_qemu(1)
+    if board::CAN_EXIT {
+        exit_qemu(1)
+    }
+    // A phone: keep the reason on screen.
+    screen_log::show("gen stopped", true);
+    loop {
+        // SAFETY: parks the core.
+        unsafe { asm!("wfe") };
+    }
 }

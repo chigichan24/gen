@@ -16,10 +16,45 @@
 
 // ---------------------------------------------------------------- memory map
 
+// Where each board puts gen (see kernel/src/board/). gen's RAM and guest
+// RAM must fit in one 1 GiB block that holds nothing else, and every
+// device gen uses lies in one of `DEVICE_GIBS`, 1 GiB blocks mapped as
+// device memory for the kernel only. The proofs below hold for whichever
+// board is compiled in; tools/kani_check.py runs them for every board.
+
+/// QEMU `virt`: RAM from 1 GiB, every device below it.
+#[cfg(not(feature = "board-pixel4"))]
 pub const RAM_START: u64 = 0x4000_0000;
+#[cfg(not(feature = "board-pixel4"))]
+pub const DEVICE_GIBS: [u64; 1] = [0];
+
+/// Pixel 4: peripherals below 1 GiB, the bootloader's framebuffer in the
+/// third GiB (with firmware regions, so device memory: never read
+/// speculatively), and gen in the fourth, which the device tree must show
+/// as free RAM (`fdt_read::check`).
+#[cfg(feature = "board-pixel4")]
+pub const RAM_START: u64 = 0xc000_0000;
+#[cfg(feature = "board-pixel4")]
+pub const DEVICE_GIBS: [u64; 2] = [0, 2];
+
 pub const RAM_SIZE: u64 = 128 * 1024 * 1024; // matches `-m 128M`
 pub const BLOCK_2M: u64 = 2 * 1024 * 1024;
 pub const BLOCK_1G: u64 = 1024 * 1024 * 1024;
+/// The level 1 entry (1 GiB block) that holds gen's RAM.
+pub const RAM_GIB: u64 = RAM_START / BLOCK_1G;
+const _: () = assert!(RAM_START % BLOCK_1G == 0, "RAM must start on a 1 GiB boundary");
+
+/// Is `va` in one of the device blocks?
+pub const fn is_device(va: u64) -> bool {
+    let mut i = 0;
+    while i < DEVICE_GIBS.len() {
+        if va / BLOCK_1G == DEVICE_GIBS[i] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 /// Addresses at or above this are outside TTBR0's 39-bit range.
 pub const VA_LIMIT: u64 = 1 << 39;
 
@@ -31,6 +66,7 @@ pub const VA_LIMIT: u64 = 1 << 39;
 pub const GUEST_RAM_START: u64 = RAM_START + RAM_SIZE;
 pub const GUEST_RAM_SIZE: u64 = 256 * 1024 * 1024;
 pub const GUEST_RAM_END: u64 = GUEST_RAM_START + GUEST_RAM_SIZE;
+const _: () = assert!(GUEST_RAM_END <= RAM_START + BLOCK_1G, "gen and guest RAM must share one 1 GiB block");
 
 /// The only memory a Cell can touch: the last 2 MiB of RAM.
 pub const USER_WINDOW: u64 = RAM_START + RAM_SIZE - BLOCK_2M;
@@ -49,12 +85,12 @@ pub const ACCESSED: u64 = 1 << 10;
 pub const PXN: u64 = 1 << 53; // the kernel may not execute
 pub const UXN: u64 = 1 << 54; // a Cell may not execute
 
-/// Level 1 entry 0: the first GiB is MMIO, for the kernel only.
-pub const fn l1_device_entry() -> u64 {
-    VALID_BLOCK | ATTR_DEVICE | AP_EL1_ONLY | ACCESSED | PXN | UXN
+/// Level 1 entry for device block `gib`: MMIO, for the kernel only.
+pub const fn l1_device_entry(gib: u64) -> u64 {
+    (gib * BLOCK_1G) | VALID_BLOCK | ATTR_DEVICE | AP_EL1_ONLY | ACCESSED | PXN | UXN
 }
 
-/// Level 1 entry 1: points at the level 2 table that maps RAM.
+/// Level 1 entry `RAM_GIB`: points at the level 2 table that maps RAM.
 pub const fn l1_ram_entry(l2_table_pa: u64) -> u64 {
     l2_table_pa | VALID_TABLE
 }
@@ -80,8 +116,12 @@ pub const fn l2_ram_entry(index: u64) -> u64 {
 pub fn build_tables(l1: &mut [u64; 512], l2: &mut [u64; 512], l2_table_pa: u64) {
     *l1 = [0; 512];
     *l2 = [0; 512];
-    l1[0] = l1_device_entry();
-    l1[1] = l1_ram_entry(l2_table_pa);
+    let mut d = 0;
+    while d < DEVICE_GIBS.len() {
+        l1[DEVICE_GIBS[d] as usize] = l1_device_entry(DEVICE_GIBS[d]);
+        d += 1;
+    }
+    l1[RAM_GIB as usize] = l1_ram_entry(l2_table_pa);
     let mut i = 0;
     while i < (RAM_SIZE + GUEST_RAM_SIZE) / BLOCK_2M {
         l2[i as usize] = l2_ram_entry(i);
@@ -291,7 +331,7 @@ pub const STACK_TOP: u64 = USER_WINDOW_END;
 mod proofs {
     use super::*;
 
-    const L2_PA: u64 = 0x4010_0000; // any page-aligned kernel address
+    const L2_PA: u64 = RAM_START + 0x10_0000; // any page-aligned kernel address
 
     fn tables() -> ([u64; 512], [u64; 512]) {
         let mut l1 = [0; 512];
@@ -360,10 +400,10 @@ mod proofs {
     fn kernel_keeps_ram_and_devices() {
         let (l1, l2) = tables();
         let va: u64 = kani::any();
-        kani::assume(va < RAM_START + RAM_SIZE);
+        let device = is_device(va);
+        kani::assume(device || (va >= RAM_START && va < RAM_START + RAM_SIZE));
         let write = kani::any::<bool>();
         let access = if write { Access::Write } else { Access::Read };
-        let device = va < RAM_START;
         kani::cover!(device);
         kani::cover!(!device);
         assert!(walk(&l1, &l2, L2_PA, va, El::El1, access) == Walk::Allowed { pa: va, device });
@@ -394,7 +434,7 @@ mod proofs {
     fn nothing_else_is_mapped() {
         let (l1, l2) = tables();
         let va: u64 = kani::any();
-        kani::assume(va >= GUEST_RAM_END);
+        kani::assume(!is_device(va) && !(va >= RAM_START && va < GUEST_RAM_END));
         kani::cover!(va == GUEST_RAM_END);
         let el = if kani::any() { El::El0 } else { El::El1 };
         assert!(walk(&l1, &l2, L2_PA, va, el, any_access()) == Walk::Fault);

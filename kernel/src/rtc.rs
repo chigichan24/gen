@@ -3,12 +3,14 @@
 use alloc::format;
 use alloc::string::String;
 
-const PL031_DR: usize = crate::board::RTC_PL031; // data register at offset 0
-
-/// Seconds since the Unix epoch.
+/// Seconds since the Unix epoch, or 0 (1970-01-01) on a board without a
+/// PL031 until gen has another clock there.
 pub fn now() -> u64 {
-    // SAFETY: the board's PL031 data register.
-    unsafe { (PL031_DR as *const u32).read_volatile() as u64 }
+    match crate::board::RTC_PL031 {
+        // SAFETY: the board's PL031; the data register is at offset 0.
+        Some(base) => unsafe { (base as *const u32).read_volatile() as u64 },
+        None => 0,
+    }
 }
 
 /// `now()` as an ISO 8601 UTC timestamp, e.g. `2026-12-13T14:42:00Z`.

@@ -33,8 +33,12 @@ serde_json = { version = "1", default-features = false, features = ["alloc"] }
 [features]
 # Boot into the conformance harness instead of the shell (tools/conformance.py).
 conformance = []
+# Build for the Google Pixel 4 instead of QEMU virt (docs/hardware.md).
+board-pixel4 = []
 # Tick with the virtual timer on QEMU, as on Snapdragon phones (tools/boot_check.py).
 virtual-timer = []
+# QEMU with a phone-like framebuffer in RAM instead of virtio-gpu (tools/boot_check.py).
+simple-framebuffer = []
 
 [lints.rust]
 # Kani harnesses in src/isolation.rs; see verify/.

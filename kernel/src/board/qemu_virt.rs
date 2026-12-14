@@ -4,15 +4,34 @@
 //! with `gic-version=2` and `gic-version=3`: the v2 CPU interface and the
 //! v3 redistributors sit at different addresses, and only one exists.
 
-use super::GicRegions;
+use super::{Framebuffer, GicRegions};
 
 pub const NAME: &str = "QEMU virt";
 
 /// PL011 UART: the serial console.
-pub const UART_PL011: usize = 0x0900_0000;
+pub const UART_PL011: Option<usize> = Some(0x0900_0000);
 
 /// PL031 real-time clock.
-pub const RTC_PL031: usize = 0x0901_0000;
+pub const RTC_PL031: Option<usize> = Some(0x0901_0000);
+
+/// The display is virtio-gpu, found by probing. The `simple-framebuffer`
+/// feature instead pretends a bootloader left a phone-sized framebuffer
+/// in RAM past gen's own (run with `-m 384M` and no virtio-gpu), so
+/// tools/boot_check.py can test the phone display path and read the
+/// result back from memory.
+#[cfg(not(feature = "simple-framebuffer"))]
+pub const FRAMEBUFFER: Option<Framebuffer> = None;
+#[cfg(feature = "simple-framebuffer")]
+pub const FRAMEBUFFER: Option<Framebuffer> = Some(Framebuffer {
+    base: crate::isolation::GUEST_RAM_START as usize,
+    width: 1080,
+    height: 2280,
+    stride: 1080 * 4,
+});
+
+/// Semihosting is on (`-semihosting`): a panic exits QEMU, failing tests.
+/// With `simple-framebuffer` a panic stays on screen, as on a phone.
+pub const CAN_EXIT: bool = cfg!(not(feature = "simple-framebuffer"));
 
 pub const GIC: GicRegions = GicRegions {
     distributor: 0x0800_0000,

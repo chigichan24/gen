@@ -27,6 +27,8 @@ codegen-units = 1
 [features]
 # Kernel sources mention it; the demo never builds the conformance harness.
 conformance = []
+# isolation.rs picks its memory layout by board; the demo uses QEMU's.
+board-pixel4 = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

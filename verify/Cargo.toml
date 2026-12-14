@@ -11,5 +11,9 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+# Check the memory layout of the Pixel 4 board instead of QEMU virt.
+board-pixel4 = []
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

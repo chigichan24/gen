@@ -13,14 +13,21 @@ that never exits), and the display and touch come up.
 
 import argparse
 import os
+import json
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 KERNEL = "kernel/target/aarch64-unknown-none/debug/gen-kernel"
 IMAGE = "kernel/target/Image"
+FB_DIR = "kernel/target/simple-framebuffer"
+FB_KERNEL = FB_DIR + "/aarch64-unknown-none/debug/gen-kernel"
+FB_IMAGE = FB_DIR + "/Image"
+FB_BASE, FB_WIDTH, FB_HEIGHT = 0x4800_0000, 1080, 2280  # board/qemu_virt.rs
 VTIMER_DIR = "kernel/target/virtual-timer"
 VTIMER_KERNEL = VTIMER_DIR + "/aarch64-unknown-none/debug/gen-kernel"
 
@@ -122,6 +129,75 @@ def boot_with_tree(name, qemu_args, edits, expect, must_stop):
     return ok
 
 
+def read_framebuffer(qemu_args, seconds, tmp, kernel=FB_KERNEL):
+    """Boot the simple-framebuffer kernel and read the framebuffer back."""
+    from PIL import Image  # noqa: PLC0415
+    sock, dump = os.path.join(tmp, "qmp.sock"), os.path.join(tmp, "fb.raw")
+    proc = subprocess.Popen(
+        ["qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a72", "-m", "384M",
+         "-display", "none", "-serial", "file:" + os.path.join(tmp, "serial"), "-monitor", "none",
+         "-semihosting", "-qmp", f"unix:{sock},server=on,wait=off", "-kernel", kernel, *qemu_args],
+        cwd=ROOT)
+    try:
+        time.sleep(seconds)
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(sock)
+        f = s.makefile("rw")
+        f.readline()
+        for cmd in ({"execute": "qmp_capabilities"},
+                    {"execute": "pmemsave", "arguments": {"val": FB_BASE, "size": FB_WIDTH * FB_HEIGHT * 4,
+                                                          "filename": dump}}):
+            f.write(json.dumps(cmd) + "\n")
+            f.flush()
+            f.readline()
+    finally:
+        proc.kill()
+        proc.wait()
+    with open(os.path.join(tmp, "serial"), errors="replace") as log:
+        serial = log.read()
+    # 0x00RRGGBB little-endian: bytes B, G, R, X.
+    return Image.frombytes("RGB", (FB_WIDTH, FB_HEIGHT), open(dump, "rb").read(), "raw", "BGRX"), serial
+
+
+def check_framebuffer():
+    """The phone display path: the shell scaled into a bootloader-style
+    framebuffer must match what virtio-gpu shows, and a boot that stops
+    must leave its reason on screen in red."""
+    from PIL import Image, ImageChops  # noqa: PLC0415
+    ok = True
+    with tempfile.TemporaryDirectory() as tmp:
+        ref = os.path.join(tmp, "ref.png")
+        subprocess.run([sys.executable, "tools/qemu.py", "--seconds", "6", "--screenshot", ref],
+                       cwd=ROOT, capture_output=True, check=True)
+        reference = Image.open(ref).convert("RGB")
+        fb, serial = read_framebuffer([], 8, tmp)
+        w, h = reference.size
+        scale = min(FB_WIDTH // w, FB_HEIGHT // h)
+        x0, y0 = (FB_WIDTH - w * scale) // 2, (FB_HEIGHT - h * scale) // 2
+        shown = fb.crop((x0, y0, x0 + w * scale, y0 + h * scale)).resize((w, h), Image.NEAREST)
+        diff = ImageChops.difference(shown, reference).convert("L").point(lambda v: 255 if v else 0)
+        changed = sum(diff.histogram()[255:]) / (w * h)
+        # The home surface shows the time, so allow a few changed pixels.
+        good = scale == 3 and changed < 0.01 and "display ready" in serial
+        print(f"framebuffer-shell: {'ok' if good else 'FAILED'} (scale {scale}, {changed:.2%} pixels differ)")
+        if not good:
+            fb.save(os.path.join(ROOT, "framebuffer-shell.png"))
+            print("  saved framebuffer-shell.png; serial log:\n    " + "\n    ".join(serial.splitlines()))
+        ok &= good
+
+        dtb = device_tree(["-m", "384M"], "", RESERVED % (0x47000000, 0x47000000), tmp)
+        fb, serial = read_framebuffer(["-dtb", dtb], 4, tmp, kernel=FB_IMAGE)
+        title = fb.crop((0, 0, FB_WIDTH, 30)).getcolors(FB_WIDTH * 30) or []
+        red = any(c == (0xff, 0x60, 0x60) for _, c in title)
+        good = red and "overlaps reserved" in serial and "gen: panic" in serial
+        print(f"framebuffer-panic: {'ok' if good else 'FAILED'}")
+        if not good:
+            fb.save(os.path.join(ROOT, "framebuffer-panic.png"))
+            print("  saved framebuffer-panic.png; serial log:\n    " + "\n    ".join(serial.splitlines()))
+        ok &= good
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--no-build", action="store_true")
@@ -132,8 +208,13 @@ def main():
         subprocess.run([sys.executable, "tools/image.py", KERNEL, IMAGE], cwd=ROOT, check=True)
         subprocess.run(["cargo", "build", "--manifest-path", "kernel/Cargo.toml", "--features",
                         "virtual-timer", "--target-dir", VTIMER_DIR], cwd=ROOT, check=True)
+        subprocess.run(["cargo", "build", "--manifest-path", "kernel/Cargo.toml", "--features",
+                        "simple-framebuffer", "--target-dir", FB_DIR], cwd=ROOT, check=True)
+        subprocess.run([sys.executable, "tools/image.py", FB_KERNEL, FB_IMAGE], cwd=ROOT, check=True)
     results = [check(n, *c) for n, c in CONFIGS.items() if not args.only or n == args.only]
     results += [boot_with_tree(n, *c) for n, c in DEVICE_TREES.items() if not args.only or n == args.only]
+    if not args.only or args.only == "framebuffer":
+        results.append(check_framebuffer())
     sys.exit(0 if all(results) else 1)
 
 

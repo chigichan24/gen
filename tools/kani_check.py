@@ -9,6 +9,9 @@ successful. This script runs `cargo kani` and fails unless every harness
 verified and every cover condition was SATISFIED, so each harness shows it
 reaches the cases it is about (see docs/verification.md, docs/prior-art.md).
 
+The memory layout differs per board (kernel/src/isolation.rs), so the
+harnesses run once for every board.
+
 Usage: tools/kani_check.py [extra cargo kani arguments]
 """
 
@@ -20,7 +23,19 @@ import sys
 VERIFY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "verify")
 
 
+# cargo arguments that select each board (verify/Cargo.toml features).
+BOARDS = {"QEMU virt": [], "Pixel 4": ["--features", "board-pixel4"]}
+
+
 def main(argv):
+    results = []
+    for board, features in BOARDS.items():
+        print(f"== {board}")
+        results.append(check(features + argv))
+    return max(results)
+
+
+def check(argv):
     run = subprocess.run(["cargo", "kani", *argv], cwd=VERIFY, capture_output=True, text=True)
     out = run.stdout + run.stderr
     harnesses = re.findall(r"^Checking harness (\S+)\.\.\.$", out, re.M)

@@ -1,4 +1,10 @@
-//! virtio-gpu in 2D mode: one framebuffer in RAM, shown on scanout 0.
+//! The display: gen draws into a buffer of `width` x `height` pixels and
+//! `present` shows it.
+//!
+//! Two backends: virtio-gpu in 2D mode (QEMU; one framebuffer in RAM, shown
+//! on scanout 0), and a framebuffer the bootloader left scanning out
+//! (`board::FRAMEBUFFER`, phones), which gen fills by scaling its buffer up
+//! by a whole factor and centering it.
 
 use alloc::alloc::{alloc_zeroed, Layout};
 use core::mem::size_of;
@@ -87,16 +93,38 @@ fn header(kind: u32) -> Header {
     Header { kind, ..Header::default() }
 }
 
+enum Backend {
+    Virtio { device: Device, control: Queue },
+    Framebuffer(crate::board::Framebuffer),
+}
+
 pub struct Gpu {
-    device: Device,
-    control: Queue,
+    backend: Backend,
     pub width: u32,
     pub height: u32,
     pixels: *mut u32,
 }
 
 impl Gpu {
+    /// The display at `width` x `height` logical pixels: virtio-gpu if
+    /// there is one, else the board's framebuffer, if it is big enough.
     pub fn init(width: u32, height: u32) -> Option<Gpu> {
+        Self::virtio(width, height).or_else(|| Self::framebuffer(width, height))
+    }
+
+    fn framebuffer(width: u32, height: u32) -> Option<Gpu> {
+        let fb = crate::board::FRAMEBUFFER?;
+        if fb.width < width || fb.height < height {
+            return None;
+        }
+        let bytes = (width * height * 4) as usize;
+        // SAFETY: non-zero size; the buffer lives for the kernel's lifetime.
+        let pixels = unsafe { alloc_zeroed(Layout::from_size_align(bytes, 4096).ok()?) } as *mut u32;
+        crate::framebuffer::clear(&fb, 0);
+        Some(Gpu { backend: Backend::Framebuffer(fb), width, height, pixels })
+    }
+
+    fn virtio(width: u32, height: u32) -> Option<Gpu> {
         let device = Device::find(DEVICE_GPU)?;
         device.begin_init();
         let control = device.queue(0, 16);
@@ -105,7 +133,7 @@ impl Gpu {
         let bytes = (width * height * 4) as usize;
         // SAFETY: non-zero size; the framebuffer lives for the kernel's lifetime.
         let pixels = unsafe { alloc_zeroed(Layout::from_size_align(bytes, 4096).ok()?) } as *mut u32;
-        let mut gpu = Gpu { device, control, width, height, pixels };
+        let mut gpu = Gpu { backend: Backend::Virtio { device, control }, width, height, pixels };
 
         let full = gpu.full();
         gpu.command(&Create2d {
@@ -142,8 +170,10 @@ impl Gpu {
         let response_bytes = unsafe {
             core::slice::from_raw_parts_mut(&mut response as *mut Header as *mut u8, size_of::<Header>())
         };
-        self.control
-            .request(&self.device, &mut [Buf::Out(bytes_of(cmd)), Buf::In(response_bytes)]);
+        let Backend::Virtio { device, control } = &mut self.backend else {
+            unreachable!("virtio-gpu command without virtio-gpu");
+        };
+        control.request(device, &mut [Buf::Out(bytes_of(cmd)), Buf::In(response_bytes)]);
         assert_eq!(response.kind, RESP_OK_NODATA, "virtio-gpu: command failed");
     }
 
@@ -153,8 +183,13 @@ impl Gpu {
         unsafe { core::slice::from_raw_parts_mut(self.pixels, (self.width * self.height) as usize) }
     }
 
-    /// Copy the framebuffer to the host and show it.
+    /// Show what was drawn.
     pub fn present(&mut self) {
+        if let Backend::Framebuffer(fb) = self.backend {
+            let (width, height) = (self.width, self.height);
+            crate::framebuffer::blit_scaled(&fb, self.pixels(), width, height);
+            return;
+        }
         let full = self.full();
         self.command(&Transfer2d {
             header: header(CMD_TRANSFER_TO_HOST_2D),
