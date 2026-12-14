@@ -155,10 +155,22 @@ that mounts it and starts the bridge on `/dev/hvc0` once Android has
 booted (`sys.boot_completed`). dm-verity is switched off in `vbmeta`, as
 `adb disable-verity` does, so the changed `odm` is accepted; the
 bootconfig says the device is unlocked. Apps given with `--apk` are put
-on that partition and installed before the bridge starts. Checked: gen
-attaches to the bridge in the booted guest (`gen: provider android-guest:
-0 AppFunctions from 0 packages`; the AOSP image itself ships no app with
-AppFunctions metadata).
+on that partition, installed and compiled ahead of time
+(`cmd package compile -m speed`) before the bridge starts. Checked: gen
+attaches to the bridge in the booted guest; with gen-AppFunctions'
+`sample/notes` given as `--apk` (`gen: provider android-guest: 2
+AppFunctions from 1 packages`), a request typed into gen's shell made the
+model call `createNote`, gen asked the user on its permission screen, and
+after Allow the app in the guest added the note and gen showed its title.
+
+What a real call needed:
+
+- `--user` for `cmd app_function execute-app-function`: run from init
+  rather than adb, it otherwise fails with "User is not unlocked" while
+  user 0 is unlocked. The bridge passes `am get-current-user`.
+- Time. A debug APK left to verify and interpret its code at run time took
+  minutes for its first call on QEMU; compiled ahead of time, about a
+  minute. A guest provider gets 120 s per call (30 s elsewhere).
 
 The bundle (66 MiB) does not fit in the first part of guest RAM, so QEMU
 loads it at the start of the high part (`BUNDLE_HIGH_IPA`), which gen also
@@ -260,7 +272,7 @@ that reason: it copies registers and nothing else.
 | M4a | Guest RAM of several GiB | **Done** (up to 256 MiB + 4 GiB) |
 | M4b | PCI host bridge and virtio-pci, which Cuttlefish's kernel needs | **Done** (the Linux guest uses it) |
 | M4c | virtio-blk with Cuttlefish's disks; gen boots its boot, init_boot and vendor_boot images | **Done** (Android's init reaches zygote) |
-| M4d | Android boots (headless) and the AppFunctions bridge answers from inside | **Done** (boot completes; gen attaches to the bridge). Calling a real app's AppFunctions inside the guest still needs such an app on the disk (`--apk`) |
+| M4d | Android boots (headless) and the AppFunctions bridge answers from inside | **Done** (boot completes; gen attaches to the bridge and calls `sample/notes`' `createNote` in the guest) |
 
 The guest images and their build live in
 [gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions), not
