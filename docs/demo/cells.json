@@ -16,7 +16,7 @@
    "code": "e0000010c10180d2280080d2010000d4e00080d2080080d2010000d468656c6c6f2066726f6d20454c300000"
   },
   "snoop": {
-   "source": "    movz    x0, #0x4008, lsl #16    // the kernel image\n    mov     x1, #16\n    mov     x8, #1                  // log(kernel address) must be refused\n    svc     #0\n    cbz     x0, 3f\n    adr     x0, 1f\n    mov     x1, #(2f - 1f)\n    mov     x8, #1\n    svc     #0\n3:  movz    x0, #0x4008, lsl #16\n    ldr     x1, [x0]                // must fault: kernel memory is EL1-only\n    mov     x0, #0\n    mov     x8, #0\n    svc     #0\n1:  .ascii  \"the kernel refused a buffer outside this Cell\"\n2:\n.balign 4",
+   "source": "    movz    x0, #0x4008, lsl #16 // the kernel image\n    mov     x1, #16\n    mov     x8, #1                  // log(kernel address) must be refused\n    svc     #0\n    cbz     x0, 3f\n    adr     x0, 1f\n    mov     x1, #(2f - 1f)\n    mov     x8, #1\n    svc     #0\n3:  movz    x0, #0x4008, lsl #16\n    ldr     x1, [x0]                // must fault: kernel memory is EL1-only\n    mov     x0, #0\n    mov     x8, #0\n    svc     #0\n1:  .ascii  \"the kernel refused a buffer outside this Cell\"\n2:\n.balign 4",
    "code": "0001a8d2010280d2280080d2010000d4a00000b420010010a10580d2280080d2010000d40001a8d2010040f9000080d2080080d2010000d4746865206b65726e656c2072656675736564206120627566666572206f75747369646520746869732043656c6c000000"
   },
   "clock": {
