@@ -288,64 +288,35 @@ impl Spi {
     /// Check the port works, trying the oscillator and then the PLL as the
     /// clock source (Linux uses the PLL, at 40 MHz).
     pub fn selftest(&self) -> bool {
+        compare_usi1();
         self.probe_master();
-        println!(
-            "cmu: top hsi0_peri mux {:#x} div {:#x} gate {:#x}, hsi0 option {:#x}",
-            r32(0x2604_1098),
-            r32(0x2604_1890),
-            r32(0x2604_20C0),
-            r32(CMU_HSI0 + 0x800)
-        );
-        for g in CMU_USI2_GATES {
-            println!("cmu: gate {g:#x} now {:#x}", r32(g));
-        }
-        w32(CH_CFG, 0);
-        let zero = r32(CH_CFG);
-        w32(CH_CFG, 0x3);
-        let three = r32(CH_CFG);
-        w32(CH_CFG, 0);
-        println!("spi: ch_cfg wrote 0 read {zero:#x}, wrote 3 read {three:#x}, status {:#x}", r32(STATUS));
         if self.loopback_ok() {
             return true;
         }
-        // The IP clock may be held by HWACG's Q-channel: try asking for it.
-        for qch in [0x3u32, 0x6, 0x7, 0x1] {
-            TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
-            w32(CMU_USI2_QCH, qch);
-            println!("spi: qch {qch:#x} -> {:#x}", r32(CMU_USI2_QCH));
-            if self.loopback_ok() {
-                return true;
+        // The IP clock may not reach the core: force every gate of the
+        // HSI0 CMU on (MANUAL | CG_VAL), as with HWACG disabled.
+        let mut forced = 0;
+        for off in (0x2000..=0x2128).step_by(4) {
+            let g = CMU_HSI0 + off;
+            let v = r32(g);
+            if v & (GATE_MANUAL | GATE_ON) != GATE_MANUAL | GATE_ON {
+                w32(g, v | GATE_MANUAL | GATE_ON);
+                forced += 1;
             }
         }
-        w32(CMU_USI2_QCH, 0x2);
+        println!("cmu: forced {forced} hsi0 gates on");
         TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
-        w32(USI_OPTION, 0);
-        println!("spi: usi option 0, mode {:#x} con {:#x}", r32(SYSREG_USI2_MODE), r32(USI_CON));
-        if self.loopback_ok() {
-            return true;
-        }
-        w32(USI_OPTION, 0x2);
-        TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
-        println!("spi: trying the PLL clock (400 MHz / 10)");
-        rmw(CMU_USI2_DIV, 0xf, 9);
-        wait_for(100, || r32(CMU_USI2_DIV) & CMU_BUSY == 0);
-        rmw(CMU_USI2_MUX, 1, 0);
-        wait_for(100, || r32(CMU_USI2_MUX) & CMU_BUSY == 0);
-        println!("zuma: usi2 mux {:#x} div {:#x}", r32(CMU_USI2_MUX), r32(CMU_USI2_DIV));
+        w32(CH_CFG, 0);
+        println!("spi: ch_cfg zero->{:#x}", r32(CH_CFG));
         self.loopback_ok()
     }
 }
 
 impl Spi {
-    /// CH_CFG bit 4 (slave) reads back 1 whatever is written. Dump the
-    /// registers around it and try the other reset orders and the
-    /// controller's own clock enable, logging bit 4 after each.
+    /// CH_CFG bit 4 (slave) reads back 1 whatever is written (reset order,
+    /// USI reset, SW_RST and CLK_CFG ENCLK made no difference). Dump the
+    /// registers around it and turn HSI0 automatic clock gating off.
     fn probe_master(&self) {
-        let ch = || r32(CH_CFG);
-        let try_zero = || {
-            w32(CH_CFG, 0);
-            r32(CH_CFG)
-        };
         let mut line = [0u32; 8];
         for (i, v) in line.iter_mut().enumerate() {
             // 0x1C is RX_DATA: reading it pops the FIFO, so skip it.
@@ -375,49 +346,56 @@ impl Spi {
             }
             println!("(sysreg {base:#x}: {n} shown)");
         }
-        println!("spi: mode {:#x} ch {:#x} zero->{:#x}", r32(SYSREG_USI2_MODE), ch(), try_zero());
-
-        // Order B: SPI mode first, then pulse the USI reset.
-        rmw(SYSREG_USI2_MODE, 0x7, USI_MODE_SPI);
-        w32(USI_CON, 1);
-        delay_us(10);
-        w32(USI_CON, 0);
-        delay_us(10);
-        println!("spi: spi-then-reset mode {:#x} con {:#x} zero->{:#x}", r32(SYSREG_USI2_MODE), r32(USI_CON), try_zero());
-
-        // Reset held: does bit 4 follow while the USI is in reset?
-        w32(USI_CON, 1);
-        delay_us(10);
-        let in_reset = try_zero();
-        w32(USI_CON, 0);
-        delay_us(10);
-        println!("spi: in reset zero->{in_reset:#x}, after {:#x}", try_zero());
-
-        // Controller software reset with bit 4 cleared.
-        w32(CH_CFG, SW_RST);
-        delay_us(10);
-        w32(CH_CFG, 0);
-        println!("spi: sw_rst zero->{:#x}", r32(CH_CFG));
-
-        // The old internal clock enable (CLK_CFG ENCLK, bit 8) at 0x04.
-        let clk_cfg = r32(SPI + 0x04);
-        w32(SPI + 0x04, clk_cfg | (1 << 8) | 1);
-        println!("spi: clk_cfg {clk_cfg:#x} -> {:#x}, zero->{:#x}", r32(SPI + 0x04), try_zero());
-        let ok = self.loopback_ok();
-        TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
-        w32(SPI + 0x04, clk_cfg);
-        println!("spi: loopback with enclk {}", ok);
-
         // HSI0 CMU automatic clock gating (CONTROLLER_OPTION bits 28/29)
         // off, so the manual gates are what counts. Nothing else in gen
         // uses HSI0 (it is USB's block).
         let option = r32(CMU_HSI0 + 0x800);
         w32(CMU_HSI0 + 0x800, option & !(0x3 << 28));
         println!("cmu: hsi0 option {option:#x} -> {:#x}", r32(CMU_HSI0 + 0x800));
-        let ok = self.loopback_ok();
-        TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
-        println!("spi: loopback without auto gating {}", ok);
     }
+}
+
+/// The same bring-up on USI1 of HSI0 (spi_19, the speaker amplifier's
+/// port), to see whether its CH_CFG bit 4 also sticks at 1. Chip select
+/// stays inactive, so the amplifier ignores the loopback bytes.
+fn compare_usi1() {
+    const BASE: usize = 0x111C_0000;
+    for g in [0x211C, 0x20F4, 0x20F8, 0x20B0] {
+        rmw(CMU_HSI0 + g, GATE_MANUAL | GATE_ON, GATE_MANUAL | GATE_ON);
+    }
+    w32(CMU_HSI0 + 0x30C8, 0x2);
+    rmw(CMU_HSI0 + 0x1018, 1, 1);
+    rmw(CMU_HSI0 + 0x1818, 0xf, 0);
+    delay_us(10);
+    let mode = r32(0x1102_1018);
+    let ch0 = r32(BASE);
+    rmw(0x1102_1018, 0x7, USI_MODE_SPI);
+    w32(BASE + 0xC4, 1);
+    delay_us(10);
+    w32(BASE + 0xC4, 0);
+    delay_us(10);
+    w32(BASE + 0x0C, 1); // CS inactive
+    w32(BASE, 0);
+    let zero = r32(BASE);
+    // Loopback of 2 bytes.
+    w32(BASE + 0x20, 0);
+    w32(BASE + 0x20, (1 << 16) | 2);
+    w32(BASE + 0x08, (0x3ff << 19) | (1 << 3));
+    w32(BASE + 0x18, 0x5a);
+    w32(BASE + 0x18, 0xa5);
+    w32(BASE, TXCH_ON | RXCH_ON);
+    let done = wait_for(10_000, || (r32(BASE + 0x14) >> 15) & 0x7f >= 2);
+    let status = r32(BASE + 0x14);
+    w32(BASE, SW_RST);
+    w32(BASE, 0);
+    w32(BASE + 0x08, 0);
+    w32(BASE + 0x20, 0);
+    w32(BASE + 0xC4, 1);
+    w32(0x1102_1018, mode);
+    println!(
+        "usi1: was mode {mode:#x} ch {ch0:#x}; zero->{zero:#x}, loopback {} status {status:#x}",
+        if done { "ok" } else { "timeout" }
+    );
 }
 
 /// Raw pin states for the bring-up log.
