@@ -466,8 +466,11 @@ def boot_and_serve(queue, results, log, timeout, provider_mode="stub"):
         provider.bind(provider_path)
         provider.listen(1)  # QEMU connects; nobody ever answers
     cmd = [
-        "qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a72",
-        "-m", "128M", "-semihosting", "-display", "none", "-monitor", "none",
+        # Started at EL2 with room for a guest, so every boot also runs the
+        # hypervisor's self-test (docs/hypervisor.md); tools/qemu.py boots
+        # at EL1, which keeps that path checked too.
+        "qemu-system-aarch64", "-machine", "virt,virtualization=on", "-cpu", "cortex-a72",
+        "-m", "384M", "-semihosting", "-display", "none", "-monitor", "none",
         "-serial", "file:" + os.path.join(tmp, "serial.log"),
         "-global", "virtio-mmio.force-legacy=false",
         "-device", "virtio-serial-device,id=linkbus",

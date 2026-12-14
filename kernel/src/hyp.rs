@@ -1,0 +1,506 @@
+//! The EL2 hypervisor: a small world switch between gen and one guest.
+//!
+//! gen's kernel runs at EL1 as it always has. When the CPU starts at EL2
+//! (QEMU with `virtualization=on`, and most phones), the boot code in
+//! `main.rs` calls `hyp_boot` here first: it installs the vectors below,
+//! turns on an identity-mapped MMU for EL2, and drops to EL1. From then on
+//! EL2 does one thing: when gen asks with `hvc #0`, it saves gen's whole
+//! EL1 state, loads a guest's, and runs the guest behind stage-2
+//! translation. When the guest traps (a fault, an HVC, WFI, an interrupt),
+//! EL2 saves the guest, restores gen exactly as it was, and returns from
+//! gen's `hvc` with the reason. Everything else (decoding the trap,
+//! emulating devices, deciding whether the guest runs again) is ordinary
+//! gen code at EL1, in `vm.rs`.
+//!
+//! This is the split pKVM uses on Android: the code at EL2 is small and
+//! does not interpret anything. The stage-2 tables come from
+//! `stage2::build`, whose guarantee (a guest reaches only its own RAM) is
+//! model-checked like the rest of `isolation.rs` (docs/hypervisor.md).
+//!
+//! Started at EL1 (no EL2), `available()` is false and gen runs as before.
+
+use core::arch::{asm, global_asm};
+use core::mem::offset_of;
+
+/// Everything that differs between gen and a guest while either runs at
+/// EL1. The assembly below reads and writes it by the offsets of this
+/// struct, so the layout is defined once.
+#[repr(C, align(16))]
+pub struct Context {
+    /// x0..x30.
+    pub x: [u64; 31],
+    /// Where to resume (ELR_EL2).
+    pub pc: u64,
+    /// PSTATE to resume with (SPSR_EL2).
+    pub pstate: u64,
+    /// EL1 system registers, in the order of `SYSREGS` in the assembly.
+    pub sys: [u64; 26],
+    pub fpcr: u64,
+    pub fpsr: u64,
+    _pad: u64,
+    /// q0..q31.
+    pub fp: [u128; 32],
+    /// EL2 configuration while this context runs.
+    pub hcr: u64,
+    pub vttbr: u64,
+    pub cnthctl: u64,
+    /// Syndrome of the last exit (guest contexts only).
+    pub esr: u64,
+    pub far: u64,
+    pub hpfar: u64,
+}
+
+/// Indices into `Context::sys`. Must follow `SYSREGS` below.
+#[allow(dead_code)]
+pub mod sys {
+    pub const SCTLR: usize = 0;
+    pub const CPACR: usize = 1;
+    pub const SP_EL1: usize = 13;
+    pub const CNTV_CVAL: usize = 24;
+    pub const CNTV_CTL: usize = 25;
+}
+
+impl Context {
+    pub const fn zeroed() -> Context {
+        Context {
+            x: [0; 31],
+            pc: 0,
+            pstate: 0,
+            sys: [0; 26],
+            fpcr: 0,
+            fpsr: 0,
+            _pad: 0,
+            fp: [0; 32],
+            hcr: 0,
+            vttbr: 0,
+            cnthctl: 0,
+            esr: 0,
+            far: 0,
+            hpfar: 0,
+        }
+    }
+}
+
+// HCR_EL2 bits.
+pub const HCR_VM: u64 = 1 << 0; // stage-2 translation
+pub const HCR_SWIO: u64 = 1 << 1;
+pub const HCR_FMO: u64 = 1 << 3; // physical FIQ, IRQ, SError go to EL2
+pub const HCR_IMO: u64 = 1 << 4;
+pub const HCR_AMO: u64 = 1 << 5;
+pub const HCR_TWI: u64 = 1 << 13; // WFI traps
+pub const HCR_TSC: u64 = 1 << 19; // SMC traps
+pub const HCR_RW: u64 = 1 << 31; // EL1 is AArch64
+
+/// What gen runs with: no traps, no stage 2. Interrupts stay with gen.
+const HOST_HCR: u64 = HCR_RW;
+/// What a guest runs with. Every physical interrupt exits to gen, so a guest
+/// cannot keep the CPU; WFI exits too, and so does SMC.
+pub const GUEST_HCR: u64 =
+    HCR_VM | HCR_SWIO | HCR_FMO | HCR_IMO | HCR_AMO | HCR_TWI | HCR_TSC | HCR_RW;
+/// CNTHCTL_EL2: gen may use the EL1 physical timer and counter.
+const HOST_CNTHCTL: u64 = 0b11;
+/// A guest may read the physical counter but not touch gen's physical
+/// timer (EL1PCEN = 0 traps it); it has the virtual timer.
+pub const GUEST_CNTHCTL: u64 = 0b01;
+
+/// Why `run` returned.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exit {
+    /// A synchronous exception from the guest; see `Context::esr`.
+    Sync,
+    /// A physical interrupt arrived. It is still pending, and gen takes it
+    /// as soon as `run` returns.
+    Irq,
+    Fiq,
+    SError,
+}
+
+const HVC_RUN: u64 = 1;
+const HVC_FLUSH: u64 = 2;
+
+#[unsafe(no_mangle)]
+static mut hyp_host_ctx: Context = Context::zeroed();
+
+unsafe extern "C" {
+    /// Set to 1 by `hyp_boot` (in .data, so clearing .bss keeps it).
+    static hyp_present: u8;
+}
+
+/// Is there an EL2 hypervisor? False when gen was started at EL1.
+pub fn available() -> bool {
+    // SAFETY: written once by the boot code before Rust runs.
+    unsafe { (&raw const hyp_present).read_volatile() != 0 }
+}
+
+/// Prepare the context EL2 restores gen from. Call once before `run`.
+pub fn init() {
+    // SAFETY: only the boot core runs, before any guest.
+    unsafe {
+        let host = &mut *(&raw mut hyp_host_ctx);
+        host.hcr = HOST_HCR;
+        host.vttbr = 0;
+        host.cnthctl = HOST_CNTHCTL;
+    }
+}
+
+/// Run `guest` until it traps. gen's own state, including the stack this
+/// is called on, is saved and restored by EL2 around the guest.
+pub fn run(guest: &mut Context) -> Exit {
+    assert!(available());
+    let reason: u64;
+    // SAFETY: EL2 restores every register of gen except x0, the reason.
+    unsafe {
+        asm!("hvc #0", inout("x0") HVC_RUN => reason, in("x1") guest as *mut Context);
+    }
+    match reason {
+        1 => Exit::Sync,
+        2 => Exit::Irq,
+        3 => Exit::Fiq,
+        _ => Exit::SError,
+    }
+}
+
+/// Forget every stage-1 and stage-2 translation cached for `vttbr`'s VMID.
+/// Call before a VMID is used with new tables.
+pub fn flush(vttbr: u64) {
+    assert!(available());
+    // SAFETY: as for `run`.
+    unsafe { asm!("hvc #0", inout("x0") HVC_FLUSH => _, in("x1") vttbr) };
+}
+
+// The EL2 side. Rules for this code: assembly only (no compiler-generated
+// code ever runs at EL2, so nothing touches FP/SIMD registers or a stack
+// layout behind its back), and it interprets nothing a guest controls
+// except to save it.
+global_asm!(
+    r#"
+.equ CTX_PC,      {pc}
+.equ CTX_SYS,     {sys}
+.equ CTX_FPCR,    {fpcr}
+.equ CTX_FP,      {fp}
+.equ CTX_HCR,     {hcr}
+.equ CTX_ESR,     {esr}
+
+// Pairs of EL1 registers that gen and a guest each own. The timer's
+// compare value is loaded before its control, so it never fires early.
+.macro SYSREGS op
+    \op sctlr_el1, cpacr_el1, 0
+    \op ttbr0_el1, ttbr1_el1, 1
+    \op tcr_el1, mair_el1, 2
+    \op amair_el1, vbar_el1, 3
+    \op contextidr_el1, tpidr_el1, 4
+    \op tpidr_el0, tpidrro_el0, 5
+    \op sp_el0, sp_el1, 6
+    \op esr_el1, far_el1, 7
+    \op afsr0_el1, afsr1_el1, 8
+    \op par_el1, cntkctl_el1, 9
+    \op elr_el1, spsr_el1, 10
+    \op csselr_el1, mdscr_el1, 11
+    \op cntv_cval_el0, cntv_ctl_el0, 12
+.endm
+
+.macro save_pair r1, r2, i
+    mrs     x2, \r1
+    mrs     x3, \r2
+    stp     x2, x3, [x0, #(CTX_SYS + \i * 16)]
+.endm
+
+.macro load_pair r1, r2, i
+    ldp     x2, x3, [x0, #(CTX_SYS + \i * 16)]
+    msr     \r1, x2
+    msr     \r2, x3
+.endm
+
+// Save the EL1 state of whoever just ran into the context at x0.
+// Clobbers x2, x3.
+.macro SAVE_EL1
+    mrs     x2, elr_el2
+    mrs     x3, spsr_el2
+    stp     x2, x3, [x0, #CTX_PC]
+    SYSREGS save_pair
+    mrs     x2, fpcr
+    mrs     x3, fpsr
+    stp     x2, x3, [x0, #CTX_FPCR]
+    add     x2, x0, #CTX_FP
+    stp     q0, q1, [x2, #(0 * 32)]
+    stp     q2, q3, [x2, #(1 * 32)]
+    stp     q4, q5, [x2, #(2 * 32)]
+    stp     q6, q7, [x2, #(3 * 32)]
+    stp     q8, q9, [x2, #(4 * 32)]
+    stp     q10, q11, [x2, #(5 * 32)]
+    stp     q12, q13, [x2, #(6 * 32)]
+    stp     q14, q15, [x2, #(7 * 32)]
+    stp     q16, q17, [x2, #(8 * 32)]
+    stp     q18, q19, [x2, #(9 * 32)]
+    stp     q20, q21, [x2, #(10 * 32)]
+    stp     q22, q23, [x2, #(11 * 32)]
+    stp     q24, q25, [x2, #(12 * 32)]
+    stp     q26, q27, [x2, #(13 * 32)]
+    stp     q28, q29, [x2, #(14 * 32)]
+    stp     q30, q31, [x2, #(15 * 32)]
+.endm
+
+// Load the EL1 state and EL2 configuration of the context at x0.
+// Clobbers x2, x3.
+.macro LOAD_EL1
+    ldr     x2, [x0, #CTX_HCR]
+    msr     hcr_el2, x2
+    ldr     x2, [x0, #(CTX_HCR + 8)]
+    msr     vttbr_el2, x2
+    ldr     x2, [x0, #(CTX_HCR + 16)]
+    msr     cnthctl_el2, x2
+    isb
+    ldp     x2, x3, [x0, #CTX_PC]
+    msr     elr_el2, x2
+    msr     spsr_el2, x3
+    SYSREGS load_pair
+    ldp     x2, x3, [x0, #CTX_FPCR]
+    msr     fpcr, x2
+    msr     fpsr, x3
+    add     x2, x0, #CTX_FP
+    ldp     q0, q1, [x2, #(0 * 32)]
+    ldp     q2, q3, [x2, #(1 * 32)]
+    ldp     q4, q5, [x2, #(2 * 32)]
+    ldp     q6, q7, [x2, #(3 * 32)]
+    ldp     q8, q9, [x2, #(4 * 32)]
+    ldp     q10, q11, [x2, #(5 * 32)]
+    ldp     q12, q13, [x2, #(6 * 32)]
+    ldp     q14, q15, [x2, #(7 * 32)]
+    ldp     q16, q17, [x2, #(8 * 32)]
+    ldp     q18, q19, [x2, #(9 * 32)]
+    ldp     q20, q21, [x2, #(10 * 32)]
+    ldp     q22, q23, [x2, #(11 * 32)]
+    ldp     q24, q25, [x2, #(12 * 32)]
+    ldp     q26, q27, [x2, #(13 * 32)]
+    ldp     q28, q29, [x2, #(14 * 32)]
+    ldp     q30, q31, [x2, #(15 * 32)]
+    isb
+.endm
+
+// x4..x30 into the context at \base.
+.macro SAVE_X4_X30 base
+    stp     x4, x5,   [\base, #(4 * 8)]
+    stp     x6, x7,   [\base, #(6 * 8)]
+    stp     x8, x9,   [\base, #(8 * 8)]
+    stp     x10, x11, [\base, #(10 * 8)]
+    stp     x12, x13, [\base, #(12 * 8)]
+    stp     x14, x15, [\base, #(14 * 8)]
+    stp     x16, x17, [\base, #(16 * 8)]
+    stp     x18, x19, [\base, #(18 * 8)]
+    stp     x20, x21, [\base, #(20 * 8)]
+    stp     x22, x23, [\base, #(22 * 8)]
+    stp     x24, x25, [\base, #(24 * 8)]
+    stp     x26, x27, [\base, #(26 * 8)]
+    stp     x28, x29, [\base, #(28 * 8)]
+    str     x30,      [\base, #(30 * 8)]
+.endm
+
+// Every x register from the context at x0, then return to it.
+.macro LOAD_X_AND_ERET
+    ldp     x2, x3,   [x0, #(2 * 8)]
+    ldp     x4, x5,   [x0, #(4 * 8)]
+    ldp     x6, x7,   [x0, #(6 * 8)]
+    ldp     x8, x9,   [x0, #(8 * 8)]
+    ldp     x10, x11, [x0, #(10 * 8)]
+    ldp     x12, x13, [x0, #(12 * 8)]
+    ldp     x14, x15, [x0, #(14 * 8)]
+    ldp     x16, x17, [x0, #(16 * 8)]
+    ldp     x18, x19, [x0, #(18 * 8)]
+    ldp     x20, x21, [x0, #(20 * 8)]
+    ldp     x22, x23, [x0, #(22 * 8)]
+    ldp     x24, x25, [x0, #(24 * 8)]
+    ldp     x26, x27, [x0, #(26 * 8)]
+    ldp     x28, x29, [x0, #(28 * 8)]
+    ldr     x30,      [x0, #(30 * 8)]
+    ldp     x0, x1,   [x0]
+    eret
+.endm
+
+.macro LOWER reason
+.balign 0x80
+    stp     x0, x1, [sp, #-16]!
+    mov     x1, #\reason
+    b       hyp_lower
+.endm
+
+.macro STOP
+.balign 0x80
+    b       hyp_panic
+.endm
+
+.section .text.hyp, "ax"
+.balign 0x800
+.global hyp_vectors
+hyp_vectors:
+    STOP                    // EL2 itself, SP_EL0
+    STOP
+    STOP
+    STOP
+    STOP                    // EL2 itself, SP_EL2
+    STOP
+    STOP
+    STOP
+    LOWER 1                 // EL1/EL0 AArch64: synchronous
+    LOWER 2                 //   IRQ
+    LOWER 3                 //   FIQ
+    LOWER 4                 //   SError
+    STOP                    // AArch32: never enabled
+    STOP
+    STOP
+    STOP
+
+// x1 = reason, [sp] = the interrupted x0, x1. TPIDR_EL2 holds the running
+// guest's context, or 0 while gen runs.
+hyp_lower:
+    mrs     x0, tpidr_el2
+    cbnz    x0, guest_exit
+    cmp     x1, #1                  // gen only ever reaches EL2 by HVC
+    b.ne    hyp_panic
+    mrs     x0, esr_el2
+    lsr     x0, x0, #26
+    cmp     x0, #0x16
+    b.ne    hyp_panic
+    ldr     x0, [sp]
+    cmp     x0, #{hvc_run}
+    b.eq    host_run
+    cmp     x0, #{hvc_flush}
+    b.eq    host_flush
+    ldp     x0, x1, [sp], #16
+    mov     x0, #-1                 // unknown call
+    eret
+
+host_flush:                         // x1 (on the stack) = VTTBR to flush
+    ldr     x1, [sp, #8]
+    msr     vttbr_el2, x1
+    isb
+    tlbi    vmalls12e1
+    dsb     ish
+    msr     vttbr_el2, xzr
+    isb
+    ldp     x0, x1, [sp], #16
+    mov     x0, #0
+    eret
+
+host_run:                           // gen's x1 = the guest's context
+    ldp     x0, x1, [sp], #16
+    stp     x2, x3, [sp, #-16]!
+    ldr     x2, =hyp_host_ctx
+    stp     x0, x1, [x2]
+    ldp     x0, x1, [sp], #16
+    stp     x0, x1, [x2, #(2 * 8)]
+    SAVE_X4_X30 x2
+    mov     x0, x2
+    SAVE_EL1
+    ldr     x0, [x0, #8]
+    msr     tpidr_el2, x0
+    LOAD_EL1
+    LOAD_X_AND_ERET
+
+guest_exit:                         // x0 = the guest's context
+    stp     x2, x3, [x0, #(2 * 8)]
+    SAVE_X4_X30 x0
+    mov     x9, x1                  // the reason
+    ldp     x2, x3, [sp], #16
+    stp     x2, x3, [x0]
+    mrs     x2, esr_el2
+    str     x2, [x0, #CTX_ESR]
+    mrs     x2, far_el2
+    str     x2, [x0, #(CTX_ESR + 8)]
+    mrs     x2, hpfar_el2
+    str     x2, [x0, #(CTX_ESR + 16)]
+    SAVE_EL1
+    msr     tpidr_el2, xzr
+    ldr     x0, =hyp_host_ctx
+    LOAD_EL1
+    str     x9, [x0]                // gen's hvc returns the reason in x0
+    LOAD_X_AND_ERET
+
+hyp_panic:                          // a bug in gen or here: stop this core
+    wfe
+    b       hyp_panic
+
+// Called once from _start at EL2, before the stack or .bss exist. Leaves
+// EL2 ready for `hyp_vectors` and returns; _start then drops to EL1.
+.global hyp_boot
+hyp_boot:
+    ldr     x1, =__hyp_stack_top
+    mov     sp, x1
+    ldr     x1, =hyp_vectors
+    msr     vbar_el2, x1
+    // EL2's own translation: identity, devices below 1 GiB, RAM above.
+    ldr     x1, =0xff04             // attr 0: Device-nGnRE, 1: Normal WB
+    msr     mair_el2, x1
+    ldr     x1, =((1 << 31) | (1 << 23) | (0b010 << 16) | (0b11 << 12) | (0b01 << 10) | (0b01 << 8) | 25)
+    msr     tcr_el2, x1
+    ldr     x1, =hyp_l1
+    msr     ttbr0_el2, x1
+    dsb     ish
+    tlbi    alle2
+    dsb     ish
+    isb
+    ldr     x1, =(0x30c50830 | (1 << 12) | (1 << 2) | 1)   // RES1, I, C, M
+    msr     sctlr_el2, x1
+    isb
+    // What gen at EL1 sees and may do.
+    mov     x1, #(1 << 31)          // HCR_EL2.RW, nothing trapped
+    msr     hcr_el2, x1
+    mov     x1, #0x33ff             // CPTR_EL2: RES1, FP/SIMD not trapped
+    msr     cptr_el2, x1
+    msr     hstr_el2, xzr
+    mov     x1, #0b11               // CNTHCTL_EL2: EL1 physical timer/counter
+    msr     cnthctl_el2, x1
+    msr     cntvoff_el2, xzr
+    msr     vttbr_el2, xzr
+    msr     tpidr_el2, xzr
+    mrs     x1, midr_el1
+    msr     vpidr_el2, x1
+    mrs     x1, mpidr_el1
+    msr     vmpidr_el2, x1
+    // Stage 2 for guests: 4 KiB granule, 39-bit IPA starting at level 1,
+    // 40-bit PA, write-back inner shareable walks.
+    ldr     x1, =((1 << 31) | (0b010 << 16) | (0b11 << 12) | (0b01 << 10) | (0b01 << 8) | (0b01 << 6) | 25)
+    msr     vtcr_el2, x1
+    // A GICv3 CPU interface is reached through system registers; let EL1
+    // use them (ICC_SRE_EL2: Enable, DIB, DFB, SRE).
+    mrs     x1, id_aa64pfr0_el1
+    ubfx    x1, x1, #24, #4
+    cbz     x1, 1f
+    mov     x1, #0xf
+    msr     S3_4_C12_C9_5, x1
+1:  isb
+    ldr     x1, =hyp_present
+    mov     x2, #1
+    strb    w2, [x1]
+    ret
+
+.section .data.hyp, "aw"
+.global hyp_present
+hyp_present:
+    .byte   0
+.balign 4096
+hyp_l1:
+    // AP[1] is RES1 at EL2; XN on devices.
+    .quad   0x00000000 | (1 << 54) | (1 << 10) | (1 << 6) | (0 << 2) | 1
+    .quad   0x40000000 | (1 << 10) | (0b11 << 8) | (1 << 6) | (1 << 2) | 1
+    .fill   510, 8, 0
+"#,
+    pc = const offset_of!(Context, pc),
+    sys = const offset_of!(Context, sys),
+    fpcr = const offset_of!(Context, fpcr),
+    fp = const offset_of!(Context, fp),
+    hcr = const offset_of!(Context, hcr),
+    esr = const offset_of!(Context, esr),
+    hvc_run = const HVC_RUN,
+    hvc_flush = const HVC_FLUSH,
+);
+
+// The assembly relies on these.
+const _: () = {
+    assert!(offset_of!(Context, pstate) == offset_of!(Context, pc) + 8);
+    assert!(offset_of!(Context, fpsr) == offset_of!(Context, fpcr) + 8);
+    assert!(offset_of!(Context, vttbr) == offset_of!(Context, hcr) + 8);
+    assert!(offset_of!(Context, cnthctl) == offset_of!(Context, hcr) + 16);
+    assert!(offset_of!(Context, far) == offset_of!(Context, esr) + 8);
+    assert!(offset_of!(Context, hpfar) == offset_of!(Context, esr) + 16);
+    assert!(offset_of!(Context, fp) % 16 == 0);
+};

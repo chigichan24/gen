@@ -24,6 +24,8 @@ SECTIONS
     . = ALIGN(16);
     . += 0x40000; /* 256 KiB boot stack: deep JSON from agents recurses */
     __stack_top = .;
+    . += 0x4000; /* 16 KiB stack for the hypervisor at EL2 (src/hyp.rs) */
+    __hyp_stack_top = .;
 
     . = ALIGN(4096);
     __heap_start = .; /* 16 MiB kernel heap, see src/heap.rs */

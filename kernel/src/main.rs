@@ -28,6 +28,7 @@ mod gfx;
 mod gic;
 mod gpu;
 mod heap;
+mod hyp;
 mod input;
 mod irq;
 #[allow(dead_code)] // the hardware model in it is used only by the proofs
@@ -37,10 +38,13 @@ mod model;
 mod provider;
 mod rtc;
 mod shell;
+#[allow(dead_code)] // the hardware model in it is used only by the proofs
+mod stage2;
 mod store;
 mod timer;
 mod uart;
 mod virtio;
+mod vm;
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
@@ -56,7 +60,16 @@ _start:
     cbz     x1, 2f
 1:  wfe
     b       1b
-2:  mov     x1, #(1 << 20)      // CPACR_EL1.FPEN = 0b01: FP/SIMD for the kernel only,
+2:  mrs     x1, CurrentEL           // started at EL2: set up the hypervisor
+    cmp     x1, #(2 << 2)           // (hyp.rs), then continue at EL1
+    b.ne    5f
+    bl      hyp_boot
+    adr     x1, 5f
+    msr     elr_el2, x1
+    mov     x1, #0x3c5              // EL1h, interrupts masked
+    msr     spsr_el2, x1
+    eret
+5:  mov     x1, #(1 << 20)      // CPACR_EL1.FPEN = 0b01: FP/SIMD for the kernel only,
     msr     cpacr_el1, x1       // must equal isolation::CPACR_EL1 (checked in kmain)
     isb
     ldr     x1, =__stack_top
@@ -115,6 +128,11 @@ extern "C" fn kmain() -> ! {
     println!("gen: running Cell 'hello'");
     println!("gen: -> {}", cell::run(cells_builtin::hello(), &[]));
     isolation_self_test();
+    if hyp::available() {
+        hyp::init();
+        println!("gen: hypervisor at EL2, guest RAM {:#x}..{:#x}", isolation::GUEST_RAM_START, isolation::GUEST_RAM_END);
+        vm::self_test();
+    }
 
     device_functions::register_all(function::registry());
     provider::attach(function::registry());

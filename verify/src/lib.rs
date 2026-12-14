@@ -4,6 +4,9 @@
 #[path = "../../kernel/src/isolation.rs"]
 pub mod isolation;
 
+#[path = "../../kernel/src/stage2.rs"]
+pub mod stage2;
+
 #[cfg(test)]
 mod tests {
     use super::isolation::*;

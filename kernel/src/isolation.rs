@@ -23,6 +23,15 @@ pub const BLOCK_1G: u64 = 1024 * 1024 * 1024;
 /// Addresses at or above this are outside TTBR0's 39-bit range.
 pub const VA_LIMIT: u64 = 1 << 39;
 
+/// RAM above gen's own belongs to a guest of the hypervisor (`stage2.rs`):
+/// QEMU runs with `-m 384M` or more when there is one. gen maps it for
+/// itself only, to load a guest and read the buffers it hands over, never
+/// as executable and never for a Cell. Without the hypervisor nothing there
+/// is touched.
+pub const GUEST_RAM_START: u64 = RAM_START + RAM_SIZE;
+pub const GUEST_RAM_SIZE: u64 = 256 * 1024 * 1024;
+pub const GUEST_RAM_END: u64 = GUEST_RAM_START + GUEST_RAM_SIZE;
+
 /// The only memory a Cell can touch: the last 2 MiB of RAM.
 pub const USER_WINDOW: u64 = RAM_START + RAM_SIZE - BLOCK_2M;
 pub const USER_WINDOW_SIZE: u64 = BLOCK_2M;
@@ -51,13 +60,16 @@ pub const fn l1_ram_entry(l2_table_pa: u64) -> u64 {
 }
 
 /// Level 2 entry `index`: one 2 MiB block of RAM. Only the user window is
-/// open to EL0, and the kernel may not execute it; the rest is the kernel's
-/// and a Cell may not execute it.
+/// open to EL0, and the kernel may not execute it; guest RAM is the
+/// kernel's data, never executable; the rest is the kernel's and a Cell may
+/// not execute it.
 pub const fn l2_ram_entry(index: u64) -> u64 {
     let addr = RAM_START + index * BLOCK_2M;
     let normal = VALID_BLOCK | ATTR_NORMAL | INNER_SHAREABLE | ACCESSED;
     if addr == USER_WINDOW {
         addr | normal | AP_EL0_RW | PXN
+    } else if addr >= GUEST_RAM_START {
+        addr | normal | AP_EL1_ONLY | PXN | UXN
     } else {
         addr | normal | AP_EL1_ONLY | UXN
     }
@@ -71,7 +83,7 @@ pub fn build_tables(l1: &mut [u64; 512], l2: &mut [u64; 512], l2_table_pa: u64) 
     l1[0] = l1_device_entry();
     l1[1] = l1_ram_entry(l2_table_pa);
     let mut i = 0;
-    while i < RAM_SIZE / BLOCK_2M {
+    while i < (RAM_SIZE + GUEST_RAM_SIZE) / BLOCK_2M {
         l2[i as usize] = l2_ram_entry(i);
         i += 1;
     }
@@ -360,13 +372,30 @@ mod proofs {
         }
     }
 
-    /// Nothing outside device space and RAM is mapped for anyone.
+    /// Guest RAM is data to the kernel: readable and writable, never
+    /// executable, so nothing a guest writes runs with gen's privileges.
+    /// (Cells cannot reach it: `cell_reaches_only_the_user_window`.)
+    #[kani::proof]
+    fn guest_ram_is_kernel_data() {
+        let (l1, l2) = tables();
+        let va: u64 = kani::any();
+        kani::assume(va >= GUEST_RAM_START && va < GUEST_RAM_END);
+        kani::cover!(va == GUEST_RAM_START);
+        kani::cover!(va == GUEST_RAM_END - 1);
+        let write = kani::any::<bool>();
+        let access = if write { Access::Write } else { Access::Read };
+        assert!(walk(&l1, &l2, L2_PA, va, El::El1, access) == Walk::Allowed { pa: va, device: false });
+        assert!(walk(&l1, &l2, L2_PA, va, El::El1, Access::Execute) == Walk::Fault);
+        assert!(walk(&l1, &l2, L2_PA, va, El::El0, any_access()) == Walk::Fault);
+    }
+
+    /// Nothing outside device space, RAM and guest RAM is mapped for anyone.
     #[kani::proof]
     fn nothing_else_is_mapped() {
         let (l1, l2) = tables();
         let va: u64 = kani::any();
-        kani::assume(va >= RAM_START + RAM_SIZE);
-        kani::cover!(va == RAM_START + RAM_SIZE);
+        kani::assume(va >= GUEST_RAM_END);
+        kani::cover!(va == GUEST_RAM_END);
         let el = if kani::any() { El::El0 } else { El::El1 };
         assert!(walk(&l1, &l2, L2_PA, va, el, any_access()) == Walk::Fault);
     }

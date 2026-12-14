@@ -1,0 +1,391 @@
+//! A guest virtual machine: what gen does with the exits `hyp.rs` reports.
+//!
+//! gen is the guest's whole platform. The guest's RAM is the guest region
+//! (`stage2.rs`); every device it sees is emulated here, at EL1, by
+//! ordinary gen code: a PL011 UART for its console and PSCI for power. Any
+//! other access outside its RAM stops the guest. The guest never keeps the
+//! CPU: every physical interrupt (gen's timer tick included) exits to gen,
+//! and `run` returns when the guest's time budget is used up.
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::arch::asm;
+
+use crate::hyp::{self, sys, Context, Exit};
+use crate::stage2::{self, GUEST_IPA_BASE};
+
+/// The guest's view of its devices, as on QEMU `virt`.
+pub const UART_IPA: u64 = 0x0900_0000;
+const PAGE: u64 = 0x1000;
+
+/// The VMID the one guest runs with (gen itself is VMID 0).
+const VMID: u64 = 1;
+
+#[repr(C, align(4096))]
+struct Tables {
+    l1: [u64; 512],
+    l2: [u64; 512],
+}
+
+/// Why a guest stopped running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// PSCI SYSTEM_OFF or CPU_OFF.
+    PowerOff,
+    /// PSCI SYSTEM_RESET.
+    Reset,
+    /// It did something gen does not allow or does not emulate; it cannot
+    /// run again.
+    Fault(String),
+    /// Its time budget ran out. It can run again.
+    OutOfTime,
+}
+
+pub struct Vm {
+    ctx: Box<Context>,
+    _tables: Box<Tables>,
+    stopped: Option<Stop>,
+    line: Vec<u8>,
+    /// Every console line the guest wrote, oldest first.
+    pub console: Vec<String>,
+    /// Print console lines as they come, prefixed with this.
+    pub echo: Option<&'static str>,
+}
+
+impl Vm {
+    /// A guest that starts at `entry` (an IPA in its RAM) at EL1, MMU off,
+    /// interrupts masked, with `x0` in x0 (Linux: the device tree's IPA).
+    pub fn new(entry: u64, x0: u64) -> Vm {
+        assert!(hyp::available());
+        let mut tables = Box::new(Tables { l1: [0; 512], l2: [0; 512] });
+        let l2_pa = &raw const tables.l2 as u64; // gen's memory is identity mapped
+        stage2::build(&mut tables.l1, &mut tables.l2, l2_pa);
+        // The walker reads the tables from memory, not from gen's cache.
+        clean_to_poc(&raw const *tables as u64, core::mem::size_of::<Tables>() as u64);
+        let vttbr = (&raw const tables.l1 as u64) | (VMID << 48);
+        hyp::flush(vttbr);
+
+        let mut ctx = Box::new(Context::zeroed());
+        ctx.pc = entry;
+        ctx.pstate = 0x3c5; // EL1h, DAIF masked
+        ctx.x[0] = x0;
+        ctx.sys[sys::SCTLR] = 0x30d0_0800; // RES1 bits, MMU and caches off
+        ctx.hcr = hyp::GUEST_HCR;
+        ctx.vttbr = vttbr;
+        ctx.cnthctl = hyp::GUEST_CNTHCTL;
+        Vm { ctx, _tables: tables, stopped: None, line: Vec::new(), console: Vec::new(), echo: None }
+    }
+
+    /// Copy `bytes` into the guest's RAM at `ipa`.
+    pub fn load(&mut self, ipa: u64, bytes: &[u8]) {
+        let pa = stage2::translate(ipa, bytes.len() as u64).expect("load outside guest RAM");
+        // SAFETY: `translate` checked the range is guest RAM, which gen maps
+        // for itself as data and uses for nothing else.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), pa as *mut u8, bytes.len()) };
+        // The guest starts with its MMU and caches off: it must see the
+        // bytes in memory, and fetch them as instructions.
+        clean_to_poc(pa, bytes.len() as u64);
+        // SAFETY: cache maintenance only.
+        unsafe { asm!("ic iallu", "dsb ish", "isb") };
+    }
+
+    /// Run the guest for at most `ticks` of gen's timer. Returns why it
+    /// stopped; `Stop::OutOfTime` means it may run again.
+    pub fn run(&mut self, ticks: u64) -> Stop {
+        if let Some(stop) = &self.stopped {
+            return stop.clone();
+        }
+        let start = crate::timer::ticks();
+        loop {
+            if crate::timer::ticks() - start >= ticks {
+                return Stop::OutOfTime;
+            }
+            let exit = hyp::run(&mut self.ctx);
+            // A physical interrupt is still pending here, and gen takes it
+            // now that it runs with interrupts unmasked again.
+            let stop = match exit {
+                Exit::Irq | Exit::Fiq => None,
+                Exit::SError => Some(Stop::Fault(String::from("SError"))),
+                Exit::Sync => self.on_trap(),
+            };
+            if let Some(stop) = stop {
+                if !matches!(stop, Stop::OutOfTime) {
+                    self.flush_line();
+                    self.stopped = Some(stop.clone());
+                }
+                return stop;
+            }
+        }
+    }
+
+    fn reg(&self, n: u64) -> u64 {
+        if n == 31 { 0 } else { self.ctx.x[n as usize] }
+    }
+
+    fn set_reg(&mut self, n: u64, value: u64) {
+        if n != 31 {
+            self.ctx.x[n as usize] = value;
+        }
+    }
+
+    fn on_trap(&mut self) -> Option<Stop> {
+        let esr = self.ctx.esr;
+        let class = (esr >> 26) & 0x3f;
+        match class {
+            0x01 => {
+                // WFI or WFE: nothing to wait for that gen does not already
+                // wake up for; give the CPU back to gen until its next
+                // interrupt.
+                self.ctx.pc += 4;
+                if esr & 1 == 0 {
+                    // SAFETY: sleeps until the next interrupt.
+                    unsafe { asm!("wfi") };
+                }
+                None
+            }
+            0x16 => self.psci(), // HVC: the return address is already next
+            0x17 => {
+                self.ctx.pc += 4; // SMC: the return address is the SMC
+                self.psci()
+            }
+            0x18 => {
+                // A system register gen keeps for itself (the EL1 physical
+                // timer): reads as zero, writes are ignored.
+                let rt = (esr >> 5) & 0x1f;
+                if esr & 1 == 1 {
+                    self.set_reg(rt, 0);
+                }
+                self.ctx.pc += 4;
+                None
+            }
+            0x24 => self.data_abort(esr),
+            _ => Some(Stop::Fault(format!(
+                "exception class {class:#x} at {:#x} (ESR {esr:#x}, FAR {:#x})",
+                self.ctx.pc, self.ctx.far
+            ))),
+        }
+    }
+
+    fn data_abort(&mut self, esr: u64) -> Option<Stop> {
+        let ipa = ((self.ctx.hpfar >> 4) << 12) | (self.ctx.far & 0xfff);
+        let isv = esr & (1 << 24) != 0;
+        let write = esr & (1 << 6) != 0;
+        if !(UART_IPA..UART_IPA + PAGE).contains(&ipa) {
+            return Some(Stop::Fault(format!(
+                "{} {ipa:#x}, which is neither its RAM nor a device, at {:#x}",
+                if write { "wrote" } else { "read" },
+                self.ctx.pc
+            )));
+        }
+        if !isv {
+            return Some(Stop::Fault(format!("an MMIO access gen cannot decode at {:#x}", self.ctx.pc)));
+        }
+        let size = 1u64 << ((esr >> 22) & 0b11);
+        let rt = (esr >> 16) & 0x1f;
+        if write {
+            let value = self.reg(rt) & mask(size);
+            self.uart_write(ipa - UART_IPA, value);
+        } else {
+            let value = self.uart_read(ipa - UART_IPA) & mask(size);
+            self.set_reg(rt, value);
+        }
+        self.ctx.pc += 4;
+        None
+    }
+
+    /// PSCI 1.0 for one CPU, called with SMC Calling Convention: function
+    /// id in x0, result in x0.
+    fn psci(&mut self) -> Option<Stop> {
+        const NOT_SUPPORTED: u64 = -1i64 as u64;
+        let function = self.ctx.x[0] as u32;
+        let (result, stop) = match function {
+            0x8400_0000 => (0x1_0000, None),                // PSCI_VERSION: 1.0
+            0x8400_0002 => (0, Some(Stop::PowerOff)),       // CPU_OFF
+            0x8400_0006 => (2, None),                       // MIGRATE_INFO_TYPE: no trusted OS
+            0x8400_0008 => (0, Some(Stop::PowerOff)),       // SYSTEM_OFF
+            0x8400_0009 => (0, Some(Stop::Reset)),          // SYSTEM_RESET
+            0x8400_0004 | 0xc400_0004 => (0, None),         // AFFINITY_INFO: on
+            0x8400_000a => {
+                // PSCI_FEATURES
+                let known = matches!(
+                    self.ctx.x[1] as u32,
+                    0x8400_0000 | 0x8400_0002 | 0x8400_0006 | 0x8400_0008 | 0x8400_0009 | 0x8400_0004 | 0xc400_0004 | 0x8400_000a
+                );
+                (if known { 0 } else { NOT_SUPPORTED }, None)
+            }
+            _ => (NOT_SUPPORTED, None),
+        };
+        self.ctx.x[0] = result;
+        stop
+    }
+
+    fn uart_read(&self, offset: u64) -> u64 {
+        match offset {
+            0x018 => 0x90, // FR: transmit FIFO empty, receive FIFO empty
+            // Peripheral and PrimeCell ids of a PL011, which Linux checks.
+            0xfe0 => 0x11,
+            0xfe4 => 0x10,
+            0xfe8 => 0x14,
+            0xfec => 0x00,
+            0xff0 => 0x0d,
+            0xff4 => 0xf0,
+            0xff8 => 0x05,
+            0xffc => 0xb1,
+            _ => 0,
+        }
+    }
+
+    fn uart_write(&mut self, offset: u64, value: u64) {
+        if offset != 0 {
+            return; // control registers: nothing to configure
+        }
+        match value as u8 {
+            b'\n' => self.flush_line(),
+            b'\r' => {}
+            byte => {
+                if self.line.len() < 4096 {
+                    self.line.push(byte);
+                }
+            }
+        }
+    }
+
+    fn flush_line(&mut self) {
+        if self.line.is_empty() {
+            return;
+        }
+        let line = String::from_utf8_lossy(&self.line).into_owned();
+        self.line.clear();
+        if let Some(prefix) = self.echo {
+            crate::println!("{prefix}{line}");
+        }
+        self.console.push(line);
+    }
+}
+
+fn mask(size: u64) -> u64 {
+    if size >= 8 { u64::MAX } else { (1 << (size * 8)) - 1 }
+}
+
+/// Write `[addr, addr + len)` back from the data cache to memory.
+fn clean_to_poc(addr: u64, len: u64) {
+    let mut line = addr & !63;
+    while line < addr + len {
+        // SAFETY: cache maintenance on memory gen maps.
+        unsafe { asm!("dc cvac, {}", in(reg) line) };
+        line += 64;
+    }
+    // SAFETY: a barrier.
+    unsafe { asm!("dsb ish") };
+}
+
+// ------------------------------------------------------------- self-test
+
+macro_rules! guest_bytes {
+    ($start:ident, $end:ident) => {{
+        unsafe extern "C" {
+            static $start: u8;
+            static $end: u8;
+        }
+        // SAFETY: both labels are in the same section, start before end.
+        unsafe {
+            let start = &raw const $start;
+            let len = (&raw const $end).offset_from(start) as usize;
+            core::slice::from_raw_parts(start, len)
+        }
+    }};
+}
+
+// Tiny guests that check the hypervisor does what docs/hypervisor.md says.
+// They run at EL1 in their own VM, from the start of their RAM.
+core::arch::global_asm!(
+    r#"
+.section .rodata.guests, "a"
+.balign 4
+
+// Prints over its UART, asks PSCI for its version, prints it, powers off.
+.global guest_hello_start, guest_hello_end
+guest_hello_start:
+    movz    x1, #0x0900, lsl #16        // UART data register
+    adr     x2, 1f
+0:  ldrb    w3, [x2], #1
+    cbz     w3, 2f
+    str     w3, [x1]
+    b       0b
+2:  movz    x0, #0x8400, lsl #16        // PSCI_VERSION
+    hvc     #0
+    lsr     x0, x0, #16                 // major version, one digit
+    add     w0, w0, #'0'
+    str     w0, [x1]
+    mov     w0, #'\n'
+    str     w0, [x1]
+    movz    x0, #0x8400, lsl #16        // SYSTEM_OFF
+    movk    x0, #0x0008
+    hvc     #0
+    b       .
+1:  .asciz  "hello from a guest at EL1, PSCI major version "
+.balign 4
+guest_hello_end:
+
+// Reads the first byte past its RAM. Stage 2 has nothing there.
+.global guest_escape_start, guest_escape_end
+guest_escape_start:
+    movz    x1, #0x5000, lsl #16        // 0x4000_0000 + 256 MiB
+    ldr     x0, [x1]
+    b       .
+.balign 4
+guest_escape_end:
+
+// Reads gen's interrupt controller. gen does not give it one.
+.global guest_gic_start, guest_gic_end
+guest_gic_start:
+    movz    x1, #0x0800, lsl #16
+    ldr     w0, [x1]
+    b       .
+.balign 4
+guest_gic_end:
+
+// Never stops on its own.
+.global guest_spin_start, guest_spin_end
+guest_spin_start:
+    b       .
+.balign 4
+guest_spin_end:
+"#
+);
+
+/// Run the guests above and check each one ends the documented way. Any
+/// surprise panics, which fails every CI job that boots with the
+/// hypervisor.
+pub fn self_test() {
+    let hello = run_test("hello", guest_bytes!(guest_hello_start, guest_hello_end));
+    assert_eq!(hello.0, Stop::PowerOff, "hypervisor self-test: hello");
+    assert_eq!(hello.1, ["hello from a guest at EL1, PSCI major version 1"], "hypervisor self-test: hello output");
+
+    let escape = run_test("escape", guest_bytes!(guest_escape_start, guest_escape_end));
+    assert!(
+        matches!(&escape.0, Stop::Fault(why) if why.starts_with("read 0x50000000,")),
+        "hypervisor self-test: escape: {:?}",
+        escape.0
+    );
+    let gic = run_test("gic", guest_bytes!(guest_gic_start, guest_gic_end));
+    assert!(
+        matches!(&gic.0, Stop::Fault(why) if why.starts_with("read 0x8000000,")),
+        "hypervisor self-test: gic: {:?}",
+        gic.0
+    );
+    let spin = run_test("spin", guest_bytes!(guest_spin_start, guest_spin_end));
+    assert_eq!(spin.0, Stop::OutOfTime, "hypervisor self-test: spin");
+}
+
+fn run_test(name: &str, code: &[u8]) -> (Stop, Vec<String>) {
+    crate::println!("gen: running guest '{name}'");
+    let mut vm = Vm::new(GUEST_IPA_BASE, 0);
+    vm.echo = Some("guest: ");
+    vm.load(GUEST_IPA_BASE, code);
+    let stop = vm.run(3);
+    crate::println!("gen: -> {stop:?}");
+    (stop, vm.console)
+}
