@@ -68,6 +68,16 @@ pub mod timer {
     }
 }
 
+/// The browser has no external provider (docs/providers.md), so no
+/// Function is ever external here.
+pub mod provider {
+    use crate::function::Error;
+    use alloc::string::String;
+    pub fn call(_package: &str, _id: &str, _args: &str) -> Result<String, Error> {
+        Err(Error::NotFound)
+    }
+}
+
 pub mod rtc {
     use alloc::string::String;
     pub fn iso8601() -> String {
@@ -206,6 +216,10 @@ pub extern "C" fn gen_inspect() -> usize {
                 "id": f.id, "kind": "proved-cell", "instructions": f.instructions, "uses": f.uses,
                 "lastUsed": f.last_used, "params": params, "bytes": code.len(),
                 "code": code.iter().map(|b| alloc::format!("{b:02x}")).collect::<String>(),
+            }),
+            function::Implementation::External { package } => json!({
+                "id": f.id, "kind": "external", "instructions": f.instructions, "uses": f.uses,
+                "package": package,
             }),
         })
         .collect();

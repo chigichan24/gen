@@ -264,6 +264,10 @@ fn call(id_ptr: u64, id_len: u64, args_ptr: u64, args_len: u64, out_ptr: u64, ou
             crate::println!("gen: {id} failed: {why}");
             ERR_BAD_ARGUMENT
         }
+        Err(function::Error::App { code, message }) => {
+            crate::println!("gen: {id} failed in its app ({code}): {message}");
+            ERR_BAD_ARGUMENT
+        }
     }
 }
 
