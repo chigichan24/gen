@@ -141,6 +141,8 @@ def main():
                     help="raw disk image for the Store (created if missing)")
     ap.add_argument("--gic", choices=["2", "3"], default="2",
                     help="interrupt controller version (QEMU virt gic-version)")
+    ap.add_argument("--el2", action="store_true",
+                    help="start the kernel at EL2, as a phone's bootloader does on pKVM devices")
     ap.add_argument("--provider",
                     help="external provider: 'stub', or the Unix socket a provider listens on")
     args = ap.parse_args()
@@ -162,8 +164,10 @@ def main():
 
         threading.Thread(target=accept, daemon=True).start()
     cmd = [
-        "qemu-system-aarch64", "-machine", f"virt,gic-version={args.gic}",
-        "-cpu", "cortex-a72", "-m", "128M", "-semihosting", "-display", "none",
+        "qemu-system-aarch64",
+        "-machine", f"virt,gic-version={args.gic}" + (",virtualization=on" if args.el2 else ""),
+        # At EL2 gen also keeps guest RAM past its own (docs/hypervisor.md).
+        "-cpu", "cortex-a72", "-m", "384M" if args.el2 else "128M", "-semihosting", "-display", "none",
         "-serial", "stdio" if args.interactive else "pipe:" + os.path.join(tmp, "serial"),
         "-monitor", "none",
         "-global", "virtio-mmio.force-legacy=false",

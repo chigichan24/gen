@@ -20,8 +20,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # name -> (extra tools/qemu.py arguments, lines the serial log must contain)
 CONFIGS = {
-    "gicv2": (["--gic", "2"], ["interrupt controller GICv2"]),
-    "gicv3": (["--gic", "3"], ["interrupt controller GICv3"]),
+    # QEMU's default, what every other test uses.
+    "gicv2": (["--gic", "2"], ["running at EL1", "interrupt controller GICv2"]),
+    # Snapdragon phones (Pixel 4): GICv3, entered at EL1 (EL2 is the vendor's).
+    "gicv3": (["--gic", "3"], ["running at EL1", "interrupt controller GICv3"]),
+    # Tensor phones (Pixel 6 and later): GICv3, entered at EL2.
+    "gicv3-el2": (["--gic", "3", "--el2"], ["hypervisor at EL2", "interrupt controller GICv3"]),
+    "gicv2-el2": (["--gic", "2", "--el2"], ["hypervisor at EL2", "interrupt controller GICv2"]),
 }
 ALWAYS = [
     "gen: timer ticked 3 times",
