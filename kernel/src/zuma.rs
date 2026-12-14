@@ -288,6 +288,7 @@ impl Spi {
     /// Check the port works, trying the oscillator and then the PLL as the
     /// clock source (Linux uses the PLL, at 40 MHz).
     pub fn selftest(&self) -> bool {
+        self.probe_master();
         println!(
             "cmu: top hsi0_peri mux {:#x} div {:#x} gate {:#x}, hsi0 option {:#x}",
             r32(0x2604_1098),
@@ -332,6 +333,90 @@ impl Spi {
         wait_for(100, || r32(CMU_USI2_MUX) & CMU_BUSY == 0);
         println!("zuma: usi2 mux {:#x} div {:#x}", r32(CMU_USI2_MUX), r32(CMU_USI2_DIV));
         self.loopback_ok()
+    }
+}
+
+impl Spi {
+    /// CH_CFG bit 4 (slave) reads back 1 whatever is written. Dump the
+    /// registers around it and try the other reset orders and the
+    /// controller's own clock enable, logging bit 4 after each.
+    fn probe_master(&self) {
+        let ch = || r32(CH_CFG);
+        let try_zero = || {
+            w32(CH_CFG, 0);
+            r32(CH_CFG)
+        };
+        let mut line = [0u32; 8];
+        for (i, v) in line.iter_mut().enumerate() {
+            // 0x1C is RX_DATA: reading it pops the FIFO, so skip it.
+            *v = if i == 7 { 0 } else { r32(SPI + i * 4) };
+        }
+        println!("spi: regs 00-18 {:x?}", &line[..7]);
+        println!(
+            "spi: 20 {:#x} 24 {:#x} 28 {:#x} 2c {:#x} c0 {:#x} c4 {:#x} c8 {:#x} cc {:#x}",
+            r32(SPI + 0x20),
+            r32(SPI + 0x24),
+            r32(SPI + 0x28),
+            r32(SPI + 0x2C),
+            r32(SPI + 0xC0),
+            r32(USI_CON),
+            r32(USI_OPTION),
+            r32(SPI + 0xCC)
+        );
+        // sysreg_hsi0: print the non-zero words near the USI mode register.
+        for base in [0x1102_0000usize, 0x1102_1000] {
+            let mut n = 0;
+            for off in (0..0x100).step_by(4) {
+                let v = r32(base + off);
+                if v != 0 && n < 12 {
+                    crate::print!("{:x}={v:#x} ", base + off);
+                    n += 1;
+                }
+            }
+            println!("(sysreg {base:#x}: {n} shown)");
+        }
+        println!("spi: mode {:#x} ch {:#x} zero->{:#x}", r32(SYSREG_USI2_MODE), ch(), try_zero());
+
+        // Order B: SPI mode first, then pulse the USI reset.
+        rmw(SYSREG_USI2_MODE, 0x7, USI_MODE_SPI);
+        w32(USI_CON, 1);
+        delay_us(10);
+        w32(USI_CON, 0);
+        delay_us(10);
+        println!("spi: spi-then-reset mode {:#x} con {:#x} zero->{:#x}", r32(SYSREG_USI2_MODE), r32(USI_CON), try_zero());
+
+        // Reset held: does bit 4 follow while the USI is in reset?
+        w32(USI_CON, 1);
+        delay_us(10);
+        let in_reset = try_zero();
+        w32(USI_CON, 0);
+        delay_us(10);
+        println!("spi: in reset zero->{in_reset:#x}, after {:#x}", try_zero());
+
+        // Controller software reset with bit 4 cleared.
+        w32(CH_CFG, SW_RST);
+        delay_us(10);
+        w32(CH_CFG, 0);
+        println!("spi: sw_rst zero->{:#x}", r32(CH_CFG));
+
+        // The old internal clock enable (CLK_CFG ENCLK, bit 8) at 0x04.
+        let clk_cfg = r32(SPI + 0x04);
+        w32(SPI + 0x04, clk_cfg | (1 << 8) | 1);
+        println!("spi: clk_cfg {clk_cfg:#x} -> {:#x}, zero->{:#x}", r32(SPI + 0x04), try_zero());
+        let ok = self.loopback_ok();
+        TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
+        w32(SPI + 0x04, clk_cfg);
+        println!("spi: loopback with enclk {}", ok);
+
+        // HSI0 CMU automatic clock gating (CONTROLLER_OPTION bits 28/29)
+        // off, so the manual gates are what counts. Nothing else in gen
+        // uses HSI0 (it is USB's block).
+        let option = r32(CMU_HSI0 + 0x800);
+        w32(CMU_HSI0 + 0x800, option & !(0x3 << 28));
+        println!("cmu: hsi0 option {option:#x} -> {:#x}", r32(CMU_HSI0 + 0x800));
+        let ok = self.loopback_ok();
+        TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
+        println!("spi: loopback without auto gating {}", ok);
     }
 }
 
