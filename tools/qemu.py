@@ -34,7 +34,6 @@ import tempfile
 import threading
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import model_bridge  # noqa: E402
 import provider_stub  # noqa: E402
 
@@ -147,6 +146,8 @@ def main():
                     help="start the kernel at EL2, as a phone's bootloader does on pKVM devices")
     ap.add_argument("--guest",
                     help="a guest bundle for gen's hypervisor (implies --el2; built in gen-AppFunctions)")
+    ap.add_argument("--guest-gib", type=int, default=0, metavar="N",
+                    help="give the guest N GiB more RAM (1-4; QEMU gets 1 GiB + N GiB)")
     ap.add_argument("--provider",
                     help="external provider: 'stub', or the Unix socket a provider listens on")
     args = ap.parse_args()
@@ -155,6 +156,22 @@ def main():
     if args.provider and not args.model:
         ap.error("--provider needs --model: the provider link is the second console")
 
+    # gen's GiB (kernel and the first 256 MiB of guest RAM), then whole GiBs
+    # for the guest (kernel/src/isolation.rs: GUEST_HIGH_START).
+    if args.guest_gib:
+        args.el2 = True
+        memory = f"{1 + args.guest_gib}G"
+        # gen learns how much RAM there is from the device tree, which QEMU
+        # passes to an Image, not to an ELF.
+        with open(args.kernel, "rb") as f:
+            kernel = f.read()
+        if kernel[:4] == b"\x7fELF":
+            from image import raw_image  # noqa: PLC0415
+            args.kernel = os.path.join(tempfile.mkdtemp(), "Image")
+            with open(args.kernel, "wb") as f:
+                f.write(raw_image(kernel))
+    else:
+        memory = "384M" if args.el2 else "128M"
     tmp = tempfile.mkdtemp()
     sock = os.path.join(tmp, "qmp.sock")
     model_sock = os.path.join(tmp, "model.sock")
@@ -173,7 +190,7 @@ def main():
         "qemu-system-aarch64",
         "-machine", f"virt,gic-version={args.gic}" + (",virtualization=on" if args.el2 else ""),
         # At EL2 gen also keeps guest RAM past its own (docs/hypervisor.md).
-        "-cpu", "cortex-a72", "-m", "384M" if args.el2 else "128M", "-semihosting", "-display", "none",
+        "-cpu", "cortex-a72", "-m", memory, "-semihosting", "-display", "none",
         "-serial", "stdio" if args.interactive else "pipe:" + os.path.join(tmp, "serial"),
         "-monitor", "none",
         "-global", "virtio-mmio.force-legacy=false",

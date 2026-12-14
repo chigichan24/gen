@@ -14,7 +14,7 @@
 //! is the model of how the MMU reads these tables (stage 2, 4 KiB granule,
 //! 39-bit IPA, starting at level 1, as `hyp_boot` sets VTCR_EL2).
 
-use crate::isolation::{BLOCK_2M, GUEST_RAM_SIZE, GUEST_RAM_START};
+use crate::isolation::{BLOCK_1G, BLOCK_2M, GUEST_HIGH_GIBS_MAX, GUEST_HIGH_START, GUEST_RAM_SIZE, GUEST_RAM_START};
 #[cfg(kani)]
 use crate::isolation::GUEST_RAM_END;
 
@@ -23,6 +23,12 @@ pub const GUEST_IPA_BASE: u64 = 0x4000_0000;
 pub const GUEST_IPA_END: u64 = GUEST_IPA_BASE + GUEST_RAM_SIZE;
 /// IPAs at or above this are outside VTCR_EL2.T0SZ = 25.
 pub const IPA_LIMIT: u64 = 1 << 39;
+/// Where the guest's high RAM (`isolation::GUEST_HIGH_START`, whole GiBs)
+/// appears to it, if gen found any: the next GiB boundary after the first
+/// 256 MiB, so each GiB is one level 1 block.
+pub const GUEST_HIGH_IPA: u64 = 0x8000_0000;
+const _: () = assert!(GUEST_HIGH_IPA >= GUEST_IPA_END && GUEST_HIGH_IPA % BLOCK_1G == 0);
+const _: () = assert!(GUEST_HIGH_IPA + GUEST_HIGH_GIBS_MAX * BLOCK_1G <= IPA_LIMIT);
 
 // Stage-2 descriptor bits (ARM DDI 0487, D8.3).
 pub const VALID_BLOCK: u64 = 0b01;
@@ -67,6 +73,11 @@ pub const fn ram_block(index: u64) -> u64 {
     (GUEST_RAM_START + index * BLOCK_2M) | VALID_BLOCK | MEMATTR_NORMAL_WB | S2AP_RW | INNER_SHAREABLE | ACCESSED
 }
 
+/// One GiB of high guest RAM, as one level 1 block.
+pub const fn high_block(gib: u64) -> u64 {
+    (GUEST_HIGH_START + gib * BLOCK_1G) | VALID_BLOCK | MEMATTR_NORMAL_WB | S2AP_RW | INNER_SHAREABLE | ACCESSED
+}
+
 /// One 4 KiB page of the GIC virtual CPU interface: device memory, never
 /// executable.
 pub const fn gicv_page(index: u64) -> u64 {
@@ -74,8 +85,9 @@ pub const fn gicv_page(index: u64) -> u64 {
 }
 
 /// Fill the guest's tables, which live at physical address `base`.
-/// `gicv` maps the GIC virtual CPU interface (GICv2 only).
-pub fn build(t: &mut Tables, base: u64, gicv: bool) {
+/// `gicv` maps the GIC virtual CPU interface (GICv2 only); `gibs` GiBs of
+/// high guest RAM are mapped (at most `GUEST_HIGH_GIBS_MAX`).
+pub fn build(t: &mut Tables, base: u64, gicv: bool, gibs: u64) {
     let (l2_pa, l2_dev_pa, l3_dev_pa) = table_pas(base);
     t.l1 = [0; 512];
     t.l2 = [0; 512];
@@ -86,6 +98,11 @@ pub fn build(t: &mut Tables, base: u64, gicv: bool) {
     while i < GUEST_RAM_SIZE / BLOCK_2M {
         t.l2[i as usize] = ram_block(i);
         i += 1;
+    }
+    let mut k = 0;
+    while k < gibs && k < GUEST_HIGH_GIBS_MAX {
+        t.l1[((GUEST_HIGH_IPA >> 30) + k) as usize] = high_block(k);
+        k += 1;
     }
     if gicv {
         t.l1[(GICC_IPA >> 30) as usize] = l2_dev_pa | VALID_TABLE;
@@ -98,17 +115,28 @@ pub fn build(t: &mut Tables, base: u64, gicv: bool) {
     }
 }
 
-/// Turn a guest IPA in its RAM into gen's physical address for it, or
-/// `None`. gen uses this to read what a guest hands it (a buffer, a
-/// virtqueue); `walk` below agrees with it (`translate_matches_walk`).
-pub const fn translate(ipa: u64, len: u64) -> Option<u64> {
-    if ipa < GUEST_IPA_BASE || len > GUEST_IPA_END - GUEST_IPA_BASE {
+/// Turn a guest IPA range in its RAM into gen's physical address for it,
+/// or `None`, for a guest with `gibs` GiBs of high RAM. gen uses this to
+/// read what a guest hands it (a buffer, a virtqueue); `walk` below agrees
+/// with it (`translate_matches_walk`). A range must lie in one of the two
+/// parts of guest RAM, which are not next to each other.
+pub const fn translate(gibs: u64, ipa: u64, len: u64) -> Option<u64> {
+    let gibs = if gibs < GUEST_HIGH_GIBS_MAX { gibs } else { GUEST_HIGH_GIBS_MAX };
+    if let Some(offset) = offset_in(GUEST_IPA_BASE, GUEST_RAM_SIZE, ipa, len) {
+        return Some(GUEST_RAM_START + offset);
+    }
+    if let Some(offset) = offset_in(GUEST_HIGH_IPA, gibs * BLOCK_1G, ipa, len) {
+        return Some(GUEST_HIGH_START + offset);
+    }
+    None
+}
+
+/// `ipa - start` if `[ipa, ipa + len)` lies in `[start, start + size)`.
+const fn offset_in(start: u64, size: u64, ipa: u64, len: u64) -> Option<u64> {
+    if ipa < start || len > size || ipa - start > size - len {
         return None;
     }
-    if ipa - GUEST_IPA_BASE > GUEST_IPA_END - GUEST_IPA_BASE - len {
-        return None;
-    }
-    Some(ipa - GUEST_IPA_BASE + GUEST_RAM_START)
+    Some(ipa - start)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -172,13 +200,25 @@ pub fn walk(t: &Tables, base: u64, ipa: u64) -> Walk {
 #[cfg(kani)]
 mod proofs {
     use super::*;
-    use crate::isolation::{RAM_START, USER_WINDOW};
+    use crate::isolation::{in_guest_high, RAM_START, USER_WINDOW};
 
     const BASE: u64 = 0x4020_0000;
 
-    fn tables(gicv: bool) -> Tables {
+    /// Any number of high GiBs gen may have found (more than the maximum
+    /// included: `build` must cap it).
+    fn any_gibs() -> u64 {
+        let gibs: u64 = kani::any();
+        kani::assume(gibs <= GUEST_HIGH_GIBS_MAX + 1);
+        gibs
+    }
+
+    fn capped(gibs: u64) -> u64 {
+        if gibs < GUEST_HIGH_GIBS_MAX { gibs } else { GUEST_HIGH_GIBS_MAX }
+    }
+
+    fn tables(gicv: bool, gibs: u64) -> Tables {
         let mut t = Tables { l1: [0; 512], l2: [0; 512], l2_dev: [0; 512], l3_dev: [0; 512] };
-        build(&mut t, BASE, gicv);
+        build(&mut t, BASE, gicv, gibs);
         t
     }
 
@@ -186,14 +226,19 @@ mod proofs {
         pa >= GICV_PA && pa < GICV_PA + GICV_SIZE
     }
 
-    /// Whatever IPA a guest uses, it reaches only the guest region of RAM,
-    /// or (with GICv2) the GIC virtual CPU interface as device memory it
-    /// cannot execute: never gen's kernel, a Cell's window, another device,
-    /// or anything else.
+    fn in_high_ipa(ipa: u64, gibs: u64) -> bool {
+        ipa >= GUEST_HIGH_IPA && ipa - GUEST_HIGH_IPA < capped(gibs) * BLOCK_1G
+    }
+
+    /// Whatever IPA a guest uses, it reaches only its own RAM (the guest
+    /// region, and the high GiBs gen found), or (with GICv2) the GIC
+    /// virtual CPU interface as device memory it cannot execute: never
+    /// gen's kernel, a Cell's window, another device, or anything else.
     #[kani::proof]
     fn guest_reaches_only_its_ram() {
         let gicv: bool = kani::any();
-        let t = tables(gicv);
+        let gibs = any_gibs();
+        let t = tables(gicv, gibs);
         let ipa: u64 = kani::any();
         match walk(&t, BASE, ipa) {
             Walk::Allowed { pa, execute, device } => {
@@ -202,10 +247,14 @@ mod proofs {
                     assert!(gicv);
                     assert!(device && !execute);
                     assert!(pa == ipa - GICC_IPA + GICV_PA);
+                } else if pa >= GUEST_RAM_START && pa < GUEST_RAM_END {
+                    kani::cover!(true);
+                    assert!(pa == ipa - GUEST_IPA_BASE + GUEST_RAM_START);
+                    assert!(!device);
                 } else {
                     kani::cover!(true);
-                    assert!(pa >= GUEST_RAM_START && pa < GUEST_RAM_END);
-                    assert!(pa == ipa - GUEST_IPA_BASE + GUEST_RAM_START);
+                    assert!(in_guest_high(pa, capped(gibs)));
+                    assert!(pa == ipa - GUEST_HIGH_IPA + GUEST_HIGH_START);
                     assert!(!device);
                 }
                 assert!(!(pa >= RAM_START && pa < GUEST_RAM_START)); // gen's RAM
@@ -221,18 +270,26 @@ mod proofs {
     #[kani::proof]
     fn guest_ram_is_exactly_mapped() {
         let gicv: bool = kani::any();
-        let t = tables(gicv);
+        let gibs = any_gibs();
+        let t = tables(gicv, gibs);
         let ipa: u64 = kani::any();
         let ram = ipa >= GUEST_IPA_BASE && ipa < GUEST_IPA_END;
+        let high = in_high_ipa(ipa, gibs);
         let gicc = ipa >= GICC_IPA && ipa < GICC_IPA + GICV_SIZE;
         kani::cover!(ipa == GUEST_IPA_BASE);
         kani::cover!(ipa == GUEST_IPA_END - 1);
         kani::cover!(ipa == GUEST_IPA_END);
         kani::cover!(gicc && gicv);
         kani::cover!(ipa == GICC_IPA + GICV_SIZE);
+        kani::cover!(gibs == 0 && ipa == GUEST_HIGH_IPA);
+        kani::cover!(gibs == 1 && ipa == GUEST_HIGH_IPA + BLOCK_1G - 1);
+        kani::cover!(gibs == 1 && ipa == GUEST_HIGH_IPA + BLOCK_1G);
+        kani::cover!(gibs > GUEST_HIGH_GIBS_MAX && ipa == GUEST_HIGH_IPA + GUEST_HIGH_GIBS_MAX * BLOCK_1G);
         let w = walk(&t, BASE, ipa);
         if ram {
             assert!(w == Walk::Allowed { pa: ipa - GUEST_IPA_BASE + GUEST_RAM_START, execute: true, device: false });
+        } else if high {
+            assert!(w == Walk::Allowed { pa: ipa - GUEST_HIGH_IPA + GUEST_HIGH_START, execute: true, device: false });
         } else if gicc && gicv {
             assert!(w == Walk::Allowed { pa: ipa - GICC_IPA + GICV_PA, execute: false, device: true });
         } else {
@@ -241,16 +298,25 @@ mod proofs {
     }
 
     /// `translate`, which gen uses to read guest buffers, accepts exactly
-    /// the ranges that lie in guest RAM and agrees with the MMU.
+    /// the ranges that lie in one part of guest RAM and agrees with the
+    /// MMU at both ends.
     #[kani::proof]
     fn translate_matches_walk() {
-        let t = tables(true);
+        let gibs = any_gibs();
+        let t = tables(true, gibs);
         let ipa: u64 = kani::any();
         let len: u64 = kani::any();
-        let inside = len >= 1 && ipa >= GUEST_IPA_BASE && (ipa as u128) + (len as u128) <= GUEST_IPA_END as u128;
-        kani::cover!(inside);
+        let end = (ipa as u128) + (len as u128);
+        let in_low = ipa >= GUEST_IPA_BASE && end <= GUEST_IPA_END as u128;
+        let high_end = GUEST_HIGH_IPA as u128 + (capped(gibs) * BLOCK_1G) as u128;
+        let in_high = ipa >= GUEST_HIGH_IPA && end <= high_end;
+        let inside = len >= 1 && (in_low || in_high);
+        kani::cover!(inside && in_low);
+        kani::cover!(inside && in_high);
         kani::cover!(!inside && len >= 1);
-        match translate(ipa, len) {
+        // A range from the end of the first part into the high part.
+        kani::cover!(gibs >= 1 && ipa == GUEST_IPA_END - 1 && len == GUEST_HIGH_IPA - GUEST_IPA_END + 2);
+        match translate(gibs, ipa, len) {
             Some(pa) => {
                 assert!(len == 0 || inside);
                 if len >= 1 {

@@ -7,6 +7,8 @@
 //! | 0x0000_0000..0x4000_0000  | 1 GiB    | devices (MMIO)   | kernel only, no execute |
 //! | 0x4000_0000..0x47e0_0000  | 126 MiB  | RAM: kernel      | kernel only             |
 //! | 0x47e0_0000..0x4800_0000  | 2 MiB    | RAM: user window | EL0 and kernel, kernel cannot execute |
+//! | 0x4800_0000..0x5800_0000  | 256 MiB  | RAM: guest       | kernel data, hypervisor boots only |
+//! | 0x8000_0000.. N GiB       | 0-4 GiB  | RAM: guest, high | kernel data, the GiBs `check_memory` found |
 //!
 //! Everything else is unmapped, so a stray access faults instead of
 //! silently touching memory. Cells run in the user window. The entries are
@@ -22,8 +24,11 @@ struct Table([u64; 512]);
 
 static mut LEVEL1: Table = Table([0; 512]);
 static mut LEVEL2_RAM: Table = Table([0; 512]);
+static mut GUEST_GIBS: u64 = 0;
 
-pub fn init() {
+/// Map gen's memory, and `guest_gibs` GiBs of high guest RAM
+/// (`isolation::GUEST_HIGH_START`) that the board has.
+pub fn init(guest_gibs: u64) {
     // SAFETY: runs once on the boot core before anything else uses the
     // tables, and the MMU is still off.
     unsafe {
@@ -31,7 +36,9 @@ pub fn init() {
         let l2 = &mut *(&raw mut LEVEL2_RAM);
         // The entries come from `isolation`, where Kani proves what they
         // allow (docs/verification.md).
-        build_tables(&mut l1.0, &mut l2.0, &raw const LEVEL2_RAM as u64);
+        let guest_gibs = guest_gibs.min(crate::isolation::GUEST_HIGH_GIBS_MAX);
+        *(&raw mut GUEST_GIBS) = guest_gibs;
+        build_tables(&mut l1.0, &mut l2.0, &raw const LEVEL2_RAM as u64, guest_gibs);
 
         let mair: u64 = 0x04 | (0xff << 8); // 0: Device-nGnRE, 1: Normal write-back
         let tcr: u64 = 25            // T0SZ: 39-bit addresses
@@ -61,6 +68,12 @@ pub fn init() {
             tmp = out(reg) _,
         );
     }
+}
+
+/// How many GiBs of high guest RAM `init` mapped.
+pub fn guest_gibs() -> u64 {
+    // SAFETY: written once by `init`, before anything reads it.
+    unsafe { *(&raw const GUEST_GIBS) }
 }
 
 /// Ask the MMU how it would translate `va` for a kernel read.

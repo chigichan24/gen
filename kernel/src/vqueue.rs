@@ -2,14 +2,14 @@
 //! section 2.7), for the devices gen emulates for a guest.
 //!
 //! Everything here comes from the guest and is untrusted: each guest
-//! address goes through `stage2::translate`, which answers only for guest
+//! address goes through `vm::guest_pa` (`stage2::translate`), which answers only for guest
 //! RAM (Kani-checked), and a descriptor chain is never followed further
 //! than the queue is long. A malformed queue makes a function return
 //! `None`; the device then marks itself broken instead of reaching gen.
 
 use alloc::vec::Vec;
 
-use crate::stage2;
+use crate::vm::guest_pa;
 
 pub const DESC_NEXT: u16 = 1;
 pub const DESC_WRITE: u16 = 2;
@@ -38,15 +38,15 @@ pub struct Buffer {
 }
 
 pub fn read_guest(ipa: u64, buf: &mut [u8]) -> Option<()> {
-    let pa = stage2::translate(ipa, buf.len() as u64)?;
-    // SAFETY: `translate` answered, so the range is guest RAM, mapped as
+    let pa = guest_pa(ipa, buf.len() as u64)?;
+    // SAFETY: `guest_pa` answered, so the range is guest RAM, mapped as
     // data for gen.
     unsafe { core::ptr::copy_nonoverlapping(pa as *const u8, buf.as_mut_ptr(), buf.len()) };
     Some(())
 }
 
 pub fn write_guest(ipa: u64, buf: &[u8]) -> Option<()> {
-    let pa = stage2::translate(ipa, buf.len() as u64)?;
+    let pa = guest_pa(ipa, buf.len() as u64)?;
     // SAFETY: as for `read_guest`.
     unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), pa as *mut u8, buf.len()) };
     Some(())

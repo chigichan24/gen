@@ -82,7 +82,7 @@ impl Vm {
         let base = &raw const *tables as u64; // gen's memory is identity mapped
         let v2 = crate::gic::version() == 2;
         let v3 = crate::gic::version() == 3 && hyp::gic3_ok();
-        stage2::build(&mut tables, base, v2);
+        stage2::build(&mut tables, base, v2, crate::mmu::guest_gibs());
         // The walker reads the tables from memory, not from gen's cache.
         clean_to_poc(base, core::mem::size_of::<stage2::Tables>() as u64);
         let vttbr = base | (VMID << 48);
@@ -117,7 +117,7 @@ impl Vm {
 
     /// Copy `bytes` into the guest's RAM at `ipa`.
     pub fn load(&mut self, ipa: u64, bytes: &[u8]) {
-        let pa = stage2::translate(ipa, bytes.len() as u64).expect("load outside guest RAM");
+        let pa = guest_pa(ipa, bytes.len() as u64).expect("load outside guest RAM");
         // SAFETY: `translate` checked the range is guest RAM, which gen maps
         // for itself as data and uses for nothing else.
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), pa as *mut u8, bytes.len()) };
@@ -130,7 +130,7 @@ impl Vm {
 
     /// Make `[ipa, ipa + len)` safe to execute after gen wrote it.
     pub fn sync_instructions(&mut self, ipa: u64, len: u64) {
-        let pa = stage2::translate(ipa, len).expect("outside guest RAM");
+        let pa = guest_pa(ipa, len).expect("outside guest RAM");
         clean_to_poc(pa, len);
         // SAFETY: cache maintenance only.
         unsafe { asm!("ic iallu", "dsb ish", "isb") };
@@ -400,6 +400,13 @@ impl Vm {
         }
         self.console.push(line);
     }
+}
+
+/// gen's physical address for a range of the guest's RAM, or `None` if the
+/// range is not all guest RAM (`stage2::translate`, proved to agree with
+/// the guest's stage 2).
+pub fn guest_pa(ipa: u64, len: u64) -> Option<u64> {
+    stage2::translate(crate::mmu::guest_gibs(), ipa, len)
 }
 
 /// The virtual counter, which a guest sees too (CNTVOFF_EL2 is 0).

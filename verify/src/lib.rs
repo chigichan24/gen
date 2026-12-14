@@ -13,7 +13,7 @@ mod tests {
 
     fn tables() -> ([u64; 512], [u64; 512]) {
         let (mut l1, mut l2) = ([0; 512], [0; 512]);
-        build_tables(&mut l1, &mut l2, RAM_START + 0x10_0000);
+        build_tables(&mut l1, &mut l2, RAM_START + 0x10_0000, 2);
         (l1, l2)
     }
 
@@ -26,6 +26,11 @@ mod tests {
         assert_eq!(w(0x0900_0000, El::El0, Access::Read), Walk::Fault); // UART
         assert_eq!(w(0x0900_0000, El::El1, Access::Write), Walk::Allowed { pa: 0x0900_0000, device: true });
         assert_eq!(w(USER_WINDOW, El::El1, Access::Execute), Walk::Fault);
+        let high = GUEST_HIGH_START + BLOCK_1G + 5;
+        assert_eq!(w(high, El::El1, Access::Write), Walk::Allowed { pa: high, device: false });
+        assert_eq!(w(high, El::El1, Access::Execute), Walk::Fault);
+        assert_eq!(w(high, El::El0, Access::Read), Walk::Fault);
+        assert_eq!(w(GUEST_HIGH_START + 2 * BLOCK_1G, El::El1, Access::Read), Walk::Fault);
         assert!(!user_range_ok(u64::MAX, 2));
         assert!(user_range_ok(USER_WINDOW_END - 1, 1));
         assert!(!user_range_ok(USER_WINDOW_END - 1, 2));

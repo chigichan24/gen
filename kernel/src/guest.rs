@@ -58,7 +58,7 @@ fn read_u64(bytes: &[u8], at: usize) -> u64 {
 
 /// A slice of guest RAM, if `[ipa, ipa + len)` is all guest RAM.
 fn guest_slice(ipa: u64, len: u64) -> Option<&'static mut [u8]> {
-    let pa = stage2::translate(ipa, len)?;
+    let pa = crate::vm::guest_pa(ipa, len)?;
     // SAFETY: `translate` checked the range is guest RAM, which gen maps
     // for itself as data and uses for nothing else.
     Some(unsafe { core::slice::from_raw_parts_mut(pa as *mut u8, len as usize) })
@@ -127,8 +127,8 @@ pub fn boot(bundle: &Bundle) -> Result<Vm, String> {
 }
 
 fn copy_within_guest(from: u64, to: u64, len: u64) {
-    let src = stage2::translate(from, len).expect("checked by the caller");
-    let dst = stage2::translate(to, len).expect("checked by the caller");
+    let src = crate::vm::guest_pa(from, len).expect("checked by the caller");
+    let dst = crate::vm::guest_pa(to, len).expect("checked by the caller");
     // SAFETY: both ranges are guest RAM; `copy` allows overlap.
     unsafe { core::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
 }
@@ -163,7 +163,12 @@ pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>, gic3: bool) -> Vec
 
     dt.begin("memory@40000000");
     dt.str("device_type", "memory");
-    dt.u64s("reg", &[GUEST_IPA_BASE, GUEST_RAM_SIZE]);
+    let high = crate::mmu::guest_gibs() * crate::isolation::BLOCK_1G;
+    if high > 0 {
+        dt.u64s("reg", &[GUEST_IPA_BASE, GUEST_RAM_SIZE, stage2::GUEST_HIGH_IPA, high]);
+    } else {
+        dt.u64s("reg", &[GUEST_IPA_BASE, GUEST_RAM_SIZE]);
+    }
     dt.end();
 
     dt.begin("cpus");

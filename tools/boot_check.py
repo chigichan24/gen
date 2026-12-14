@@ -64,6 +64,12 @@ DEVICE_TREES = {
                              "kernel memory 0x40000000..0x48000000 is not RAM", True),
     "image-no-guest-ram": (["-m", "128M", "-machine", "virtualization=on"], None,
                            "guest memory 0x48000000..0x58000000 is not RAM", True),
+    # Guest RAM beyond 256 MiB: whole free GiBs after gen's (isolation.rs).
+    "image-guest-gibs": (["-m", "3G", "-machine", "virtualization=on"], None,
+                         "and 2 GiB more at 0x80000000", False),
+    "image-guest-gibs-reserved": (["-m", "3G", "-machine", "virtualization=on"],
+                                  ("", RESERVED % (0xc0000000, 0xc0000000)),
+                                  "and 1 GiB more at 0x80000000", False),
     "image-reserved-inside": (["-m", "128M"], ("", RESERVED % (0x47000000, 0x47000000)),
                               "overlaps reserved 0x47000000..0x47100000", True),
     "image-memreserve-inside": (["-m", "128M"], ("/memreserve/ 0x40100000 0x1000;", ""),

@@ -50,7 +50,7 @@ anything, and Kani still reports success. Every harness therefore has
 `kani::cover!` conditions for the cases it is about (the first and last byte
 of the window, a granted call that is invoked, an `svc` and a non-`svc`
 trap, ...), and `tools/kani_check.py` fails unless every one of them is
-reachable. 13 harnesses, 20 cover conditions, all reached.
+reachable. 17 harnesses, 43 cover conditions, all reached (on each board).
 
 **Checked on the hardware, at every boot.** Kani proves the rules; the boot
 self-test (`isolation_self_test` in `main.rs`) checks that the CPU, as the

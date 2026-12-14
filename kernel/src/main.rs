@@ -163,9 +163,9 @@ relocate:
 extern "C" fn kmain(device_tree: usize) -> ! {
     println!("gen: hello from the kernel");
     println!("gen: running at EL{} on {}", current_el(), board::NAME);
-    if device_tree != 0 {
-        check_memory(device_tree);
-    }
+    // Without a device tree (QEMU booting gen's ELF) gen does not know
+    // what RAM there is, so it uses only the memory it always needs.
+    let guest_gibs = if device_tree != 0 { check_memory(device_tree) } else { 0 };
     // On a phone, show progress on screen until the shell draws (the
     // screen log works before the MMU is on).
     if board::FRAMEBUFFER.is_some() {
@@ -173,7 +173,7 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     }
 
     exceptions::init();
-    mmu::init();
+    mmu::init(guest_gibs);
     println!(
         "gen: MMU on, user window {:#x} ({} KiB)",
         mmu::USER_WINDOW,
@@ -223,6 +223,13 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     if hyp::available() && tick_physical {
         hyp::init();
         println!("gen: hypervisor at EL2, guest RAM {:#x}..{:#x}", isolation::GUEST_RAM_START, isolation::GUEST_RAM_END);
+        if mmu::guest_gibs() > 0 {
+            println!(
+                "gen: and {} GiB more at {:#x}",
+                mmu::guest_gibs(),
+                isolation::GUEST_HIGH_START
+            );
+        }
         vm::self_test();
         gic::enable(vm::TIMER_IRQ);
         boot_guest();
@@ -321,7 +328,11 @@ fn boot_guest() {
 /// gen is about to use is RAM and holds nothing reserved (firmware, the
 /// display's buffer, TrustZone). On a phone, writing there can hang or
 /// reset the device, so a mismatch stops the boot with a clear message.
-fn check_memory(device_tree: usize) {
+///
+/// Returns how many GiBs of high guest RAM (`isolation::GUEST_HIGH_START`)
+/// the board has free for the hypervisor: whole GiBs of RAM with nothing
+/// reserved, counted from the first, up to `GUEST_HIGH_GIBS_MAX`.
+fn check_memory(device_tree: usize) -> u64 {
     use fdt_read::{CheckError, Range};
     // SAFETY: the bootloader passes a device tree here; its header is read
     // first and only `total_size` bytes after it.
@@ -358,6 +369,15 @@ fn check_memory(device_tree: usize) {
         memory.ram.len,
         memory.reserved.len
     );
+    let mut gibs = 0;
+    while hyp::available() && gibs < isolation::GUEST_HIGH_GIBS_MAX {
+        let gib = Range { start: isolation::GUEST_HIGH_START + gibs * isolation::BLOCK_1G, size: isolation::BLOCK_1G };
+        if fdt_read::check(&memory, gib).is_err() {
+            break;
+        }
+        gibs += 1;
+    }
+    gibs
 }
 
 /// Run Cells that break the rules and check that each one is stopped the
