@@ -19,3 +19,15 @@ pub struct GicRegions {
     /// GICv3 redistributors, one 128 KiB frame per core in core order.
     pub redistributors: usize,
 }
+
+/// Which EL1 timer gen ticks with.
+#[allow(dead_code)] // each board uses one variant
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Timer {
+    /// The EL1 physical timer (CNTP_*). QEMU `virt`, and any machine where
+    /// gen owns EL2 or EL2 lets EL1 use it.
+    Physical { irq: u32 },
+    /// The virtual timer (CNTV_*). Where a vendor hypervisor owns EL2 (all
+    /// production Snapdragon phones), EL1 may not touch the physical timer.
+    Virtual { irq: u32 },
+}

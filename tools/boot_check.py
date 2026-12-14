@@ -18,6 +18,10 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+KERNEL = "kernel/target/aarch64-unknown-none/debug/gen-kernel"
+VTIMER_DIR = "kernel/target/virtual-timer"
+VTIMER_KERNEL = VTIMER_DIR + "/aarch64-unknown-none/debug/gen-kernel"
+
 # name -> (extra tools/qemu.py arguments, lines the serial log must contain)
 CONFIGS = {
     # QEMU's default, what every other test uses.
@@ -27,6 +31,9 @@ CONFIGS = {
     # Tensor phones (Pixel 6 and later): GICv3, entered at EL2.
     "gicv3-el2": (["--gic", "3", "--el2"], ["hypervisor at EL2", "interrupt controller GICv3"]),
     "gicv2-el2": (["--gic", "2", "--el2"], ["hypervisor at EL2", "interrupt controller GICv2"]),
+    # Snapdragon phones again, ticking with the virtual timer as they must.
+    "gicv3-vtimer": (["--gic", "3", "--kernel", VTIMER_KERNEL],
+                     ["running at EL1", "interrupt controller GICv3", "timer: virtual"]),
 }
 ALWAYS = [
     "gen: timer ticked 3 times",
@@ -58,6 +65,8 @@ def main():
     args = ap.parse_args()
     if not args.no_build:
         subprocess.run(["cargo", "build", "--manifest-path", "kernel/Cargo.toml"], cwd=ROOT, check=True)
+        subprocess.run(["cargo", "build", "--manifest-path", "kernel/Cargo.toml", "--features",
+                        "virtual-timer", "--target-dir", VTIMER_DIR], cwd=ROOT, check=True)
     results = [check(n, *c) for n, c in CONFIGS.items() if not args.only or n == args.only]
     sys.exit(0 if all(results) else 1)
 

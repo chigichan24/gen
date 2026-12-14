@@ -33,6 +33,8 @@ serde_json = { version = "1", default-features = false, features = ["alloc"] }
 [features]
 # Boot into the conformance harness instead of the shell (tools/conformance.py).
 conformance = []
+# Tick with the virtual timer on QEMU, as on Snapdragon phones (tools/boot_check.py).
+virtual-timer = []
 
 [lints.rust]
 # Kani harnesses in src/isolation.rs; see verify/.

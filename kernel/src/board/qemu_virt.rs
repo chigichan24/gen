@@ -20,6 +20,14 @@ pub const GIC: GicRegions = GicRegions {
     redistributors: 0x080a_0000,
 };
 
+/// EL1 physical timer, PPI 14. The `virtual-timer` feature uses the virtual
+/// timer (PPI 11) instead, so tools/boot_check.py can test the path that
+/// Snapdragon phones take.
+#[cfg(not(feature = "virtual-timer"))]
+pub const TIMER: super::Timer = super::Timer::Physical { irq: 30 };
+#[cfg(feature = "virtual-timer")]
+pub const TIMER: super::Timer = super::Timer::Virtual { irq: 27 };
+
 /// virtio-mmio transports: `count` slots of `stride` bytes from `base`.
 pub const VIRTIO_MMIO_BASE: usize = 0x0a00_0000;
 pub const VIRTIO_MMIO_STRIDE: usize = 0x200;

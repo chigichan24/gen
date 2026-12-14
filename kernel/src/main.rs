@@ -116,9 +116,13 @@ extern "C" fn kmain() -> ! {
         unsafe { asm!("wfi") };
     }
     println!(
-        "gen: timer ticked {} times at {} Hz",
+        "gen: timer ticked {} times at {} Hz (timer: {})",
         timer::ticks(),
-        timer::TICK_HZ
+        timer::TICK_HZ,
+        match board::TIMER {
+            board::Timer::Physical { .. } => "physical",
+            board::Timer::Virtual { .. } => "virtual",
+        }
     );
     let mut functions = alloc::vec::Vec::new();
     functions.push(alloc::string::String::from("clock#now"));
