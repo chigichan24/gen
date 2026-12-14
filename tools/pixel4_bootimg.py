@@ -25,15 +25,16 @@ import sys
 import bootimg
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TARGET = os.path.join(ROOT, "kernel/target/pixel4")
 
 
-def build_kernel(debug):
+def build_kernel(debug, board="pixel4"):
+    """Build gen for `board` and return the path of its raw Image."""
+    target = os.path.join(ROOT, "kernel/target", board)
     profile = [] if debug else ["--release"]
     subprocess.run(["cargo", "build", "--manifest-path", os.path.join(ROOT, "kernel/Cargo.toml"),
-                    "--features", "board-pixel4", "--target-dir", TARGET, *profile], check=True)
-    elf = os.path.join(TARGET, "aarch64-unknown-none", "debug" if debug else "release", "gen-kernel")
-    image = os.path.join(TARGET, "Image")
+                    "--features", f"board-{board}", "--target-dir", target, *profile], check=True)
+    elf = os.path.join(target, "aarch64-unknown-none", "debug" if debug else "release", "gen-kernel")
+    image = os.path.join(target, "Image")
     subprocess.run([sys.executable, os.path.join(ROOT, "tools/image.py"), elf, image], check=True)
     return image
 
