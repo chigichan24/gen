@@ -173,8 +173,9 @@ impl Spi {
         for g in CMU_USI2_GATES {
             println!("zuma: gate {g:#x} = {:#x}", r32(g));
         }
-        // USI2 from the oscillator (24.576 MHz), undivided: independent of
-        // any PLL. The port divides by 4: SCLK 6.1 MHz (the IC takes 10).
+        // USI2 from the oscillator (24.576 or 26 MHz: sources differ),
+        // undivided, independent of any PLL. The port divides by 4: SCLK
+        // about 6 MHz (the IC takes 10).
         rmw(CMU_USI2_MUX, 1, 1);
         wait_for(100, || r32(CMU_USI2_MUX) & CMU_BUSY == 0);
         rmw(CMU_USI2_DIV, 0xf, 0);
@@ -231,6 +232,10 @@ impl Spi {
     /// Clock `buf` out and replace it with what came in, chip select held
     /// low for the whole buffer. False on a timeout.
     pub fn transfer(&self, buf: &mut [u8]) -> bool {
+        self.transfer_mode(buf, 0)
+    }
+
+    fn transfer_mode(&self, buf: &mut [u8], mode_extra: u32) -> bool {
         let mut ok = true;
         w32(CS_REG, 0);
         for chunk in buf.chunks_mut(FIFO) {
@@ -238,12 +243,22 @@ impl Spi {
             let n = chunk.len();
             w32(PACKET_CNT, 0);
             w32(PACKET_CNT, (1 << 16) | n as u32);
-            w32(MODE_CFG, 0x3ff << 19);
+            w32(MODE_CFG, (0x3ff << 19) | mode_extra);
             for &b in chunk.iter() {
                 w32(TX_DATA, b as u32);
             }
             rmw(CH_CFG, 0x1f, TXCH_ON | RXCH_ON);
             if !wait_for(10_000, || rx_level() >= n) {
+                if !TIMEOUT_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                    println!(
+                        "spi: timeout, {n} bytes: status {:#x} ch {:#x} mode {:#x} cnt {:#x} cs {:#x}",
+                        r32(STATUS),
+                        r32(CH_CFG),
+                        r32(MODE_CFG),
+                        r32(PACKET_CNT),
+                        r32(CS_REG)
+                    );
+                }
                 ok = false;
                 break;
             }
@@ -255,6 +270,48 @@ impl Spi {
         w32(CS_REG, 1);
         ok
     }
+}
+
+static TIMEOUT_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+impl Spi {
+    /// Send a pattern with the controller's own loopback: proves it is
+    /// clocked, without the touch IC.
+    fn loopback_ok(&self) -> bool {
+        let sent = [0x5a, 0xa5, 0x0f, 0xf0, 0x12, 0x34];
+        let mut buf = sent;
+        let done = self.transfer_mode(&mut buf, 1 << 3);
+        println!("spi: loopback {} -> {:02x?}", if done { "done" } else { "timed out" }, buf);
+        done && buf == sent
+    }
+
+    /// Check the port works, trying the oscillator and then the PLL as the
+    /// clock source (Linux uses the PLL, at 40 MHz).
+    pub fn selftest(&self) -> bool {
+        if self.loopback_ok() {
+            return true;
+        }
+        TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
+        println!("spi: trying the PLL clock (400 MHz / 10)");
+        rmw(CMU_USI2_DIV, 0xf, 9);
+        wait_for(100, || r32(CMU_USI2_DIV) & CMU_BUSY == 0);
+        rmw(CMU_USI2_MUX, 1, 0);
+        wait_for(100, || r32(CMU_USI2_MUX) & CMU_BUSY == 0);
+        println!("zuma: usi2 mux {:#x} div {:#x}", r32(CMU_USI2_MUX), r32(CMU_USI2_DIV));
+        self.loopback_ok()
+    }
+}
+
+/// Raw pin states for the bring-up log.
+pub fn log_touch_pins(when: &str) {
+    println!(
+        "pins {when}: irq func {:#x} lvl {}, reset func {:#x} lvl {} dat {:#x}",
+        TOUCH_IRQ.function(),
+        TOUCH_IRQ.level() as u8,
+        TOUCH_RESET.function(),
+        TOUCH_RESET.level() as u8,
+        r32(TOUCH_RESET.bank + 4)
+    );
 }
 
 // --- ACPM: the power-management firmware's mailbox --------------------------
@@ -449,6 +506,7 @@ pub fn touch_power_on() -> bool {
     println!("pmic: LDO25M {:?} LDO4M {:?}", pmic.read(LDO25M), pmic.read(LDO4M));
     touch_reset(true);
     delay_us(4000);
+    log_touch_pins("after reset");
     true
 }
 

@@ -26,6 +26,8 @@ impl Touch {
         println!("touch: starting");
         progress();
         let spi = Spi::init()?;
+        let spi_ok = spi.selftest();
+        println!("spi: self test {}", if spi_ok { "ok" } else { "FAILED" });
         progress();
         if !zuma::touch_power_on() {
             return None;
@@ -33,8 +35,10 @@ impl Touch {
         progress();
         let mut touch = Touch { spi, info: IcInfo::default(), taps: Taps::default(), buf: vec![] };
         let confirmed = (0..3).any(|_| {
-            touch.write(proto::DEV_CONFIRM, &[0xAA; 8]);
-            let ok = touch.read(proto::DEV_CONFIRM, 8).is_some_and(|d| d == [0xAA; 8]);
+            let wrote = touch.write(proto::DEV_CONFIRM, &[0xAA; 8]);
+            let back = touch.read(proto::DEV_CONFIRM, 8);
+            println!("touch: confirm write {wrote}, read {back:02x?}");
+            let ok = back.is_some_and(|d| d == [0xAA; 8]);
             if !ok {
                 zuma::delay_us(5000);
             }
@@ -43,6 +47,9 @@ impl Touch {
         println!("touch: bus check {}", if confirmed { "ok" } else { "failed" });
         progress();
         zuma::delay_us(100_000);
+        zuma::log_touch_pins("after 100 ms");
+        let raw = touch.read(proto::FW_VERSION, proto::FW_VERSION_LEN);
+        println!("touch: version raw {raw:02x?}");
         if let Some(v) = touch.read(proto::FW_VERSION, proto::FW_VERSION_LEN) {
             let text = |r: &[u8]| alloc::string::String::from_utf8_lossy(r).into_owned();
             println!(
@@ -53,7 +60,9 @@ impl Touch {
             );
         }
         let info = (0..3).find_map(|_| {
-            let len = touch.read(proto::IC_INFO, 2).map(|d| u16::from_le_bytes([d[0], d[1]]) as usize)?;
+            let head = touch.read(proto::IC_INFO, 2);
+            println!("touch: ic info head {head:02x?}");
+            let len = head.map(|d| u16::from_le_bytes([d[0], d[1]]) as usize)?;
             println!("touch: ic info {len} bytes");
             if !(32..=proto::IC_INFO_MAX).contains(&len) {
                 zuma::delay_us(5000);
