@@ -33,6 +33,10 @@ mod gfx;
 mod guest;
 mod gic;
 mod gpu;
+#[cfg(feature = "board-pixel8")]
+mod goodix;
+#[cfg_attr(not(feature = "board-pixel8"), allow(dead_code))]
+mod goodix_proto;
 mod heap;
 mod hyp;
 mod input;
@@ -60,6 +64,8 @@ mod vqueue;
 mod vgic;
 mod virtio;
 mod vm;
+#[cfg(feature = "board-pixel8")]
+mod zuma;
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
@@ -263,6 +269,8 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     }
     let gpu = gpu::Gpu::init(generator::SCREEN_WIDTH, generator::SCREEN_HEIGHT);
     let input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
+    #[cfg(feature = "board-pixel8")]
+    zuma::hold_log(120);
     println!(
         "gen: display {}, touch {}",
         if gpu.is_some() { "ready" } else { "missing" },

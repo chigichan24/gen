@@ -12,6 +12,109 @@ extern crate alloc;
 #[path = "../../kernel/src/permission.rs"]
 pub mod permission;
 
+#[path = "../../kernel/src/goodix_proto.rs"]
+pub mod goodix_proto;
+
+#[cfg(test)]
+mod goodix_tests {
+    use super::goodix_proto::*;
+
+    fn with_checksum(mut body: Vec<u8>) -> Vec<u8> {
+        let sum = body.iter().fold(0u16, |s, &b| s.wrapping_add(b as u16));
+        body.extend_from_slice(&sum.to_le_bytes());
+        body
+    }
+
+    #[test]
+    fn frames() {
+        assert_eq!(write_frame(0x10000, &[0xAA, 0xBB]), [0xF0, 0, 1, 0, 0, 0xAA, 0xBB]);
+        assert_eq!(read_frame(0x10070, 2), [0xF1, 0, 1, 0, 0x70, 0xFF, 0xFF, 0xFF, 0, 0]);
+    }
+
+    #[test]
+    fn checksums() {
+        assert!(checksum_ok(&with_checksum(vec![1, 2, 3])));
+        assert!(!checksum_ok(&[1, 2, 3, 7, 0]));
+        assert!(!checksum_ok(&[0; 8]));
+        assert!(!checksum_ok(&[0xFF; 8]));
+    }
+
+    /// An IC info block laid out as Google's convert_ic_info reads it.
+    fn ic_info(rates: usize) -> Vec<u8> {
+        let mut d = vec![0u8; 2 + 16 + 10 + 4];
+        for n in [rates, 2, 1, 1, 0] {
+            d.push(n as u8);
+            d.extend(core::iter::repeat_n(0x11, 2 * n));
+        }
+        let mut misc = vec![0u8; 122];
+        misc[0..4].copy_from_slice(&0x10174u32.to_le_bytes());
+        misc[44..48].copy_from_slice(&0x10308u32.to_le_bytes());
+        misc[50..52].copy_from_slice(&8u16.to_le_bytes());
+        misc[110..114].copy_from_slice(&0x10170u32.to_le_bytes());
+        d.extend(misc);
+        let mut other = vec![0u8; 20];
+        other[16..18].copy_from_slice(&1079u16.to_le_bytes());
+        other[18..20].copy_from_slice(&2399u16.to_le_bytes());
+        d.extend(other);
+        let len = (d.len() + 2) as u16;
+        d[0..2].copy_from_slice(&len.to_le_bytes());
+        with_checksum(d)
+    }
+
+    #[test]
+    fn ic_info_walks_the_variable_lists() {
+        for rates in [0, 3, 8] {
+            let info = parse_ic_info(&ic_info(rates)).expect("parses");
+            assert_eq!(info.cmd_addr, 0x10174);
+            assert_eq!(info.touch_data_addr, 0x10308);
+            assert_eq!(info.point_struct_len, 8);
+            assert_eq!(info.esd_addr, 0x10170);
+            assert_eq!((info.screen_max_x, info.screen_max_y), (1079, 2399));
+        }
+        let mut bad = ic_info(2);
+        bad[40] ^= 1;
+        assert_eq!(parse_ic_info(&bad), None);
+        assert_eq!(parse_ic_info(&ic_info(9)), None);
+    }
+
+    fn event(kind: u8, points: &[(u8, u16, u16)]) -> Vec<u8> {
+        let head = with_checksum(vec![kind, 1, points.len() as u8, 0, 0, 0]);
+        let mut body = Vec::new();
+        for &(id, x, y) in points {
+            body.push(id << 4);
+            body.push(0);
+            body.extend_from_slice(&x.to_le_bytes());
+            body.extend_from_slice(&y.to_le_bytes());
+            body.extend_from_slice(&[9, 0]);
+        }
+        let mut d = head;
+        if !points.is_empty() {
+            d.extend(with_checksum(body));
+        }
+        d.resize(8 + 8 * MAX_TOUCHES + 2, 0);
+        d
+    }
+
+    #[test]
+    fn events_become_taps() {
+        let mut taps = Taps::default();
+        let down = parse_event(&event(0x80, &[(0, 540, 1200), (1, 10, 20)]), 8);
+        assert!(matches!(down, Event::Touch { count: 2, points } if points[0] == (0, 540, 1200) && points[1] == (1, 10, 20)));
+        assert_eq!(taps.feed(&down), None);
+        let moved = parse_event(&event(0x80, &[(0, 541, 1210)]), 8);
+        assert_eq!(taps.feed(&moved), None);
+        let up = parse_event(&event(0x80, &[]), 8);
+        assert_eq!(up, Event::Touch { count: 0, points: [(0, 0, 0); MAX_TOUCHES] });
+        assert_eq!(taps.feed(&up), Some((541, 1210)));
+        assert_eq!(taps.feed(&up), None);
+        assert_eq!(parse_event(&[0; 90], 8), Event::None);
+        let mut corrupt = event(0x80, &[(0, 1, 2)]);
+        corrupt[10] ^= 0xff;
+        assert_eq!(parse_event(&corrupt, 8), Event::Other);
+        assert_eq!(parse_event(&event(0x40, &[]), 8), Event::Request(0));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::isolation::*;

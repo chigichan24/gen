@@ -1,0 +1,470 @@
+//! Google Tensor G3 ("zuma", Pixel 8) peripherals that gen drives itself:
+//! GPIO pins, the USI2 SPI port in the HSI0 block, the ACPM mailbox to the
+//! power-management firmware (which owns the S2MPG14 PMIC), and the keys.
+//!
+//! Register facts come from Google's Pixel 8 kernel sources and the
+//! phone's own device tree; notes/pixel8-findings.md (branch
+//! notes/pixel8-findings) lists each with its source. Everything here
+//! reads before it writes and logs what it found, because none of it can
+//! be checked off the phone.
+
+use core::arch::asm;
+
+use crate::println;
+
+fn r32(addr: usize) -> u32 {
+    // SAFETY: callers pass registers of the blocks named in this file,
+    // inside the device GiB the kernel maps.
+    unsafe { (addr as *const u32).read_volatile() }
+}
+
+fn w32(addr: usize, value: u32) {
+    // SAFETY: as for r32.
+    unsafe { (addr as *mut u32).write_volatile(value) };
+}
+
+fn rmw(addr: usize, mask: u32, value: u32) {
+    w32(addr, (r32(addr) & !mask) | (value & mask));
+}
+
+fn dsb() {
+    // SAFETY: a barrier only.
+    unsafe { asm!("dsb sy") };
+}
+
+fn counter() -> u64 {
+    let c: u64;
+    // SAFETY: the virtual counter is readable at EL1.
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) c) };
+    c
+}
+
+fn frequency() -> u64 {
+    let f: u64;
+    // SAFETY: no side effects.
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) f) };
+    f
+}
+
+pub fn delay_us(us: u64) {
+    let end = counter() + frequency() * us / 1_000_000;
+    while counter() < end {
+        core::hint::spin_loop();
+    }
+}
+
+/// Spin until `done` holds or `us` microseconds pass.
+fn wait_for(us: u64, mut done: impl FnMut() -> bool) -> bool {
+    let end = counter() + frequency() * us / 1_000_000;
+    loop {
+        if done() {
+            return true;
+        }
+        if counter() >= end {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+// --- GPIO ------------------------------------------------------------------
+
+/// One pin of an Exynos-style GPIO bank: CON (4 bits per pin) at +0, DAT
+/// (1 bit) at +4, PUD (4 bits) at +8.
+#[derive(Clone, Copy)]
+pub struct Pin {
+    pub bank: usize,
+    pub pin: u32,
+}
+
+impl Pin {
+    pub fn function(self) -> u32 {
+        (r32(self.bank) >> (4 * self.pin)) & 0xf
+    }
+    pub fn set_function(self, f: u32) {
+        rmw(self.bank, 0xf << (4 * self.pin), f << (4 * self.pin));
+    }
+    pub fn level(self) -> bool {
+        r32(self.bank + 4) & (1 << self.pin) != 0
+    }
+    pub fn set_level(self, high: bool) {
+        rmw(self.bank + 4, 1 << self.pin, (high as u32) << self.pin);
+    }
+}
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+pub const KEY_POWER: Pin = Pin { bank: 0x154D_0080, pin: 0 }; // gpa4-0
+pub const KEY_VOLUME_DOWN: Pin = Pin { bank: 0x154D_0080, pin: 1 }; // gpa4-1
+pub const KEY_VOLUME_UP: Pin = Pin { bank: 0x154D_00A0, pin: 2 }; // gpa6-2
+const TOUCH_IRQ: Pin = Pin { bank: 0x1506_0000, pin: 0 }; // gpn0-0
+const TOUCH_RESET: Pin = Pin { bank: 0x10C4_0040, pin: 2 }; // gpp21-2
+
+/// The keys are active low.
+pub fn pressed(key: Pin) -> bool {
+    !key.level()
+}
+
+// --- HSI0 block: power domain, clocks, USI2 ---------------------------------
+
+const PD_HSI0_STATUS: usize = 0x1546_2A84;
+const CMU_HSI0: usize = 0x1100_0000;
+const CMU_PERI_USER: usize = CMU_HSI0 + 0x680;
+const CMU_USI2_MUX: usize = CMU_HSI0 + 0x101C;
+const CMU_USI2_DIV: usize = CMU_HSI0 + 0x181C;
+const CMU_USI2_GATES: [usize; 4] = [CMU_HSI0 + 0x2120, CMU_HSI0 + 0x20FC, CMU_HSI0 + 0x2100, CMU_HSI0 + 0x20BC];
+const CMU_USI2_QCH: usize = CMU_HSI0 + 0x30CC;
+const CMU_BUSY: u32 = 1 << 16;
+const GATE_MANUAL: u32 = 1 << 20;
+const GATE_ON: u32 = 1 << 21;
+const SYSREG_USI2_MODE: usize = 0x1102_101C;
+const USI_MODE_SPI: u32 = 0x2;
+const USI_MODE_I2C: u32 = 0x4;
+
+const SPI: usize = 0x111D_0000;
+const CH_CFG: usize = SPI;
+const MODE_CFG: usize = SPI + 0x08;
+const CS_REG: usize = SPI + 0x0C;
+const INT_EN: usize = SPI + 0x10;
+const STATUS: usize = SPI + 0x14;
+const TX_DATA: usize = SPI + 0x18;
+const RX_DATA: usize = SPI + 0x1C;
+const PACKET_CNT: usize = SPI + 0x20;
+const PENDING_CLR: usize = SPI + 0x24;
+const SWAP_CFG: usize = SPI + 0x28;
+const FB_CLK_SEL: usize = SPI + 0x2C;
+const USI_CON: usize = SPI + 0xC4;
+const USI_OPTION: usize = SPI + 0xC8;
+const TXCH_ON: u32 = 1 << 0;
+const RXCH_ON: u32 = 1 << 1;
+const SW_RST: u32 = 1 << 5;
+const HS_EN: u32 = 1 << 6;
+const FIFO: usize = 64;
+
+fn tx_level() -> usize {
+    ((r32(STATUS) >> 6) & 0x7f) as usize
+}
+fn rx_level() -> usize {
+    ((r32(STATUS) >> 15) & 0x7f) as usize
+}
+
+/// The SPI port the touch controller sits on (USI2 of HSI0, "spi20").
+pub struct Spi(());
+
+impl Spi {
+    /// Power, clock and reset the port. None if its power domain is off
+    /// (turning it on needs the secure monitor; the bootloader leaves it on
+    /// for USB).
+    pub fn init() -> Option<Spi> {
+        let pd = r32(PD_HSI0_STATUS);
+        println!("zuma: pd_hsi0 status {pd:#x}");
+        if pd & 1 == 0 {
+            println!("zuma: HSI0 is powered off; no SPI");
+            return None;
+        }
+        println!(
+            "zuma: cmu peri_user {:#x} usi2 mux {:#x} div {:#x} qch {:#x}",
+            r32(CMU_PERI_USER),
+            r32(CMU_USI2_MUX),
+            r32(CMU_USI2_DIV),
+            r32(CMU_USI2_QCH)
+        );
+        for g in CMU_USI2_GATES {
+            println!("zuma: gate {g:#x} = {:#x}", r32(g));
+        }
+        // USI2 from the oscillator (24.576 MHz), undivided: independent of
+        // any PLL. The port divides by 4: SCLK 6.1 MHz (the IC takes 10).
+        rmw(CMU_USI2_MUX, 1, 1);
+        wait_for(100, || r32(CMU_USI2_MUX) & CMU_BUSY == 0);
+        rmw(CMU_USI2_DIV, 0xf, 0);
+        wait_for(100, || r32(CMU_USI2_DIV) & CMU_BUSY == 0);
+        for g in CMU_USI2_GATES {
+            rmw(g, GATE_MANUAL | GATE_ON, GATE_MANUAL | GATE_ON);
+        }
+        println!("zuma: usi2 mux {:#x} div {:#x}", r32(CMU_USI2_MUX), r32(CMU_USI2_DIV));
+
+        // USI: I2C mode while leaving reset keeps CS from glitching (as
+        // Linux does), then SPI mode.
+        println!("zuma: usi mode {:#x} con {:#x}", r32(SYSREG_USI2_MODE), r32(USI_CON));
+        rmw(SYSREG_USI2_MODE, 0x7, USI_MODE_I2C);
+        w32(USI_CON, 1);
+        delay_us(2);
+        w32(USI_CON, 0);
+        delay_us(2);
+        rmw(SYSREG_USI2_MODE, 0x7, USI_MODE_SPI);
+        w32(USI_OPTION, 0x2); // keep the clock requested
+        println!("zuma: usi mode {:#x} con {:#x}", r32(SYSREG_USI2_MODE), r32(USI_CON));
+
+        // s3c64xx_spi_hwinit, polled, mode 0, 8-bit words, manual CS.
+        w32(CS_REG, 1);
+        w32(INT_EN, 0);
+        w32(MODE_CFG, 0);
+        w32(PACKET_CNT, 0);
+        w32(PENDING_CLR, 0x1e);
+        w32(PENDING_CLR, 0);
+        w32(SWAP_CFG, 0);
+        w32(FB_CLK_SEL, 0);
+        w32(MODE_CFG, 0x3ff << 19);
+        w32(CH_CFG, 0);
+        let spi = Spi(());
+        spi.flush();
+        Some(spi)
+    }
+
+    fn flush(&self) {
+        rmw(CH_CFG, TXCH_ON | RXCH_ON, 0);
+        w32(PACKET_CNT, 0);
+        rmw(CH_CFG, SW_RST | HS_EN, SW_RST);
+        wait_for(1000, || tx_level() == 0);
+        wait_for(1000, || {
+            if rx_level() == 0 {
+                return true;
+            }
+            r32(RX_DATA);
+            false
+        });
+        rmw(CH_CFG, SW_RST, 0);
+        rmw(MODE_CFG, 0x6, 0);
+    }
+
+    /// Clock `buf` out and replace it with what came in, chip select held
+    /// low for the whole buffer. False on a timeout.
+    pub fn transfer(&self, buf: &mut [u8]) -> bool {
+        let mut ok = true;
+        w32(CS_REG, 0);
+        for chunk in buf.chunks_mut(FIFO) {
+            self.flush();
+            let n = chunk.len();
+            w32(PACKET_CNT, 0);
+            w32(PACKET_CNT, (1 << 16) | n as u32);
+            w32(MODE_CFG, 0x3ff << 19);
+            for &b in chunk.iter() {
+                w32(TX_DATA, b as u32);
+            }
+            rmw(CH_CFG, 0x1f, TXCH_ON | RXCH_ON);
+            if !wait_for(10_000, || rx_level() >= n) {
+                ok = false;
+                break;
+            }
+            for b in chunk.iter_mut() {
+                *b = r32(RX_DATA) as u8;
+            }
+        }
+        self.flush();
+        w32(CS_REG, 1);
+        ok
+    }
+}
+
+// --- ACPM: the power-management firmware's mailbox --------------------------
+
+const MBOX: usize = 0x1511_0000;
+const MBOX_AP_CLEAR: usize = MBOX + 0x24;
+const MBOX_TO_APM: usize = MBOX + 0x40;
+const SRAM: usize = 0x1570_0000;
+const SRAM_SIZE: u32 = 0x5_8000;
+const FRAMEWORK: usize = SRAM + 0xA000;
+/// The channel the kernel uses for the PMICs.
+const PMIC_CHANNEL: u32 = 2;
+
+/// One ACPM IPC channel: a request queue to the firmware and a response
+/// queue back, in its SRAM; slot indices and bases are SRAM offsets.
+pub struct Acpm {
+    id: u32,
+    len: u32,
+    size: u32,
+    tx_rear: usize,
+    tx_front: usize,
+    tx_base: usize,
+    rx_rear: usize,
+    rx_front: usize,
+    rx_base: usize,
+    seq: u32,
+}
+
+fn sram_offset(off: u32) -> Option<usize> {
+    (off < SRAM_SIZE).then_some(SRAM + off as usize)
+}
+
+impl Acpm {
+    /// Find the PMIC channel; None unless everything about it looks sane.
+    pub fn pmic() -> Option<Acpm> {
+        let channels = r32(FRAMEWORK + 0x08);
+        let count = r32(FRAMEWORK + 0x0C);
+        let ap = r32(FRAMEWORK + 0x18);
+        println!("acpm: channels at {channels:#x}, {count} in all, {ap} for the AP");
+        let table = sram_offset(channels)?;
+        if count == 0 || count > 64 {
+            return None;
+        }
+        let d = (0..count as usize).map(|i| table + i * 0x48).find(|&d| r32(d) == PMIC_CHANNEL)?;
+        let (len, size) = (r32(d + 0x34), r32(d + 0x38));
+        println!("acpm: channel {PMIC_CHANNEL}: {len} slots of {size} bytes, poll {}", r32(d + 0x44));
+        if !(3..=64).contains(&len) || !(16..=64).contains(&size) || size % 4 != 0 {
+            return None;
+        }
+        Some(Acpm {
+            id: PMIC_CHANNEL,
+            len,
+            size,
+            tx_rear: sram_offset(r32(d + 0x10))?,
+            tx_front: sram_offset(r32(d + 0x14))?,
+            tx_base: sram_offset(r32(d + 0x18))?,
+            rx_rear: sram_offset(r32(d + 0x28))?,
+            rx_front: sram_offset(r32(d + 0x2C))?,
+            rx_base: sram_offset(r32(d + 0x30))?,
+            seq: 0,
+        })
+    }
+
+    fn drain(&self) {
+        w32(self.rx_rear, r32(self.rx_front));
+        w32(MBOX_AP_CLEAR, 1 << self.id);
+    }
+
+    /// Send four words and wait for the firmware's answer to them.
+    fn call(&mut self, mut cmd: [u32; 4]) -> Option<[u32; 4]> {
+        self.drain();
+        let front = r32(self.tx_front);
+        if front >= self.len {
+            return None;
+        }
+        let ready = wait_for(100_000, || {
+            (front + 2) % self.len != r32(self.rx_front) && (front + 1) % self.len != r32(self.tx_rear)
+        });
+        if !ready {
+            println!("acpm: queue full");
+            return None;
+        }
+        self.seq = self.seq % 63 + 1;
+        cmd[0] = (cmd[0] & !(0x3f << 16)) | (self.seq << 16);
+        let slot = self.tx_base + (self.size * front) as usize;
+        for k in 0..(self.size / 4) as usize {
+            w32(slot + 4 * k, cmd.get(k).copied().unwrap_or(0));
+        }
+        dsb();
+        w32(self.tx_front, (front + 1) % self.len);
+        dsb();
+        w32(MBOX_TO_APM, 1 << self.id);
+
+        let mut answer = None;
+        wait_for(100_000, || {
+            let (mut rear, end) = (r32(self.rx_rear), r32(self.rx_front));
+            while rear != end && rear < self.len {
+                let s = self.rx_base + (self.size * rear) as usize;
+                if (r32(s) >> 16) & 0x3f == self.seq {
+                    answer = Some([r32(s), r32(s + 4), r32(s + 8), r32(s + 12)]);
+                }
+                rear = (rear + 1) % self.len;
+            }
+            w32(self.rx_rear, rear);
+            w32(MBOX_AP_CLEAR, 1 << self.id);
+            answer.is_some()
+        });
+        if answer.is_none() {
+            println!("acpm: no answer to seq {}", self.seq);
+        }
+        answer
+    }
+}
+
+/// The main PMIC (S2MPG14) through ACPM: bus channel 0, register block
+/// type 1 (the regulators).
+pub struct Pmic(pub Acpm);
+
+const PMIC_BUS: u32 = 0;
+const PMIC_TYPE: u32 = 1;
+pub const LDO25M: u8 = 0x43; // touch logic, 1.8 V
+pub const LDO4M: u8 = 0x2E; // touch analog, 3.3 V
+
+impl Pmic {
+    fn word0(reg: u8) -> u32 {
+        reg as u32 | (PMIC_TYPE << 8) | (PMIC_BUS << 12)
+    }
+
+    pub fn read(&mut self, reg: u8) -> Option<u8> {
+        let r = self.0.call([Self::word0(reg), 0, 0, 0])?;
+        ((r[1] >> 24) & 0xff == 0).then_some((r[1] >> 8) as u8)
+    }
+
+    /// Change only the bits in `mask` (the firmware does the
+    /// read-modify-write).
+    pub fn update(&mut self, reg: u8, value: u8, mask: u8) -> bool {
+        let cmd1 = 0x02 | (value as u32) << 8 | (mask as u32) << 16;
+        self.0.call([Self::word0(reg), cmd1, 0, 0]).is_some_and(|r| (r[1] >> 24) & 0xff == 0)
+    }
+
+    /// Set an LDO's voltage selector (bits 5:0) and turn it on (bit 7).
+    pub fn ldo_on(&mut self, reg: u8, selector: u8) -> bool {
+        self.update(reg, selector, 0x3f) && self.update(reg, 0x80, 0x80)
+    }
+}
+
+// --- touch power and reset ---------------------------------------------------
+
+pub fn touch_reset(high: bool) {
+    if TOUCH_RESET.function() != OUTPUT {
+        TOUCH_RESET.set_level(false);
+        TOUCH_RESET.set_function(OUTPUT);
+    }
+    TOUCH_RESET.set_level(high);
+}
+
+/// Power the touch IC as its Android driver does: reset low, logic supply
+/// (1.8 V), 3 ms, analog supply (3.3 V), 15 ms, reset high, 4 ms.
+pub fn touch_power_on() -> bool {
+    println!(
+        "zuma: touch irq pin func {:#x} level {}, reset func {:#x} level {}",
+        TOUCH_IRQ.function(),
+        TOUCH_IRQ.level() as u8,
+        TOUCH_RESET.function(),
+        TOUCH_RESET.level() as u8
+    );
+    TOUCH_IRQ.set_function(INPUT);
+    touch_reset(false);
+    crate::goodix::progress();
+    let Some(acpm) = Acpm::pmic() else {
+        println!("acpm: no usable PMIC channel");
+        return false;
+    };
+    let mut pmic = Pmic(acpm);
+    let (l25, l4) = (pmic.read(LDO25M), pmic.read(LDO4M));
+    println!("pmic: LDO25M {l25:?} LDO4M {l4:?}");
+    crate::goodix::progress();
+    if l25.is_none() || l4.is_none() {
+        return false;
+    }
+    // 1.8 V = 0.7 V + 44 x 25 mV; 3.3 V = 1.8 V + 60 x 25 mV.
+    if !pmic.ldo_on(LDO25M, 44) {
+        println!("pmic: LDO25M refused");
+        return false;
+    }
+    delay_us(3000);
+    if !pmic.ldo_on(LDO4M, 60) {
+        println!("pmic: LDO4M refused");
+        return false;
+    }
+    delay_us(15_000);
+    println!("pmic: LDO25M {:?} LDO4M {:?}", pmic.read(LDO25M), pmic.read(LDO4M));
+    touch_reset(true);
+    delay_us(4000);
+    true
+}
+
+/// Keep the bring-up log on screen until a volume key is pressed (at most
+/// `seconds`), so it can be photographed; logs each key seen.
+pub fn hold_log(seconds: u64) {
+    println!(
+        "keys: power {} vol- {} vol+ {} (1 = pressed)",
+        pressed(KEY_POWER) as u8,
+        pressed(KEY_VOLUME_DOWN) as u8,
+        pressed(KEY_VOLUME_UP) as u8
+    );
+    println!("Press volume up or down to continue.");
+    crate::screen_log::show("Pixel 8 touch bring-up", false);
+    // Wait for both volume keys to be up first, then for a press.
+    let released = wait_for(seconds * 1_000_000, || !pressed(KEY_VOLUME_DOWN) && !pressed(KEY_VOLUME_UP));
+    let key = released && wait_for(seconds * 1_000_000, || pressed(KEY_VOLUME_DOWN) || pressed(KEY_VOLUME_UP));
+    println!("keys: {}", if key { "volume key pressed" } else { "timed out" });
+}
