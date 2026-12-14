@@ -111,15 +111,36 @@ picks the HALs that run inside the guest alone (non-secure KeyMint and
 Gatekeeper), since gen has none of Cuttlefish's host services.
 
 ```sh
-tools/qemu.py --guest cf.bundle --guest-gib 2 --guest-disk cf.disk --gic 3 --seconds 1800
+cargo build --release --manifest-path kernel/Cargo.toml   # the debug build is slower still
+tools/qemu.py --kernel kernel/target/aarch64-unknown-none/release/gen-kernel \
+    --guest cf.bundle --guest-gib 2 --guest-disk cf.disk --gic 3 --seconds 3000
 ```
 
 With that, on QEMU (TCG, no KVM), Android's kernel boots, first-stage init
 finds its partitions on the virtio-blk disk, mounts `system`, `vendor` and
 the rest from `super`, second-stage init formats and encrypts `userdata`
-on first boot, and zygote starts after about two and a half minutes of
-guest time. HALs that need a Cuttlefish host service (Bluetooth and the
-like) crash and are restarted.
+on first boot, zygote starts after about two minutes of guest time, and
+Android finishes booting (`sys.boot_completed`, the launcher running)
+after about 33 minutes, with gen's release build. On hardware with
+virtualization it would be a fraction of that; TCG emulates every
+instruction.
+
+What it took beyond the boot images, all in gen-AppFunctions'
+`cf_bundle.py` and `cf_disk.py`, because gen has none of Cuttlefish's
+host services:
+
+- `androidboot.hw_timeout_multiplier=20`: Android scales its timeouts by
+  it; with the default, the system server's watchdog killed it mid-boot.
+- The lights HAL gets a vsock port to listen on (it panics without one),
+  the sensors multi-HAL runs with no sub-HALs (Cuttlefish's asks a host
+  service and aborts), and the OEM lock HAL's host service is played by
+  the bridge binary inside the guest, on a pseudo-terminal linked at
+  `/dev/hvc10`. The system server waits for each of these HALs.
+- An `frp` partition, which the system server's
+  PersistentDataBlockService needs.
+- HALs that only crash without their host service (Bluetooth, NFC, UWB,
+  radio, Thread) are stopped rather than restarted, which costs an
+  emulated guest dearly.
 
 Graphics are set up as Cuttlefish's `--gpu_mode=guest_swiftshader` does:
 gen's virtio GPU is 2D only, the guest renders on its CPU (SwiftShader
@@ -133,7 +154,11 @@ took zygote down with it, over and over.
 that mounts it and starts the bridge on `/dev/hvc0` once Android has
 booted (`sys.boot_completed`). dm-verity is switched off in `vbmeta`, as
 `adb disable-verity` does, so the changed `odm` is accepted; the
-bootconfig says the device is unlocked.
+bootconfig says the device is unlocked. Apps given with `--apk` are put
+on that partition and installed before the bridge starts. Checked: gen
+attaches to the bridge in the booted guest (`gen: provider android-guest:
+0 AppFunctions from 0 packages`; the AOSP image itself ships no app with
+AppFunctions metadata).
 
 The bundle (66 MiB) does not fit in the first part of guest RAM, so QEMU
 loads it at the start of the high part (`BUNDLE_HIGH_IPA`), which gen also
@@ -235,7 +260,7 @@ that reason: it copies registers and nothing else.
 | M4a | Guest RAM of several GiB | **Done** (up to 256 MiB + 4 GiB) |
 | M4b | PCI host bridge and virtio-pci, which Cuttlefish's kernel needs | **Done** (the Linux guest uses it) |
 | M4c | virtio-blk with Cuttlefish's disks; gen boots its boot, init_boot and vendor_boot images | **Done** (Android's init reaches zygote) |
-| M4d | Android boots (headless) and the AppFunctions bridge answers from inside | |
+| M4d | Android boots (headless) and the AppFunctions bridge answers from inside | **Done** (boot completes; gen attaches to the bridge). Calling a real app's AppFunctions inside the guest still needs such an app on the disk (`--apk`) |
 
 The guest images and their build live in
 [gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions), not
