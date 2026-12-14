@@ -213,8 +213,10 @@ impl Vm {
             // as the hardware would deliver one level interrupt. Only once
             // it is raised: with every list register busy (several devices
             // interrupting) it is raised on a later exit instead, or the
-            // guest would never hear from its timer again.
-            if gic.raise(ctx, TIMER_IRQ) {
+            // guest would never hear from its timer again. For the same
+            // reason, an expiry while the guest still handles the last one
+            // is a new interrupt (`raise_event`).
+            if gic.raise_event(ctx, TIMER_IRQ) {
                 ctx.sys[sys::CNTV_CTL] |= 0b10;
             }
         }
@@ -614,6 +616,15 @@ fn timer_waits_for_a_list_register() {
     let gic = vm.gic.as_ref().unwrap();
     assert!(gic.in_flight(&vm.ctx, TIMER_IRQ), "hypervisor self-test: timer not raised");
     assert_eq!(vm.ctx.sys[sys::CNTV_CTL], 0b11, "hypervisor self-test: timer raised but not masked");
+    // The guest takes it, and while it handles it, programs the timer
+    // again, which expires before it completes: that is one more interrupt.
+    if v3 {
+        let lr = (0..hyp::ICH_LRS).find(|&i| vm.ctx.ich_lr[i] as u32 == TIMER_IRQ).unwrap();
+        vm.ctx.ich_lr[lr] = (vm.ctx.ich_lr[lr] & !(0b11 << 62)) | (0b10 << 62);
+        vm.ctx.sys[sys::CNTV_CTL] = 0b01;
+        vm.raise_interrupts();
+        assert_eq!(vm.ctx.ich_lr[lr] >> 62, 0b11, "hypervisor self-test: timer expiry lost while active");
+    }
     crate::println!("gen: guest timer with busy list registers: ok");
 }
 

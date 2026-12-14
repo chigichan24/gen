@@ -159,6 +159,36 @@ impl Distributor {
         true
     }
 
+    /// Raise `id` as a new event, like an edge: if the guest is still
+    /// handling the last one (active in a list register), it is made
+    /// pending as well, so the guest takes it again once it completes that
+    /// one. The virtual timer is raised this way: gen masks it once raised,
+    /// so an expiry folded into the active one would be lost for good.
+    pub fn raise_event(&mut self, ctx: &mut Context, id: u32) -> bool {
+        if !self.wants(id) {
+            return false;
+        }
+        if let Some(i) = (0..self.lr_count()).find(|&i| {
+            let lr = self.lr(ctx, i);
+            lr.state != 0 && lr.id == id
+        }) {
+            if self.lr(ctx, i).state == 2 {
+                self.add_pending(ctx, i);
+            }
+            return true;
+        }
+        self.raise(ctx, id)
+    }
+
+    /// List register `i`, active, becomes active and pending.
+    fn add_pending(&self, ctx: &mut Context, i: usize) {
+        if self.v3 {
+            ctx.ich_lr[i] |= 0b01 << 62;
+        } else {
+            gich_write(GICH_LR0 + 4 * i, gich_read(GICH_LR0 + 4 * i) | (0b01 << 28));
+        }
+    }
+
     /// Raise a software-generated interrupt the guest sent itself (the
     /// guest has one CPU, so every SGI targets it).
     pub fn sgi(&mut self, ctx: &mut Context, id: u32) {
