@@ -510,7 +510,7 @@ hyp_boot:
     mov     sp, x1
     ldr     x1, =hyp_vectors
     msr     vbar_el2, x1
-    // EL2's own translation: identity, devices below 1 GiB, RAM above.
+    // EL2's own translation: identity, from the board (isolation::hyp_l1_table).
     ldr     x1, =0xff04             // attr 0: Device-nGnRE, 1: Normal WB
     msr     mair_el2, x1
     ldr     x1, =((1 << 31) | (1 << 23) | (0b010 << 16) | (0b11 << 12) | (0b01 << 10) | (0b01 << 8) | 25)
@@ -571,12 +571,6 @@ hyp_present:
 .global hyp_gic3
 hyp_gic3:
     .byte   0
-.balign 4096
-hyp_l1:
-    // AP[1] is RES1 at EL2; XN on devices.
-    .quad   0x00000000 | (1 << 54) | (1 << 10) | (1 << 6) | (0 << 2) | 1
-    .quad   0x40000000 | (1 << 10) | (0b11 << 8) | (1 << 6) | (1 << 2) | 1
-    .fill   510, 8, 0
 "#,
     pc = const offset_of!(Context, pc),
     sys = const offset_of!(Context, sys),
@@ -589,6 +583,14 @@ hyp_l1:
     hvc_run = const HVC_RUN,
     hvc_flush = const HVC_FLUSH,
 );
+
+/// `hyp_boot`'s level 1 table, built from the board's memory layout.
+#[repr(C, align(4096))]
+struct HypL1([u64; 512]);
+
+#[unsafe(export_name = "hyp_l1")]
+#[unsafe(link_section = ".data.hyp")]
+static HYP_L1: HypL1 = HypL1(crate::isolation::hyp_l1_table());
 
 // The assembly relies on these.
 const _: () = {

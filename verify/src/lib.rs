@@ -41,6 +41,24 @@ mod tests {
         assert!(!user_range_ok(USER_WINDOW_END - 1, 2));
     }
 
+    /// EL2 maps exactly the device GiBs (never executable) and gen's RAM GiB.
+    #[test]
+    fn hyp_map() {
+        let table = hyp_l1_table();
+        for (gib, &entry) in table.iter().enumerate() {
+            let gib = gib as u64;
+            if DEVICE_GIBS.contains(&gib) {
+                assert_eq!(entry, gib * BLOCK_1G | (1 << 54) | (1 << 10) | (1 << 6) | 1);
+            } else if gib == RAM_GIB {
+                assert_eq!(entry, RAM_START | (1 << 10) | (0b11 << 8) | (1 << 6) | (1 << 2) | 1);
+            } else {
+                assert_eq!(entry, 0, "GiB {gib}");
+            }
+        }
+        // gen's saved contexts and low guest RAM sit in the RAM GiB.
+        assert_eq!(GUEST_RAM_END - 1 >> 30, RAM_GIB);
+    }
+
     #[cfg(feature = "board-pixel4")]
     #[test]
     fn pixel4_layout() {

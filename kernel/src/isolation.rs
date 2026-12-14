@@ -123,6 +123,27 @@ pub const fn l1_ram_entry(l2_table_pa: u64) -> u64 {
     l2_table_pa | VALID_TABLE
 }
 
+/// EL2's own identity map (`hyp_boot`'s TTBR0_EL2): the board's device
+/// GiBs as Device-nGnRE and never executable, gen's RAM GiB as normal
+/// memory (the hypervisor's code, stack and the guests' saved contexts live
+/// there), nothing else. EL2 never touches high guest RAM, so it is left
+/// out: firmware may have reserved parts of those GiBs, and a normal
+/// mapping would let the CPU read them speculatively.
+pub const fn hyp_l1_table() -> [u64; 512] {
+    const AF: u64 = 1 << 10;
+    const AP_RES1: u64 = 1 << 6; // AP[1] is RES1 at EL2
+    const XN: u64 = 1 << 54;
+    let mut table = [0; 512];
+    let mut i = 0;
+    while i < DEVICE_GIBS.len() {
+        let gib = DEVICE_GIBS[i];
+        table[gib as usize] = (gib * BLOCK_1G) | VALID_BLOCK | ATTR_DEVICE | AP_RES1 | AF | XN;
+        i += 1;
+    }
+    table[RAM_GIB as usize] = RAM_START | VALID_BLOCK | ATTR_NORMAL | INNER_SHAREABLE | AP_RES1 | AF;
+    table
+}
+
 /// Level 2 entry `index`: one 2 MiB block of RAM. Only the user window is
 /// open to EL0, and the kernel may not execute it; guest RAM is the
 /// kernel's data, never executable; the rest is the kernel's and a Cell may
