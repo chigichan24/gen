@@ -48,6 +48,7 @@ there is no hypervisor and nothing here runs.
 | UART (PL011) | `0x0900_0000`, SPI 1 | emulated; each line goes to gen's console as `guest: ...` |
 | PCI host bridge | ECAM `0x3f00_0000` (bus 0), memory window `0x1000_0000..0x3eff_0000` | emulated in `vpci.rs` (`pci-host-ecam-generic`): config space and every BAR trap to gen. Slot n interrupts with INTA on SPI 3 + n (INTID 35 + n) |
 | virtio console | PCI slot 0 | `vconsole.rs` behind virtio-pci (modern, one 16 KiB BAR, INTx): the provider link. Linux shows it as `/dev/hvc0` |
+| virtio block | PCI slot 1, if the host gave the guest a disk | `vblk.rs`: the host disk with id `gen-guest` (QEMU `serial=`), passed through request by request with gen's own driver. The Store never touches that disk |
 
 The guest's GIC is the same version as the host's, so the same guest
 kernel runs on QEMU's GICv2 and on a GICv3 like a phone's (Tensor). A guest
@@ -87,14 +88,50 @@ guest: [    1.680621] reboot: Power down
 gen: guest stopped: PowerOff
 ```
 
+## Running the guest
+
+The guest runs on gen's one core when gen has nothing else to do: the
+shell's idle loop calls `guest::idle`, which runs it until gen's next
+timer tick, and so does gen waiting for a provider reply (where the guest
+also returns as soon as it has written a line). gen's interrupts all exit
+the guest, so gen stays responsive. A guest that has stopped is not run
+again.
+
+## Android (M4)
+
+gen-AppFunctions' `guest/android/` turns an AOSP Cuttlefish build
+(`aosp_cf_arm64_only_phone-userdebug`, arm64) into what gen boots:
+`cf_bundle.py` makes a bundle as Cuttlefish's bootloader would (kernel
+from `boot.img`; vendor ramdisk, generic ramdisk and a bootconfig as the
+initrd), and `cf_disk.py` a GPT disk with the partitions Android finds by
+name. The bootconfig names gen's PCI host bridge as the boot device and
+picks the HALs that run inside the guest alone (non-secure KeyMint and
+Gatekeeper), since gen has none of Cuttlefish's host services.
+
+```sh
+tools/qemu.py --guest cf.bundle --guest-gib 2 --guest-disk cf.disk --gic 3 --seconds 1800
+```
+
+With that, on QEMU (TCG, no KVM), Android's kernel boots, first-stage init
+finds its partitions on the virtio-blk disk, mounts `system`, `vendor` and
+the rest from `super` with dm-verity, second-stage init formats and
+encrypts `userdata` on first boot, and zygote starts after about two and
+a half minutes of guest time. HALs that need a Cuttlefish host service
+(Bluetooth and the like) crash and are restarted.
+
+The bundle (66 MiB) does not fit in the first part of guest RAM, so QEMU
+loads it at the start of the high part (`BUNDLE_HIGH_IPA`), which gen also
+searches. gen's heap frees memory now (a first-fit free list instead of
+a bump allocator), as a guest allocates on every disk request for as long
+as it runs.
+
 ## The guest as the provider (M3)
 
 With a guest, gen's external provider (docs/providers.md) is inside it:
 `provider::attach` speaks `gen-provider/1` over the guest's virtio console
-instead of a second console to the host. The guest runs only while gen
-waits on that link (`GuestLink::idle` runs it for up to one tick, and
-returns early once it has written a whole line), so it uses the CPU when
-gen asks it something, and gen stays in charge of time.
+instead of a second console to the host. While gen waits on that link
+the guest runs (see Running the guest) and returns early once it has
+written a whole line.
 
 Nothing tells gen when the provider inside the guest has opened the link,
 so gen repeats `hello` (each with the usual 2 s deadline) until one is
@@ -178,7 +215,7 @@ that reason: it copies registers and nothing else.
 | M4 | An Android guest (AOSP Cuttlefish, `aosp_cf_arm64_only_phone`) with the bridge service of stage 2 inside it | In progress |
 | M4a | Guest RAM of several GiB | **Done** (up to 256 MiB + 4 GiB) |
 | M4b | PCI host bridge and virtio-pci, which Cuttlefish's kernel needs | **Done** (the Linux guest uses it) |
-| M4c | virtio-blk with Cuttlefish's disks; gen loads its boot, init_boot and vendor_boot images | |
+| M4c | virtio-blk with Cuttlefish's disks; gen boots its boot, init_boot and vendor_boot images | **Done** (Android's init reaches zygote) |
 | M4d | Android boots (headless) and the AppFunctions bridge answers from inside | |
 
 The guest images and their build live in

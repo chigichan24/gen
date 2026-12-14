@@ -51,6 +51,7 @@ mod store;
 mod timer;
 mod uart;
 mod vconsole;
+mod vblk;
 mod vdev;
 mod vpci;
 mod vqueue;
@@ -299,14 +300,13 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     }
 
     loop {
-        // SAFETY: sleeps until the next interrupt.
-        unsafe { asm!("wfi") };
+        guest::idle();
     }
 }
 
 /// Boot the guest in the bundle QEMU loaded, if any. It becomes the
 /// external provider (docs/hypervisor.md, M3): `provider::attach` talks to
-/// it, and it runs whenever gen waits for it.
+/// it, and it runs whenever gen waits for it or is idle.
 fn boot_guest() {
     let bundle = match guest::find() {
         Ok(Some(b)) => b,
@@ -318,7 +318,7 @@ fn boot_guest() {
     };
     println!("gen: booting the guest bundle: {}", bundle.cmdline);
     match guest::boot(&bundle) {
-        Ok(vm) => guest::offer(guest::GuestLink::new(vm)),
+        Ok(vm) => guest::offer(vm),
         Err(e) => println!("gen: cannot boot the guest: {e}"),
     }
 }

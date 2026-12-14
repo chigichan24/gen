@@ -5,7 +5,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::arch::asm;
 
 use crate::a2ui::Renderer;
 use crate::generator::{Generator, Intent};
@@ -53,8 +52,9 @@ pub fn run(
     let mut typed: Vec<u8> = Vec::new();
 
     loop {
-        // SAFETY: sleeps until the next interrupt (the timer ticks at 10 Hz).
-        unsafe { asm!("wfi") };
+        // Until the next interrupt (the timer ticks at 10 Hz), the guest
+        // runs if there is one; otherwise gen sleeps.
+        crate::guest::idle();
 
         let mut intent = None;
         while let Some(byte) = Uart.try_read_byte() {

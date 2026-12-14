@@ -1,5 +1,10 @@
-//! virtio-blk: a disk of 512-byte sectors, used by the Store.
+//! virtio-blk: a disk of 512-byte sectors, used by the Store, and the disk
+//! a guest of the hypervisor boots from, which gen passes through
+//! (`vblk.rs`). The two are told apart by the id the host gave each
+//! (QEMU's `serial=`): the guest's is `GUEST_DISK_ID`, and the Store never
+//! touches it.
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -9,22 +14,54 @@ const DEVICE_BLOCK: u32 = 2;
 const CONFIG_CAPACITY: usize = 0x100; // u64, in sectors
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
+const T_GET_ID: u32 = 8;
+/// The id of the disk that belongs to the guest.
+pub const GUEST_DISK_ID: &str = "gen-guest";
 pub const SECTOR: usize = 512;
 
 pub struct Disk {
     device: Device,
     queue: Queue,
     pub sectors: u64,
+    /// What the host calls this disk (empty if it gave no id).
+    pub id: String,
+}
+
+/// Every disk, set up once (setting one up resets it, which must not
+/// happen under a user), until the Store or the guest takes it.
+static mut DISKS: Option<Vec<Disk>> = None;
+
+fn take(wanted: impl Fn(&Disk) -> bool) -> Option<Disk> {
+    // SAFETY: one core; only gen's main flow sets up disks.
+    let disks = unsafe { (*(&raw mut DISKS)).get_or_insert_with(|| (0..).map_while(Disk::nth).collect()) };
+    let i = disks.iter().position(wanted)?;
+    Some(disks.remove(i))
 }
 
 impl Disk {
+    /// The Store's disk: the first that is not the guest's.
     pub fn init() -> Option<Disk> {
-        let device = Device::find(DEVICE_BLOCK)?;
+        take(|d| d.id != GUEST_DISK_ID)
+    }
+
+    /// The disk the host gave the guest, if any.
+    pub fn guest() -> Option<Disk> {
+        take(|d| d.id == GUEST_DISK_ID)
+    }
+
+    fn nth(n: usize) -> Option<Disk> {
+        let device = Device::find_nth(DEVICE_BLOCK, n)?;
         device.begin_init();
         let queue = device.queue(0, 8);
         device.finish_init();
         let sectors = device.read(CONFIG_CAPACITY) as u64 | (device.read(CONFIG_CAPACITY + 4) as u64) << 32;
-        Some(Disk { device, queue, sectors })
+        let mut disk = Disk { device, queue, sectors, id: String::new() };
+        let mut id = [0u8; 20];
+        if disk.request(T_GET_ID, 0, Buf::In(&mut id)).is_ok() {
+            let end = id.iter().position(|&b| b == 0).unwrap_or(id.len());
+            disk.id = String::from_utf8_lossy(&id[..end]).into_owned();
+        }
+        Some(disk)
     }
 
     fn request(&mut self, kind: u32, sector: u64, data: Buf) -> Result<(), &'static str> {

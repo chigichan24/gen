@@ -148,6 +148,8 @@ def main():
                     help="a guest bundle for gen's hypervisor (implies --el2; built in gen-AppFunctions)")
     ap.add_argument("--guest-gib", type=int, default=0, metavar="N",
                     help="give the guest N GiB more RAM (1-4; QEMU gets 1 GiB + N GiB)")
+    ap.add_argument("--guest-disk", metavar="FILE",
+                    help="a raw disk for the guest (gen passes it through as virtio-blk)")
     ap.add_argument("--provider",
                     help="external provider: 'stub', or the Unix socket a provider listens on")
     args = ap.parse_args()
@@ -172,6 +174,7 @@ def main():
                 f.write(raw_image(kernel))
     else:
         memory = "384M" if args.el2 else "128M"
+    bundle_at = 0x80000000 if args.guest_gib else 0x54000000
     tmp = tempfile.mkdtemp()
     sock = os.path.join(tmp, "qmp.sock")
     model_sock = os.path.join(tmp, "model.sock")
@@ -196,9 +199,14 @@ def main():
         "-global", "virtio-mmio.force-legacy=false",
         "-device", f"virtio-gpu-device,xres={WIDTH},yres={HEIGHT}",
         "-device", "virtio-tablet-device",
-        # gen looks for a guest bundle 192 MiB into guest RAM
-        # (kernel/src/guest.rs: BUNDLE_IPA, at physical 0x5400_0000).
-        *(["-device", f"loader,file={args.guest},addr=0x54000000,force-raw=on"] if args.guest else []),
+        # gen looks for a guest bundle 192 MiB into guest RAM, or at the
+        # start of high guest RAM (kernel/src/guest.rs: BUNDLE_IPA at
+        # physical 0x5400_0000, BUNDLE_HIGH_IPA at 0x8000_0000).
+        *(["-device", f"loader,file={args.guest},addr={bundle_at:#x},force-raw=on"] if args.guest else []),
+        # The guest's disk: gen tells it from the Store's by this id
+        # (kernel/src/blk.rs: GUEST_DISK_ID).
+        *(["-drive", f"if=none,id=guestdisk,format=raw,file={args.guest_disk}",
+           "-device", "virtio-blk-device,drive=guestdisk,serial=gen-guest"] if args.guest_disk else []),
         "-qmp", f"unix:{sock},server=on,wait=off",
         "-kernel", args.kernel,
     ]

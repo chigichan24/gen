@@ -24,6 +24,7 @@
 //! Guest bundles are built in gen-AppFunctions (`guest/`).
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -34,10 +35,15 @@ use crate::isolation::GUEST_RAM_SIZE;
 use crate::stage2::{self, GUEST_IPA_BASE, GUEST_IPA_END};
 use crate::vgic;
 use crate::vpci;
+use crate::vconsole::Pipe;
 use crate::vm::{Vm, UART_IPA};
+use core::cell::RefCell;
 
-/// Where gen looks for a bundle: 192 MiB into guest RAM.
+/// Where gen looks for a bundle: 192 MiB into guest RAM (up to 64 MiB),
+/// or, for a bigger one such as Android's, at the start of high guest RAM
+/// when there is some (`tools/qemu.py --guest-gib`).
 pub const BUNDLE_IPA: u64 = GUEST_IPA_BASE + 0x0c00_0000;
+pub const BUNDLE_HIGH_IPA: u64 = stage2::GUEST_HIGH_IPA;
 /// Where the guest's RAM is laid out for Linux.
 const KERNEL_IPA: u64 = GUEST_IPA_BASE + 0x0020_0000; // 2 MiB aligned
 const DTB_IPA: u64 = GUEST_IPA_BASE + 0x07e0_0000;
@@ -47,6 +53,8 @@ const MAGIC: &[u8; 8] = b"GENGUEST";
 const HEADER: u64 = 48 + 256;
 
 pub struct Bundle {
+    /// Where the bundle is: `BUNDLE_IPA` or `BUNDLE_HIGH_IPA`.
+    at: u64,
     kernel: (u64, u64),
     initrd: (u64, u64),
     pub cmdline: String,
@@ -67,27 +75,34 @@ fn guest_slice(ipa: u64, len: u64) -> Option<&'static mut [u8]> {
 /// The bundle QEMU loaded, if there is one. Its contents are checked
 /// before anything is copied.
 pub fn find() -> Result<Option<Bundle>, String> {
-    let header = guest_slice(BUNDLE_IPA, HEADER).ok_or("no room for a bundle")?;
-    if &header[..8] != MAGIC {
-        return Ok(None);
+    let high = crate::mmu::guest_gibs() * crate::isolation::BLOCK_1G;
+    let places = [(BUNDLE_IPA, GUEST_IPA_END - BUNDLE_IPA), (BUNDLE_HIGH_IPA, high)];
+    for (at, available) in places {
+        let Some(header) = guest_slice(at, HEADER.min(available)) else { continue };
+        if header.len() as u64 == HEADER && &header[..8] == MAGIC {
+            return parse(at, available, header).map(Some);
+        }
     }
+    Ok(None)
+}
+
+fn parse(at: u64, available: u64, header: &[u8]) -> Result<Bundle, String> {
     if u32::from_le_bytes(header[8..12].try_into().unwrap()) != 1 {
         return Err(String::from("guest bundle: unknown version"));
     }
-    let available = GUEST_IPA_END - BUNDLE_IPA;
-    let part = |at: usize| -> Result<(u64, u64), String> {
-        let (off, len) = (read_u64(header, at), read_u64(header, at + 8));
+    let part = |field: usize| -> Result<(u64, u64), String> {
+        let (off, len) = (read_u64(header, field), read_u64(header, field + 8));
         if off < HEADER || off > available || len > available - off {
             return Err(String::from("guest bundle: a part lies outside guest RAM"));
         }
-        Ok((BUNDLE_IPA + off, len))
+        Ok((at + off, len))
     };
     let kernel = part(16)?;
     let initrd = part(32)?;
     let cmd = &header[48..48 + 256];
     let end = cmd.iter().position(|&b| b == 0).ok_or("guest bundle: unterminated command line")?;
     let cmdline = String::from(core::str::from_utf8(&cmd[..end]).map_err(|_| "guest bundle: command line is not UTF-8")?);
-    Ok(Some(Bundle { kernel, initrd, cmdline }))
+    Ok(Bundle { at, kernel, initrd, cmdline })
 }
 
 /// Lay out guest RAM for Linux from `bundle` and return the VM, ready to run.
@@ -110,12 +125,20 @@ pub fn boot(bundle: &Bundle) -> Result<Vm, String> {
         return Err(format!("the kernel needs {image_size} bytes; there is room for {}", DTB_IPA - entry));
     }
     let (i_ipa, i_len) = bundle.initrd;
-    if i_len > BUNDLE_IPA - INITRD_IPA {
-        return Err(format!("the initrd is {i_len} bytes; there is room for {}", BUNDLE_IPA - INITRD_IPA));
+    // The initrd goes up to the bundle, or the end of the first part of
+    // guest RAM if the bundle is in the high part.
+    let room = if bundle.at == BUNDLE_IPA { BUNDLE_IPA } else { GUEST_IPA_END } - INITRD_IPA;
+    if i_len > room {
+        return Err(format!("the initrd is {i_len} bytes; there is room for {room}"));
     }
     // Copy the kernel, then the initrd, out of the bundle. Every range is
-    // inside guest RAM and none overlaps the bundle header (checked above).
+    // inside guest RAM and none overlaps the bundle (checked above).
     let mut vm = Vm::new(entry, DTB_IPA);
+    // The disk the host set aside for the guest, if any, in PCI slot 1.
+    if let Some(disk) = crate::blk::Disk::guest() {
+        crate::println!("gen: the guest's disk: {} MiB", disk.sectors / 2048);
+        vm.pci.add(alloc::boxed::Box::new(crate::vblk::VirtioBlk::new(disk)));
+    }
     copy_within_guest(k_ipa, entry, k_len);
     if i_len > 0 {
         copy_within_guest(i_ipa, INITRD_IPA, i_len);
@@ -252,20 +275,21 @@ pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>, gic3: bool) -> Vec
 }
 
 /// The provider link to a guest: lines go through the guest's virtio
-/// console (`vconsole.rs`, on PCI). While gen waits for a reply, the guest runs.
+/// console (`vconsole.rs`, on PCI). While gen waits for a reply, the guest
+/// runs, and returns to gen as soon as it has written a whole line.
 pub struct GuestLink {
-    pub vm: Vm,
+    pipe: Rc<RefCell<Pipe>>,
 }
 
 impl LineLink for GuestLink {
     fn send_line(&mut self, line: &str) {
-        let mut pipe = self.vm.link.borrow_mut();
+        let mut pipe = self.pipe.borrow_mut();
         pipe.to_guest.extend(line.as_bytes());
         pipe.to_guest.push_back(b'\n');
     }
 
     fn try_line(&mut self) -> Option<String> {
-        let mut pipe = self.vm.link.borrow_mut();
+        let mut pipe = self.pipe.borrow_mut();
         let from = &mut pipe.from_guest;
         let end = from.iter().position(|&b| b == b'\n')?;
         let line: Vec<u8> = from.drain(..=end).collect();
@@ -278,36 +302,55 @@ impl LineLink for GuestLink {
     }
 
     fn idle(&mut self) {
-        match self.vm.run(1) {
-            Stop::OutOfTime | Stop::Line => {}
-            // A guest that has stopped answers nothing: let the caller's
-            // deadline pass.
-            _ => {
-                // SAFETY: sleeps until the next interrupt.
-                unsafe { core::arch::asm!("wfi") };
-            }
-        }
+        run_guest(true);
     }
 }
 
-impl GuestLink {
-    pub fn new(mut vm: Vm) -> GuestLink {
-        vm.echo = Some("guest: ");
-        vm.yield_on_line = true;
-        GuestLink { vm }
-    }
+/// The one guest, once booted. It lives here rather than in its link so
+/// that it keeps running when nothing talks to it (`idle`).
+static mut GUEST: Option<Vm> = None;
+static mut LINK_TAKEN: bool = false;
+
+/// Keep the booted guest; it runs whenever gen is idle or waits for it.
+pub fn offer(mut vm: Vm) {
+    vm.echo = Some("guest: ");
+    // SAFETY: one core; set once at boot, before anything runs the guest.
+    unsafe { *(&raw mut GUEST) = Some(vm) };
 }
 
-static mut LINK: Option<GuestLink> = None;
-
-/// Keep the booted guest as the provider link until `provider::attach`
-/// takes it.
-pub fn offer(link: GuestLink) {
-    // SAFETY: one core; set at boot before `take`.
-    unsafe { *(&raw mut LINK) = Some(link) };
-}
-
+/// The provider link to the guest, once (`provider::attach`).
 pub fn take() -> Option<GuestLink> {
-    // SAFETY: as for `offer`.
-    unsafe { (*(&raw mut LINK)).take() }
+    // SAFETY: one core; only touched from gen's main flow.
+    unsafe {
+        let vm = (*(&raw const GUEST)).as_ref()?;
+        if *(&raw const LINK_TAKEN) {
+            return None;
+        }
+        *(&raw mut LINK_TAKEN) = true;
+        Some(GuestLink { pipe: vm.link.clone() })
+    }
+}
+
+/// Let the guest run for up to one tick (`until_line`: or until it has
+/// written a line to the provider link). Sleeps until the next interrupt
+/// instead if there is no running guest.
+fn run_guest(until_line: bool) {
+    // SAFETY: one core; the guest is only run from gen's main flow, never
+    // from an interrupt handler, so this is the only reference.
+    let vm = unsafe { (*(&raw mut GUEST)).as_mut() };
+    let stop = vm.map(|vm| {
+        vm.yield_on_line = until_line;
+        vm.run(1)
+    });
+    if !matches!(stop, Some(Stop::OutOfTime | Stop::Line)) {
+        // No guest, or one that has stopped: nothing to run.
+        // SAFETY: sleeps until the next interrupt.
+        unsafe { core::arch::asm!("wfi") };
+    }
+}
+
+/// gen has nothing to do until the next interrupt: give the time to the
+/// guest, if there is one, or sleep.
+pub fn idle() {
+    run_guest(false);
 }

@@ -29,6 +29,8 @@ pub const UART_IRQ: u32 = 33; // SPI 1
 /// The virtual timer's interrupt (PPI 11), the guest's and gen's alike.
 pub const TIMER_IRQ: u32 = 27;
 const PAGE: u64 = 0x1000;
+/// How many console lines `Vm::console` keeps.
+const CONSOLE_LINES: usize = 256;
 
 /// The VMID the one guest runs with (gen itself is VMID 0).
 const VMID: u64 = 1;
@@ -66,7 +68,7 @@ pub struct Vm {
     pub yield_on_line: bool,
     stopped: Option<Stop>,
     line: Vec<u8>,
-    /// Every console line the guest wrote, oldest first.
+    /// The last `CONSOLE_LINES` console lines the guest wrote, oldest first.
     pub console: Vec<String>,
     /// Print console lines as they come, prefixed with this.
     pub echo: Option<&'static str>,
@@ -397,6 +399,10 @@ impl Vm {
         self.line.clear();
         if let Some(prefix) = self.echo {
             crate::println!("{prefix}{line}");
+        }
+        // A long-running guest logs without end: keep the latest lines.
+        if self.console.len() >= CONSOLE_LINES {
+            self.console.remove(0);
         }
         self.console.push(line);
     }

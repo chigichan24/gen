@@ -29,6 +29,7 @@ libm = "0.2"
 ttf-parser = { version = "0.25", default-features = false, features = ["no-std-float"] }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
+linked_list_allocator = { version = "0.10", default-features = false }
 
 [features]
 # Boot into the conformance harness instead of the shell (tools/conformance.py).
