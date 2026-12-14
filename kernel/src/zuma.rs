@@ -288,9 +288,42 @@ impl Spi {
     /// Check the port works, trying the oscillator and then the PLL as the
     /// clock source (Linux uses the PLL, at 40 MHz).
     pub fn selftest(&self) -> bool {
+        println!(
+            "cmu: top hsi0_peri mux {:#x} div {:#x} gate {:#x}, hsi0 option {:#x}",
+            r32(0x2604_1098),
+            r32(0x2604_1890),
+            r32(0x2604_20C0),
+            r32(CMU_HSI0 + 0x800)
+        );
+        for g in CMU_USI2_GATES {
+            println!("cmu: gate {g:#x} now {:#x}", r32(g));
+        }
+        w32(CH_CFG, 0);
+        let zero = r32(CH_CFG);
+        w32(CH_CFG, 0x3);
+        let three = r32(CH_CFG);
+        w32(CH_CFG, 0);
+        println!("spi: ch_cfg wrote 0 read {zero:#x}, wrote 3 read {three:#x}, status {:#x}", r32(STATUS));
         if self.loopback_ok() {
             return true;
         }
+        // The IP clock may be held by HWACG's Q-channel: try asking for it.
+        for qch in [0x3u32, 0x6, 0x7, 0x1] {
+            TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
+            w32(CMU_USI2_QCH, qch);
+            println!("spi: qch {qch:#x} -> {:#x}", r32(CMU_USI2_QCH));
+            if self.loopback_ok() {
+                return true;
+            }
+        }
+        w32(CMU_USI2_QCH, 0x2);
+        TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
+        w32(USI_OPTION, 0);
+        println!("spi: usi option 0, mode {:#x} con {:#x}", r32(SYSREG_USI2_MODE), r32(USI_CON));
+        if self.loopback_ok() {
+            return true;
+        }
+        w32(USI_OPTION, 0x2);
         TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
         println!("spi: trying the PLL clock (400 MHz / 10)");
         rmw(CMU_USI2_DIV, 0xf, 9);
