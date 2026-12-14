@@ -10,10 +10,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Model-check kernel/src/isolation.rs
+      - name: Model-check kernel/src/isolation.rs, refusing vacuous harnesses
         uses: model-checking/kani-github-action@v1
         with:
           working-directory: verify
+          command: ../tools/kani_check.py
       - name: Run the same functions on concrete values
         working-directory: verify
         run: cargo test
@@ -35,6 +36,8 @@ jobs:
         run: |
           tools/pcc.py check money#split proofs/examples/money_split/program.lean \
             proofs/examples/money_split/proof.lean '{"total":1000,"people":3}' > /dev/null
+      - name: Attack the proof checker (every attack must be rejected)
+        run: tools/pcc_attacks.py
       - name: Compare the compiler with Lean on random programs
         run: |
           pip install unicorn
