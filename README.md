@@ -7,6 +7,10 @@ user needs at the moment they need it.
 - Capabilities are [AppFunctions](https://developer.android.com/ai/appfunctions)-shaped Functions.
 - When a needed Function does not exist, the call faults and the system
   generates an isolated program, a Cell, to implement it.
+- Existing Android apps can be used too: an optional external provider runs
+  them in an isolated guest, and gen calls their AppFunctions where they
+  exist ([docs/providers.md](docs/providers.md),
+  [gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions)).
 
 **[Try it in your browser](https://chigichan24.github.io/gen/):** the
 kernel's Generator, Store and A2UI renderer compiled to WebAssembly, with
@@ -20,11 +24,12 @@ isolation, Lean proofs for generated Cells),
 [docs/prior-art.md](docs/prior-art.md) for the research behind it, and
 [docs/compatibility.md](docs/compatibility.md) for what compatibility with
 A2UI and Android AppFunctions means and how it is checked
-(`tools/conformance.py`).
+(`tools/conformance.py`), and [docs/providers.md](docs/providers.md) for
+how gen calls the AppFunctions of existing apps.
 
 ## Status
 
-Roadmap steps 0 to 7 are done. On QEMU `virt` (AArch64) the kernel draws A2UI
+Roadmap steps 0 to 8 are done, and step 9 (existing apps) is in progress. On QEMU `virt` (AArch64) the kernel draws A2UI
 surfaces on virtio-gpu and sends every tap or typed line to the Generator,
 which asks a model for the next screen through a swappable model backend.
 When the model calls a Function that does not exist, the call faults: the

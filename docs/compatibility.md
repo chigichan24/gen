@@ -1,10 +1,15 @@
 # Android compatibility and how gen checks it
 
-gen is not Android and does not run APKs. "Compatible with Android" means
-something narrower and checkable: **the two interfaces gen adopted from the
-Android world behave the way Android's own implementations say they should.**
-Anything an Android agent or app sees through those interfaces should look
-the same on gen.
+gen is not Android, and its core does not run APKs. "Compatible with
+Android" means something narrower and checkable: **the two interfaces gen
+adopted from the Android world behave the way Android's own implementations
+say they should.** Anything an Android agent or app sees through those
+interfaces should look the same on gen.
+
+Existing apps can still be used: an optional external provider runs them in
+an isolated Android guest, outside gen, and gen calls their AppFunctions
+through the same interface as its own Functions. That is level P below, and
+[providers.md](providers.md) describes it.
 
 This document defines that compatibility, level by level, and describes the
 conformance harness that checks it on every push.
@@ -18,7 +23,8 @@ conformance harness that checks it on every push.
 | F1 | AppFunctions metadata | gen reads and writes AppFunctions metadata (the content of `app_functions_v2.xml`) without loss | Round trip of every golden file from the androidx AppFunctions compiler |
 | F2 | AppFunctions execution | Executing a Function returns what `ExecuteAppFunctionResponse` would hold, and fails with the same `AppFunctionException` error codes | gen's own cases in `conformance/cases/`, written from the androidx sources |
 | F3 | AppFunctions discovery | An agent can search gen's Functions the way `AppFunctionManager.searchAppFunctions` does | _Planned_ |
-| I | Intents, Activities, APKs | Not a goal. gen generates what an app would have done; it does not run apps | none |
+| P | AppFunctions of existing apps | Through an external provider, an app's AppFunctions are listed, called and fail exactly as the app answers, routed by package; gen goes on alone without a provider | `providers` suite against the stub provider, and `provider-protocol` for providers themselves ([providers.md](providers.md)) |
+| I | Intents, Activities, running APKs in gen | Not a goal. gen generates what an app would have done; an app's AppFunctions are reached through level P, never by running the app in gen's core | none |
 
 A level is never "done": each has a pass count against a fixed upstream
 corpus, and the count may only go up.
@@ -88,7 +94,7 @@ thing to a specification that is machine-readable:
 | AppFunctions | gen |
 | --- | --- |
 | `AppFunctionMetadata.id` (`com.example.Notes#create`) | Function id (`notes#create`), used as-is |
-| `packageName` | `gen` for every Function. _Guess:_ a package per Cell may fit better later |
+| `packageName` | `gen` for gen's own Functions; the app's package for an external provider's (level P). _Guess:_ a package per Cell may fit better later |
 | `description` | Function `instructions` |
 | `enabledByDefault` | Function `enabled` |
 | `parameters[].dataTypeMetadata.type` | `Type`: String 8, Int 7, Bool 1, Object 3 |
@@ -96,7 +102,8 @@ thing to a specification that is machine-readable:
 | `ERROR_INVALID_ARGUMENT` (1001) | `Error::InvalidArgument` |
 | `ERROR_DISABLED` (1002) | `Error::Disabled` |
 | `ERROR_FUNCTION_NOT_FOUND` (1003) | `Error::NotFound`, when no Cell can be generated |
-| `ERROR_APP_UNKNOWN_ERROR` (3000) | `Error::Cell` (the Cell behind the Function failed) |
+| `ERROR_APP_UNKNOWN_ERROR` (3000) | `Error::Cell` (the Cell behind the Function failed), or a provider that failed or did not answer |
+| Any code from an app (level P) | `Error::App`, passed on unchanged |
 
 The XML file is a packaging detail, so the harness converts it to JSON with
 the same element names (repeated elements become arrays, text stays a
@@ -146,7 +153,10 @@ tools/conformance.py --update-baseline
 
 ## Later
 
-- A2 and F3, above.
+- A2 and F3, above. F3 should cover gen's and apps' Functions together.
+- Level P against a real app: run `tools/provider_check.py` and the
+  `providers` cases against the bridge in
+  [gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions).
 - Evaluate A2UI functions on the client, for `validation_result.yaml`.
 - Write `app_functions_v2.xml` byte for byte, so gen's Functions can be read
   by Android tooling directly.

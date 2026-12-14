@@ -14,6 +14,7 @@ can see. Real hardware comes after the concepts hold up.
 | 6 | Function fault | A call to a missing Function makes the Generator write a Cell, which is checked, registered and retried. **Done:** a failed test run goes back to the model for repair. |
 | 7 | Store | Cells and data models survive a reboot on virtio-blk; unused Cells are evicted. **Done:** the Store keeps Cells with their usage and the last screen; provenance (which Intent made a Cell) is not stored yet. |
 | 8 | Verification | The isolation rules are model-checked, and a Function with a spec is generated only with a Lean proof. **Done:** 11 Kani harnesses over `kernel/src/isolation.rs`; proof-carrying Cells for `money#split` (see [verification.md](verification.md)). |
+| 9 | Existing apps | gen calls the real AppFunctions of installed APKs through an optional external provider, and works alone without one ([providers.md](providers.md)). **In progress:** the `gen-provider/1` protocol, the kernel side and a stub provider are done and checked by `tools/conformance.py`; the Android bridge is being built in [gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions). An Android guest under gen's own hypervisor is a later stage. |
 
 ## Running the kernel
 

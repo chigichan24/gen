@@ -63,11 +63,19 @@ diffed, and inspected by the user.
 Every capability, from "read the clock" to "send this message", is a Function
 with an AppFunctions-shaped descriptor: an id (`package#name`), a parameter
 schema, a return schema, `instructions` for the model, an enabled flag, and
-typed errors. Two kinds exist:
+typed errors. Three kinds exist:
 
 - **Device Functions** ship with the core and wrap hardware: display, touch,
   storage, network, camera, sensors.
 - **Generated Functions** are implemented by Cells.
+- **App Functions** are the AppFunctions of existing Android apps, reached
+  through an optional **external provider** that runs the apps in an isolated
+  Android guest outside gen ([providers.md](providers.md)). gen holds only
+  their descriptors and calls them by id like any other Function.
+
+When a Function an app provides exists, gen calls it; only when no Function
+exists does the call fault and a Cell get generated. The provider is
+optional: without it, gen is the same minimal system.
 
 A2UI already routes function calls by catalog: a call the renderer cannot run
 locally falls back to the agent via `callAgentFunction`. gen uses the same
@@ -102,7 +110,8 @@ The Generator is an A2UI agent that lives inside the OS. Given an Intent, it
 emits A2UI messages and Function calls. When it needs a Function that does not
 exist, the call **faults**, much like a page fault in a classic kernel:
 
-1. A call names a Function that the registry does not hold.
+1. A call names a Function that the registry does not hold, neither gen's
+   own nor one an external provider offers.
 2. The Generator writes a Cell that implements it, using only Functions that
    already exist.
 3. The core assembles the Cell and test-runs it in isolation with the
@@ -163,6 +172,11 @@ capability-checked calls, and everything above it speaks the two standards.
   AppFunctions metadata, so a Function can be described once and served by
   either system. The mapping to the AppFunctions metadata format is defined
   in [compatibility.md](compatibility.md).
+- **Existing apps:** gen does not run APKs in its core. An optional external
+  provider runs them in an isolated Android guest and offers their
+  AppFunctions over a small protocol (`gen-provider/1`), so gen calls a real
+  app's AppFunction where one exists ([providers.md](providers.md)). Their
+  code is trusted only as far as the guest is isolated; it is never proved.
 
 Both goals are checked on every push by a conformance harness that runs the
 A2UI project's own conformance suite and Android's AppFunctions golden files
