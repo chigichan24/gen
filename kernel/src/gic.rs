@@ -1,53 +1,195 @@
-//! GICv2 interrupt controller as mapped on QEMU `virt` (the default model).
+//! Arm Generic Interrupt Controller, version 2 or 3.
 //!
-//! The distributor (GICD) decides which interrupts are delivered; the CPU
-//! interface (GICC) is where this core acknowledges and completes them.
+//! The distributor (GICD) decides which interrupts are delivered; each core
+//! acknowledges and completes them through its CPU interface. In GICv2 that
+//! interface is memory-mapped (GICC). In GICv3 it is a set of system
+//! registers (ICC_*_EL1), and the per-core interrupts (SGIs and PPIs, such
+//! as the timer) are configured in that core's redistributor (GICR).
+//!
+//! QEMU `virt` defaults to GICv2; phones with a recent SoC (Google Tensor
+//! in the Pixel 6, for example) have GICv3. The version is read from the
+//! distributor at boot, so the same kernel image runs on both.
 
-const GICD: usize = 0x0800_0000;
-const GICC: usize = 0x0801_0000;
+use core::arch::asm;
+use core::sync::atomic::{AtomicU8, Ordering};
+
+use crate::board;
 
 const GICD_CTLR: usize = 0x000;
+const GICD_IGROUPR: usize = 0x080;
 const GICD_ISENABLER: usize = 0x100;
 const GICD_IPRIORITYR: usize = 0x400;
+const GICD_IROUTER: usize = 0x6000;
+/// Peripheral ID2: bits [7:4] are the architecture version (ArchRev).
+/// GICv2 puts it at 0xfe8 and GICv3 at 0xffe8.
+const GICD_PIDR2_V2: usize = 0xfe8;
+const GICD_PIDR2_V3: usize = 0xffe8;
 
 const GICC_CTLR: usize = 0x000;
 const GICC_PMR: usize = 0x004;
 const GICC_IAR: usize = 0x00c;
 const GICC_EOIR: usize = 0x010;
 
+/// A redistributor is two 64 KiB frames: RD_base, then SGI_base.
+const GICR_SGI: usize = 0x1_0000;
+const GICR_WAKER: usize = 0x014;
+const GICR_WAKER_PROCESSOR_SLEEP: u32 = 1 << 1;
+const GICR_WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
+
 /// Interrupt ids at or above this value mean "nothing pending".
 pub const SPURIOUS: u32 = 1020;
+/// Ids below this are private to a core (SGIs and PPIs).
+const PRIVATE: u32 = 32;
+
+/// 0 until `init`, then 2 or 3.
+static VERSION: AtomicU8 = AtomicU8::new(0);
 
 fn write(addr: usize, value: u32) {
-    // SAFETY: callers pass GIC MMIO addresses on QEMU `virt`.
+    // SAFETY: callers pass GIC MMIO addresses from `board::GIC`.
     unsafe { (addr as *mut u32).write_volatile(value) }
 }
 
 fn read(addr: usize) -> u32 {
-    // SAFETY: callers pass GIC MMIO addresses on QEMU `virt`.
+    // SAFETY: callers pass GIC MMIO addresses from `board::GIC`.
     unsafe { (addr as *const u32).read_volatile() }
 }
 
-pub fn init() {
-    write(GICD + GICD_CTLR, 1);
-    write(GICC + GICC_PMR, 0xff); // let every priority through
-    write(GICC + GICC_CTLR, 1);
+/// The GIC architecture version, 2 or 3 (0 before `init`).
+pub fn version() -> u8 {
+    VERSION.load(Ordering::Relaxed)
 }
 
-/// Enable one interrupt id at the highest priority.
+/// Whether this CPU can use the GICv3 system-register interface: the
+/// ID_AA64PFR0_EL1.GIC field says the registers are implemented.
+fn has_system_registers() -> bool {
+    let pfr0: u64;
+    // SAFETY: reading an ID register has no side effects.
+    unsafe { asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0) };
+    (pfr0 >> 24) & 0xf != 0
+}
+
+/// Read ArchRev from the distributor. A GICv2 distributor is only 4 KiB, so
+/// the v3 offset is read only when the CPU says a v3 interface exists.
+fn detect() -> u8 {
+    let gicd = board::GIC.distributor;
+    if has_system_registers() {
+        let rev = (read(gicd + GICD_PIDR2_V3) >> 4) & 0xf;
+        if rev >= 3 {
+            return 3;
+        }
+    }
+    let rev = (read(gicd + GICD_PIDR2_V2) >> 4) & 0xf;
+    if rev == 2 || rev == 1 { 2 } else { panic!("gic: unknown architecture revision {rev}") }
+}
+
+pub fn init() {
+    let version = detect();
+    VERSION.store(version, Ordering::Relaxed);
+    match version {
+        3 => v3::init(),
+        _ => {
+            write(board::GIC.distributor + GICD_CTLR, 1);
+            write(board::GIC.cpu_interface + GICC_PMR, 0xff); // let every priority through
+            write(board::GIC.cpu_interface + GICC_CTLR, 1);
+        }
+    }
+}
+
+/// Enable one interrupt id at the highest priority, delivered to this core.
 pub fn enable(id: u32) {
-    let id = id as usize;
-    // SAFETY: byte-wide priority registers are allowed by the GICv2 spec.
-    unsafe { ((GICD + GICD_IPRIORITYR + id) as *mut u8).write_volatile(0) };
-    write(GICD + GICD_ISENABLER + (id / 32) * 4, 1 << (id % 32));
+    let gicd = board::GIC.distributor;
+    let i = id as usize;
+    if version() == 3 && id < PRIVATE {
+        let sgi = v3::redistributor() + GICR_SGI;
+        // SAFETY: byte-wide priority registers are allowed by the spec.
+        unsafe { ((sgi + GICD_IPRIORITYR + i) as *mut u8).write_volatile(0) };
+        write(sgi + GICD_IGROUPR, read(sgi + GICD_IGROUPR) | 1 << i);
+        write(sgi + GICD_ISENABLER, 1 << i);
+        return;
+    }
+    // SAFETY: byte-wide priority registers are allowed by the spec.
+    unsafe { ((gicd + GICD_IPRIORITYR + i) as *mut u8).write_volatile(0) };
+    if version() == 3 {
+        let group = gicd + GICD_IGROUPR + (i / 32) * 4;
+        write(group, read(group) | 1 << (i % 32));
+        // Route to core 0 (affinity 0.0.0.0); gen runs on one core.
+        // SAFETY: GICD_IROUTER<n> is a 64-bit register in the distributor.
+        unsafe { ((gicd + GICD_IROUTER + i * 8) as *mut u64).write_volatile(0) };
+    }
+    write(gicd + GICD_ISENABLER + (i / 32) * 4, 1 << (i % 32));
 }
 
 /// Take the highest-priority pending interrupt.
 pub fn acknowledge() -> u32 {
-    read(GICC + GICC_IAR) & 0x3ff
+    if version() == 3 {
+        let iar: u64;
+        // SAFETY: reading IAR acknowledges the interrupt, which the caller
+        // completes with `end_of_interrupt`.
+        unsafe { asm!("mrs {}, icc_iar1_el1", out(reg) iar) };
+        iar as u32 & 0xff_ffff
+    } else {
+        read(board::GIC.cpu_interface + GICC_IAR) & 0x3ff
+    }
 }
 
 /// Tell the GIC we finished handling `id`.
 pub fn end_of_interrupt(id: u32) {
-    write(GICC + GICC_EOIR, id);
+    if version() == 3 {
+        // SAFETY: completes an interrupt this core acknowledged.
+        unsafe { asm!("msr icc_eoir1_el1, {}", "isb", in(reg) id as u64) };
+    } else {
+        write(board::GIC.cpu_interface + GICC_EOIR, id);
+    }
+}
+
+mod v3 {
+    use super::*;
+
+    /// This core's redistributor. gen runs on core 0, whose frame is first;
+    /// walking the frames and matching affinity would be needed for others.
+    pub fn redistributor() -> usize {
+        board::GIC.redistributors
+    }
+
+    pub fn init() {
+        let gicd = board::GIC.distributor;
+        // Affinity routing on, both group-1 enables (bits 0 and 1 cover
+        // the secure and non-secure views of the register), so this works
+        // with and without a separate secure world.
+        write(gicd + GICD_CTLR, (1 << 4) | 0b11);
+        while read(gicd + GICD_CTLR) & (1 << 31) != 0 {} // RWP: write pending
+
+        let rd = redistributor();
+        // Wake the redistributor so it forwards interrupts to the core.
+        write(rd + GICR_WAKER, read(rd + GICR_WAKER) & !GICR_WAKER_PROCESSOR_SLEEP);
+        while read(rd + GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP != 0 {}
+
+        // SAFETY: configures this core's own GIC CPU interface. SRE must be
+        // set before any other ICC register is touched; an ISB makes it
+        // take effect. If EL2 left ICC_SRE_EL2.Enable clear, the write is
+        // ignored and the check below panics with a clear message.
+        let sre: u64;
+        unsafe {
+            asm!(
+                "mrs {t}, icc_sre_el1",
+                "orr {t}, {t}, #1",
+                "msr icc_sre_el1, {t}",
+                "isb",
+                "mrs {t}, icc_sre_el1",
+                t = out(reg) sre,
+            );
+        }
+        assert!(sre & 1 != 0, "gic: EL2 did not allow the GICv3 system registers at EL1");
+        // SAFETY: as above.
+        unsafe {
+            asm!(
+                "msr icc_pmr_el1, {pmr}",   // let every priority through
+                "msr icc_bpr1_el1, xzr",    // no priority grouping
+                "msr icc_igrpen1_el1, {on}", // deliver group-1 interrupts
+                "isb",
+                pmr = in(reg) 0xffu64,
+                on = in(reg) 1u64,
+            );
+        }
+    }
 }

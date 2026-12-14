@@ -13,6 +13,7 @@ mod a2ui_process;
 mod a2ui_schema;
 mod appfunctions;
 mod blk;
+mod board;
 mod cell;
 mod cells_builtin;
 #[cfg(feature = "conformance")]
@@ -88,7 +89,7 @@ _start:
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
     println!("gen: hello from the kernel");
-    println!("gen: running at EL{}", current_el());
+    println!("gen: running at EL{} on {}", current_el(), board::NAME);
 
     exceptions::init();
     mmu::init();
@@ -97,7 +98,7 @@ extern "C" fn kmain() -> ! {
         mmu::USER_WINDOW,
         mmu::USER_WINDOW_SIZE / 1024
     );
-    for va in [0x0900_0000u64, 0x4008_0000, mmu::USER_WINDOW, 0x8000_0000] {
+    for va in [board::UART_PL011 as u64, 0x4008_0000, mmu::USER_WINDOW, 0x8000_0000] {
         match mmu::translate(va) {
             Some(pa) => println!("gen:   {va:#011x} -> {pa:#011x}"),
             None => println!("gen:   {va:#011x} -> unmapped"),
@@ -107,6 +108,7 @@ extern "C" fn kmain() -> ! {
     unsafe { asm!("brk #42") };
 
     gic::init();
+    println!("gen: interrupt controller GICv{}", gic::version());
     timer::init();
     irq::enable();
     while timer::ticks() < 3 {

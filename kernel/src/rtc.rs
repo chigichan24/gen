@@ -1,13 +1,13 @@
-//! PL031 real-time clock on QEMU `virt`, for A2UI timestamps.
+//! PL031 real-time clock at `board::RTC_PL031`, for A2UI timestamps.
 
 use alloc::format;
 use alloc::string::String;
 
-const PL031_DR: usize = 0x0901_0000;
+const PL031_DR: usize = crate::board::RTC_PL031; // data register at offset 0
 
 /// Seconds since the Unix epoch.
 pub fn now() -> u64 {
-    // SAFETY: the PL031 data register on QEMU `virt`.
+    // SAFETY: the board's PL031 data register.
     unsafe { (PL031_DR as *const u32).read_volatile() as u64 }
 }
 

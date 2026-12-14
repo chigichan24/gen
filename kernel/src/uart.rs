@@ -1,11 +1,11 @@
-//! Minimal driver for the PL011 UART that QEMU `virt` maps at 0x0900_0000.
+//! Minimal driver for a PL011 UART at `board::UART_PL011`.
 //!
 //! QEMU's model is ready after reset, so we only write to the data register.
 //! Real hardware needs baud-rate and line-control setup first.
 
 use core::fmt;
 
-const PL011_BASE: usize = 0x0900_0000;
+const PL011_BASE: usize = crate::board::UART_PL011;
 const DR: usize = 0x00; // data register
 const FR: usize = 0x18; // flag register
 const FR_TXFF: u32 = 1 << 5; // transmit FIFO full
@@ -19,7 +19,7 @@ impl Uart {
     }
 
     pub fn put_byte(&mut self, byte: u8) {
-        // SAFETY: the address is the PL011 MMIO region on QEMU `virt`,
+        // SAFETY: the address is the board's PL011 MMIO region,
         // and only this single-core boot path touches it so far.
         unsafe {
             while Self::reg(FR).read_volatile() & FR_TXFF != 0 {}
@@ -31,7 +31,7 @@ impl Uart {
 impl Uart {
     /// A byte typed on the serial console, if one is waiting.
     pub fn try_read_byte(&mut self) -> Option<u8> {
-        // SAFETY: PL011 MMIO on QEMU `virt`.
+        // SAFETY: the board's PL011 MMIO region.
         unsafe {
             if Self::reg(FR).read_volatile() & FR_RXFE != 0 {
                 None

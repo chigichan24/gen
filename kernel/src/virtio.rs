@@ -1,16 +1,17 @@
 //! virtio over MMIO (version 2, "modern"), as provided by QEMU `virt`.
 //!
-//! QEMU maps 32 transports at 0x0a00_0000, 0x200 bytes apart. Each one is
-//! either empty (device id 0) or holds one device. Requests are polled: we
-//! put buffers on a virtqueue, notify the device, and spin until it answers.
+//! The board maps a row of transports (on QEMU `virt`, 32 at 0x0a00_0000,
+//! 0x200 bytes apart; see `board`). Each one is either empty (device id 0)
+//! or holds one device. Requests are polled: we put buffers on a virtqueue,
+//! notify the device, and spin until it answers.
 
 use alloc::alloc::{alloc_zeroed, Layout};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
-const BASE: usize = 0x0a00_0000;
-const STRIDE: usize = 0x200;
-const SLOTS: usize = 32;
+const BASE: usize = crate::board::VIRTIO_MMIO_BASE;
+const STRIDE: usize = crate::board::VIRTIO_MMIO_STRIDE;
+const SLOTS: usize = crate::board::VIRTIO_MMIO_SLOTS;
 
 const MAGIC: usize = 0x000;
 const VERSION: usize = 0x004;

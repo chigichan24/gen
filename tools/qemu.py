@@ -10,6 +10,7 @@ Examples:
   tools/qemu.py --model fake --disk tmp/gen.img   # keep the Store across runs
   tools/qemu.py --model manual --control tmp/ctl  # you are the model; drive
                                                   # QEMU by appending to tmp/ctl
+  tools/qemu.py --gic 3                          # with a GICv3, like a phone SoC
   tools/qemu.py --model fake --provider stub      # with the stub external
                                                   # provider (docs/providers.md)
   tools/qemu.py --model fake --provider /tmp/p.sock  # with a provider that
@@ -138,6 +139,8 @@ def main():
                     help="file of commands to follow until 'quit' (see above)")
     ap.add_argument("--disk",
                     help="raw disk image for the Store (created if missing)")
+    ap.add_argument("--gic", choices=["2", "3"], default="2",
+                    help="interrupt controller version (QEMU virt gic-version)")
     ap.add_argument("--provider",
                     help="external provider: 'stub', or the Unix socket a provider listens on")
     args = ap.parse_args()
@@ -159,8 +162,8 @@ def main():
 
         threading.Thread(target=accept, daemon=True).start()
     cmd = [
-        "qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a72",
-        "-m", "128M", "-semihosting", "-display", "none",
+        "qemu-system-aarch64", "-machine", f"virt,gic-version={args.gic}",
+        "-cpu", "cortex-a72", "-m", "128M", "-semihosting", "-display", "none",
         "-serial", "stdio" if args.interactive else "pipe:" + os.path.join(tmp, "serial"),
         "-monitor", "none",
         "-global", "virtio-mmio.force-legacy=false",
