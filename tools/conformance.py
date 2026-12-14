@@ -445,7 +445,7 @@ def build():
         cwd=os.path.join(ROOT, "kernel"), check=True)
 
 
-def boot_and_serve(queue, results, log, timeout, provider_mode="stub"):
+def boot_and_serve(queue, results, log, timeout, provider_mode="stub", guest=None):
     """Boot once and serve cases from `queue` until the kernel stops.
     Returns the case it was running if the kernel died during one.
 
@@ -483,8 +483,13 @@ def boot_and_serve(queue, results, log, timeout, provider_mode="stub"):
         "-device", "virtconsole,chardev=provider,bus=providerbus.0",
         "-kernel", KERNEL,
     ]
-    if provider_mode == "none":
+    if provider_mode == "none" or (guest and provider_mode == "stub"):
         cmd = cmd[:cmd.index("virtio-serial-device,id=providerbus") - 1] + ["-kernel", KERNEL]
+    if guest and provider_mode == "stub":
+        # The provider is the guest under gen's hypervisor instead of the
+        # stub on the host (docs/hypervisor.md); gen finds the bundle at
+        # guest physical 0x5400_0000 (kernel/src/guest.rs).
+        cmd += ["-device", f"loader,file={guest},addr=0x54000000,force-raw=on"]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     srv.settimeout(timeout)
     current = None
@@ -524,12 +529,12 @@ def boot_and_serve(queue, results, log, timeout, provider_mode="stub"):
     return current
 
 
-def run(cases, timeout):
+def run(cases, timeout, guest=None):
     results, log = {}, []
     for mode in ("stub", "none", "silent"):
         queue = [c for c in cases if not c.skip and c.provider == mode]
         while queue:
-            died_on = boot_and_serve(queue, results, log, timeout, mode)
+            died_on = boot_and_serve(queue, results, log, timeout, mode, guest)
             if died_on is not None:
                 results[died_on.name] = None  # the kernel crashed or hung on it
     return results, "".join(log)
@@ -543,6 +548,8 @@ def main():
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--timeout", type=float, default=30, help="seconds the kernel may stay silent")
     ap.add_argument("--report", help="write a JSON report here")
+    ap.add_argument("--guest", help="a guest bundle whose provider replaces the stub (gen-AppFunctions "
+                    "builds it); use with -k provider")
     args = ap.parse_args()
 
     cases = a2ui_cases() + metadata_cases() + gen_cases()
@@ -551,7 +558,7 @@ def main():
     if not args.no_build:
         build()
     started = time.time()
-    results, log = run(cases, args.timeout)
+    results, log = run(cases, args.timeout, args.guest and os.path.abspath(args.guest))
 
     outcome = {}
     for c in cases:

@@ -54,9 +54,11 @@ in stages; the protocol does not:
    then needs nothing from a host, and the guest can reach nothing in gen
    except this link.
 
-Stage 3 is the expensive one: a hypervisor in gen's kernel and an Android
-guest image. It is listed here so the protocol is designed for it, not
-because it is scheduled.
+Stage 3 is under way ([hypervisor.md](hypervisor.md)): gen's hypervisor
+runs a Linux guest whose provider answers over a virtio console and passes
+the `providers` suite. The Android guest is next. The protocol has not
+changed; the only difference is at the start: a guest needs time to boot,
+so gen repeats `hello` until the guest's boot deadline (60 s).
 
 ## Protocol: gen-provider/1
 

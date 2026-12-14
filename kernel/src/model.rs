@@ -8,6 +8,7 @@
 //! The same host link also offers a `Toolchain` (an assembler for Cells).
 //! It sits behind its own interface so it can move on-device separately.
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -93,14 +94,40 @@ pub struct Proved {
     pub expected: String,
 }
 
-/// Request/response over virtio-console, one JSON line each way.
+/// A byte pipe that carries lines: a virtio-console to the host, or the
+/// console gen gives a guest (`guest::GuestLink`).
+pub trait LineLink {
+    fn send_line(&mut self, line: &str);
+    /// The next complete line, if one has arrived.
+    fn try_line(&mut self) -> Option<String>;
+    /// Nothing has arrived: let time pass until something might have.
+    fn idle(&mut self) {
+        // SAFETY: sleeps until the next interrupt.
+        unsafe { core::arch::asm!("wfi") };
+    }
+}
+
+impl LineLink for Console {
+    fn send_line(&mut self, line: &str) {
+        Console::send_line(self, line)
+    }
+    fn try_line(&mut self) -> Option<String> {
+        Console::try_line(self)
+    }
+}
+
+/// Request/response over a line link, one JSON line each way.
 pub struct HostLink {
-    console: Console,
+    console: Box<dyn LineLink>,
     next_id: u64,
 }
 
 impl HostLink {
     pub fn new(console: Console) -> Rc<RefCell<HostLink>> {
+        Self::over(Box::new(console))
+    }
+
+    pub fn over(console: Box<dyn LineLink>) -> Rc<RefCell<HostLink>> {
         Rc::new(RefCell::new(HostLink { console, next_id: 1 }))
     }
 
@@ -114,7 +141,8 @@ impl HostLink {
         let id = self.next_id;
         self.next_id += 1;
         request["id"] = json!(id);
-        self.console.send_line(&request.to_string());
+        let sent = request.to_string();
+        self.console.send_line(&sent);
         let deadline = ticks.map(|t| crate::timer::ticks() + t);
         loop {
             let line = match self.console.try_line() {
@@ -123,11 +151,13 @@ impl HostLink {
                     return Err(String::from("no reply in time"));
                 }
                 None => {
-                    // SAFETY: sleeps until the next interrupt.
-                    unsafe { core::arch::asm!("wfi") };
+                    self.console.idle();
                     continue;
                 }
             };
+            if line == sent {
+                continue; // our own request, echoed by a terminal on the other end
+            }
             let reply: Value = serde_json::from_str(&line).map_err(|e| alloc::format!("bad reply: {e}"))?;
             if reply["id"].as_u64() != Some(id) {
                 continue; // a late answer to an older request

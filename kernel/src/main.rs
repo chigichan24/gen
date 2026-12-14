@@ -50,6 +50,7 @@ mod stage2;
 mod store;
 mod timer;
 mod uart;
+mod vconsole;
 mod vgic;
 mod virtio;
 mod vm;
@@ -293,9 +294,9 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     }
 }
 
-/// Boot the guest in the bundle QEMU loaded, if any, and let it run until
-/// it powers off (milestone 2 of docs/hypervisor.md: the guest runs to the
-/// end before gen continues).
+/// Boot the guest in the bundle QEMU loaded, if any. It becomes the
+/// external provider (docs/hypervisor.md, M3): `provider::attach` talks to
+/// it, and it runs whenever gen waits for it.
 fn boot_guest() {
     let bundle = match guest::find() {
         Ok(Some(b)) => b,
@@ -306,20 +307,11 @@ fn boot_guest() {
         }
     };
     println!("gen: booting the guest bundle: {}", bundle.cmdline);
-    let mut vm = match guest::boot(&bundle) {
-        Ok(vm) => vm,
-        Err(e) => {
-            println!("gen: cannot boot the guest: {e}");
-            return;
-        }
-    };
-    vm.echo = Some("guest: ");
-    let stop = vm.run(GUEST_BOOT_TICKS);
-    println!("gen: guest stopped: {stop:?}");
+    match guest::boot(&bundle) {
+        Ok(vm) => guest::offer(guest::GuestLink::new(vm)),
+        Err(e) => println!("gen: cannot boot the guest: {e}"),
+    }
 }
-
-/// How long a guest may run at boot: 120 s of gen's ticks.
-const GUEST_BOOT_TICKS: u64 = 120 * timer::TICK_HZ;
 
 
 /// Check, against the device tree the bootloader passed, that the memory

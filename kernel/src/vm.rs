@@ -16,6 +16,7 @@ use core::arch::asm;
 
 use crate::hyp::{self, sys, Context, Exit};
 use crate::stage2::{self, GUEST_IPA_BASE};
+use crate::vconsole::{self, VirtioConsole};
 use crate::vgic::{self, Distributor};
 
 /// The guest's view of its devices, as on QEMU `virt`.
@@ -40,6 +41,9 @@ pub enum Stop {
     Fault(String),
     /// Its time budget ran out. It can run again.
     OutOfTime,
+    /// It wrote a whole line to the provider link (`yield_on_line`). It
+    /// can run again.
+    Line,
 }
 
 pub struct Vm {
@@ -48,6 +52,11 @@ pub struct Vm {
     /// The guest's interrupt controller: GICv2 hosts only, for now.
     gic: Option<Distributor>,
     uart_imsc: u64,
+    /// The guest's end of the provider link.
+    pub link: VirtioConsole,
+    /// Return from `run` as soon as the guest has written a whole line to
+    /// `link`.
+    pub yield_on_line: bool,
     stopped: Option<Stop>,
     line: Vec<u8>,
     /// Every console line the guest wrote, oldest first.
@@ -84,6 +93,8 @@ impl Vm {
             _tables: tables,
             gic: if v2 { Some(Distributor::new()) } else { None },
             uart_imsc: 0,
+            link: VirtioConsole::new(),
+            yield_on_line: false,
             stopped: None,
             line: Vec::new(),
             console: Vec::new(),
@@ -123,6 +134,9 @@ impl Vm {
             if crate::timer::ticks() - start >= ticks {
                 return Stop::OutOfTime;
             }
+            if self.yield_on_line && self.link.from_guest.contains(&b'\n') {
+                return Stop::Line;
+            }
             self.raise_interrupts();
             let exit = hyp::run(&mut self.ctx);
             // A physical interrupt is still pending here, and gen takes it
@@ -133,7 +147,7 @@ impl Vm {
                 Exit::Sync => self.on_trap(),
             };
             if let Some(stop) = stop {
-                if !matches!(stop, Stop::OutOfTime) {
+                if !matches!(stop, Stop::OutOfTime | Stop::Line) {
                     self.flush_line();
                     self.stopped = Some(stop.clone());
                 }
@@ -147,6 +161,8 @@ impl Vm {
     fn raise_interrupts(&mut self) {
         let ctl = self.ctx.sys[sys::CNTV_CTL];
         let uart = self.uart_mis() != 0;
+        self.link.pump();
+        let link = self.link.interrupt();
         let Some(gic) = self.gic.as_mut() else { return };
         if ctl & 0b11 == 0b01 && self.ctx.sys[sys::CNTV_CVAL] <= counter() {
             // Masked until the guest programs it again, so it fires once,
@@ -156,6 +172,9 @@ impl Vm {
         }
         if uart {
             gic.raise(UART_IRQ);
+        }
+        if link {
+            gic.raise(vconsole::IRQ);
         }
     }
 
@@ -233,7 +252,8 @@ impl Vm {
         let write = esr & (1 << 6) != 0;
         let uart = (UART_IPA..UART_IPA + PAGE).contains(&ipa);
         let gicd = self.gic.is_some() && (vgic::GICD_IPA..vgic::GICD_IPA + vgic::GICD_SIZE).contains(&ipa);
-        if !uart && !gicd {
+        let virtio = (vconsole::IPA..vconsole::IPA + vconsole::SIZE).contains(&ipa);
+        if !uart && !gicd && !virtio {
             return Some(Stop::Fault(format!(
                 "{} {ipa:#x}, which is neither its RAM nor a device, at {:#x}",
                 if write { "wrote" } else { "read" },
@@ -249,12 +269,16 @@ impl Vm {
             let value = self.reg(rt) & mask(size);
             if uart {
                 self.uart_write(ipa - UART_IPA, value);
+            } else if virtio {
+                self.link.write(ipa - vconsole::IPA, value as u32);
             } else {
                 self.gic.as_mut().unwrap().write(ipa - vgic::GICD_IPA, size, value);
             }
         } else {
             let value = if uart {
                 self.uart_read(ipa - UART_IPA)
+            } else if virtio {
+                self.link.read(ipa - vconsole::IPA) as u64
             } else {
                 self.gic.as_ref().unwrap().read(ipa - vgic::GICD_IPA, size)
             };

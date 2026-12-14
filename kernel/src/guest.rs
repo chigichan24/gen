@@ -28,6 +28,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::fdt::Fdt;
+use crate::model::LineLink;
+use crate::vm::Stop;
 use crate::isolation::GUEST_RAM_SIZE;
 use crate::stage2::{self, GUEST_IPA_BASE, GUEST_IPA_END};
 use crate::vgic;
@@ -201,6 +203,13 @@ pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>) -> Vec<u8> {
     dt.u32("phandle", CLOCK);
     dt.end();
 
+    dt.begin("virtio_mmio@a000000");
+    dt.str("compatible", "virtio,mmio");
+    dt.u64s("reg", &[crate::vconsole::IPA, crate::vconsole::SIZE]);
+    dt.u32s("interrupts", &[SPI, crate::vconsole::IRQ - 32, LEVEL_HIGH]);
+    dt.empty("dma-coherent");
+    dt.end();
+
     dt.begin("pl011@9000000");
     dt.strs("compatible", &["arm,pl011", "arm,primecell"]);
     dt.u64s("reg", &[UART_IPA, 0x1000]);
@@ -210,4 +219,63 @@ pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>) -> Vec<u8> {
     dt.end();
 
     dt.finish()
+}
+
+/// The provider link to a guest: lines go through the guest's virtio
+/// console (`vconsole.rs`). While gen waits for a reply, the guest runs.
+pub struct GuestLink {
+    pub vm: Vm,
+}
+
+impl LineLink for GuestLink {
+    fn send_line(&mut self, line: &str) {
+        self.vm.link.to_guest.extend(line.as_bytes());
+        self.vm.link.to_guest.push_back(b'\n');
+    }
+
+    fn try_line(&mut self) -> Option<String> {
+        let from = &mut self.vm.link.from_guest;
+        let end = from.iter().position(|&b| b == b'\n')?;
+        let line: Vec<u8> = from.drain(..=end).collect();
+        // A terminal in the guest may end lines with CR LF (and echo what
+        // gen sent that way before the provider makes it raw); the
+        // protocol's lines end at LF.
+        let line = line.strip_suffix(b"\n").unwrap_or(&line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        Some(String::from_utf8_lossy(line).into_owned())
+    }
+
+    fn idle(&mut self) {
+        match self.vm.run(1) {
+            Stop::OutOfTime | Stop::Line => {}
+            // A guest that has stopped answers nothing: let the caller's
+            // deadline pass.
+            _ => {
+                // SAFETY: sleeps until the next interrupt.
+                unsafe { core::arch::asm!("wfi") };
+            }
+        }
+    }
+}
+
+impl GuestLink {
+    pub fn new(mut vm: Vm) -> GuestLink {
+        vm.echo = Some("guest: ");
+        vm.yield_on_line = true;
+        GuestLink { vm }
+    }
+}
+
+static mut LINK: Option<GuestLink> = None;
+
+/// Keep the booted guest as the provider link until `provider::attach`
+/// takes it.
+pub fn offer(link: GuestLink) {
+    // SAFETY: one core; set at boot before `take`.
+    unsafe { *(&raw mut LINK) = Some(link) };
+}
+
+pub fn take() -> Option<GuestLink> {
+    // SAFETY: as for `offer`.
+    unsafe { (*(&raw mut LINK)).take() }
 }

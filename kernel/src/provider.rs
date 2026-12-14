@@ -22,6 +22,7 @@
 //! The provider is optional. Without the link, or if it does not answer the
 //! hello, gen runs exactly as before.
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -41,6 +42,8 @@ pub const PROTOCOL: &str = "gen-provider/1";
 const HELLO_TICKS: u64 = 2 * TICK_HZ;
 const LIST_TICKS: u64 = 10 * TICK_HZ;
 const EXECUTE_TICKS: u64 = 30 * TICK_HZ;
+/// How long a guest provider may take to boot and answer its first hello.
+const GUEST_BOOT_TICKS: u64 = 60 * TICK_HZ;
 
 struct Provider {
     name: String,
@@ -57,11 +60,28 @@ fn provider() -> Option<&'static mut Provider> {
 /// Connect to the provider on the second console, if there is one, and
 /// register its Functions. Returns how many were registered.
 pub fn attach(registry: &mut Registry) -> usize {
-    let Some(console) = Console::init_nth(1) else {
-        return 0;
+    let (link, hello) = if let Some(guest) = crate::guest::take() {
+        // A guest under gen's own hypervisor (docs/hypervisor.md). It needs
+        // time to boot first, and nothing tells gen when its provider has
+        // opened the link, so the hello is repeated until the guest's boot
+        // deadline.
+        let link = HostLink::over(Box::new(guest));
+        let deadline = crate::timer::ticks() + GUEST_BOOT_TICKS;
+        let hello = loop {
+            let hello = link.borrow_mut().request_within(json!({ "type": "hello", "protocol": PROTOCOL }), Some(HELLO_TICKS));
+            if hello.is_ok() || crate::timer::ticks() >= deadline {
+                break hello;
+            }
+        };
+        (link, hello)
+    } else {
+        let Some(console) = Console::init_nth(1) else {
+            return 0;
+        };
+        let link = HostLink::new(console);
+        let hello = link.borrow_mut().request_within(json!({ "type": "hello", "protocol": PROTOCOL }), Some(HELLO_TICKS));
+        (link, hello)
     };
-    let link = HostLink::new(console);
-    let hello = link.borrow_mut().request_within(json!({ "type": "hello", "protocol": PROTOCOL }), Some(HELLO_TICKS));
     let name = match hello {
         Ok(reply) if reply["protocol"] == PROTOCOL => String::from(reply["provider"].as_str().unwrap_or("unnamed")),
         Ok(reply) => {
