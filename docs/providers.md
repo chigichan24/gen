@@ -109,7 +109,8 @@ document it does not accept. The reply is due within 10 seconds.
 `ExecuteAppFunctionResponse`, in the same JSON shapes gen's conformance
 cases use. A failure of the app is an `AppFunctionException`: its
 `errorCode` reaches the caller unchanged. The reply is due within 30
-seconds.
+seconds (120 for a provider in a guest under gen's hypervisor, whose
+first call of an app starts that app on an emulated CPU).
 
 ### error
 

@@ -45,12 +45,17 @@ const LIST_TICKS: u64 = 10 * TICK_HZ;
 /// times slower than on hardware: listing gets longer there.
 const GUEST_LIST_TICKS: u64 = 60 * TICK_HZ;
 const EXECUTE_TICKS: u64 = 30 * TICK_HZ;
+/// The first call of an app in an emulated guest starts its process and
+/// verifies its code as it runs, which took about a minute on QEMU.
+const GUEST_EXECUTE_TICKS: u64 = 120 * TICK_HZ;
 /// How long a guest provider may take to boot and answer its first hello.
 const GUEST_BOOT_TICKS: u64 = 60 * TICK_HZ;
 
 struct Provider {
     name: String,
     link: Rc<RefCell<HostLink>>,
+    /// Runs in a guest under gen's hypervisor (slower deadlines).
+    guest: bool,
 }
 
 static mut PROVIDER: Option<Provider> = None;
@@ -112,8 +117,7 @@ pub fn attach(registry: &mut Registry) -> usize {
         let hello = link.borrow_mut().request_within(hello(), Some(HELLO_TICKS));
         (link, hello)
     };
-    let list_ticks = if guest { GUEST_LIST_TICKS } else { LIST_TICKS };
-    finish(link, hello, registry, list_ticks)
+    finish(link, hello, registry, guest)
 }
 
 /// gen is idle: if a guest provider is still booting, see whether it has
@@ -128,7 +132,7 @@ pub fn poll() {
         Some(Ok(reply)) => {
             // SAFETY: as above.
             let pending = unsafe { (*(&raw mut PENDING)).take() }.expect("pending");
-            let count = finish(pending.link, Ok(reply), crate::function::registry(), GUEST_LIST_TICKS);
+            let count = finish(pending.link, Ok(reply), crate::function::registry(), true);
             if count > 0 {
                 crate::println!("gen: the guest's AppFunctions are ready");
             }
@@ -142,7 +146,8 @@ pub fn poll() {
 }
 
 /// The provider answered `hello`: list its Functions and register them.
-fn finish(link: Rc<RefCell<HostLink>>, hello: Result<Value, String>, registry: &mut Registry, list_ticks: u64) -> usize {
+fn finish(link: Rc<RefCell<HostLink>>, hello: Result<Value, String>, registry: &mut Registry, guest: bool) -> usize {
+    let list_ticks = if guest { GUEST_LIST_TICKS } else { LIST_TICKS };
     let name = match hello {
         Ok(reply) if reply["protocol"] == PROTOCOL => String::from(reply["provider"].as_str().unwrap_or("unnamed")),
         Ok(reply) => {
@@ -176,7 +181,7 @@ fn finish(link: Rc<RefCell<HostLink>>, hello: Result<Value, String>, registry: &
     }
     crate::println!("gen: provider {name}: {count} AppFunctions from {} packages", packages.len());
     // SAFETY: as in `provider`; set once at boot.
-    unsafe { *(&raw mut PROVIDER) = Some(Provider { name, link }) };
+    unsafe { *(&raw mut PROVIDER) = Some(Provider { name, link, guest }) };
     count
 }
 
@@ -243,7 +248,7 @@ pub fn call(package: &str, id: &str, args: &str) -> Result<String, Error> {
     let reply = provider
         .link
         .borrow_mut()
-        .request_within(request, Some(EXECUTE_TICKS))
+        .request_within(request, Some(if provider.guest { GUEST_EXECUTE_TICKS } else { EXECUTE_TICKS }))
         .map_err(|e| unknown(&provider.name, &e))?;
     response(&reply["response"]).map_err(|e| match e {
         Ok(error) => error,
