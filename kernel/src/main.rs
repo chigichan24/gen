@@ -51,6 +51,7 @@ mod store;
 mod timer;
 mod uart;
 mod vconsole;
+mod vgpu;
 mod vblk;
 mod vdev;
 mod vpci;

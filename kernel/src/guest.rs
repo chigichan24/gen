@@ -134,10 +134,17 @@ pub fn boot(bundle: &Bundle) -> Result<Vm, String> {
     // Copy the kernel, then the initrd, out of the bundle. Every range is
     // inside guest RAM and none overlaps the bundle (checked above).
     let mut vm = Vm::new(entry, DTB_IPA);
-    // The disk the host set aside for the guest, if any, in PCI slot 1.
+    // Two log consoles: hvc1, unused, and hvc2, where an Android guest
+    // writes its log (logcat, as on Cuttlefish); gen prints its warnings
+    // and errors and the system server's progress.
+    vm.add_log_console(None, "");
+    vm.add_log_console(Some(android_log_worth_printing), "logcat: ");
+    // The disk the host set aside for the guest, if any.
     if let Some(disk) = crate::blk::Disk::guest() {
         crate::println!("gen: the guest's disk: {} MiB", disk.sectors / 2048);
         vm.pci.add(alloc::boxed::Box::new(crate::vblk::VirtioBlk::new(disk)));
+        // A guest with a disk is Android, which needs a display.
+        vm.pci.add(alloc::boxed::Box::new(crate::vgpu::VirtioGpu));
     }
     copy_within_guest(k_ipa, entry, k_len);
     if i_len > 0 {
@@ -147,6 +154,17 @@ pub fn boot(bundle: &Bundle) -> Result<Vm, String> {
     vm.load(DTB_IPA, &dtb);
     vm.sync_instructions(entry, image_size);
     Ok(vm)
+}
+
+/// A logcat line (`-v threadtime`: date, time, pid, tid, priority, tag) of
+/// priority warning or above, or from the services that tell how far
+/// Android's boot has come.
+fn android_log_worth_printing(line: &str) -> bool {
+    let mut fields = line.split_whitespace().skip(4);
+    let priority = fields.next().unwrap_or("");
+    let tag = fields.next().unwrap_or("");
+    matches!(priority, "W" | "E" | "F")
+        || ["SystemServer", "ActivityManager", "BootReceiver", "AppFunction"].iter().any(|t| tag.starts_with(t))
 }
 
 fn copy_within_guest(from: u64, to: u64, len: u64) {
@@ -352,5 +370,6 @@ fn run_guest(until_line: bool) {
 /// gen has nothing to do until the next interrupt: give the time to the
 /// guest, if there is one, or sleep.
 pub fn idle() {
+    crate::provider::poll();
     run_guest(false);
 }

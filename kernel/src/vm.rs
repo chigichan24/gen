@@ -63,6 +63,9 @@ pub struct Vm {
     pub pci: Pci,
     /// The provider link: the virtio console in PCI slot 0.
     pub link: Rc<RefCell<Pipe>>,
+    /// More virtio consoles, whose output gen reads as logs: each is
+    /// printed line by line through its filter (`None`: dropped).
+    logs: Vec<(Rc<RefCell<Pipe>>, Option<fn(&str) -> bool>, &'static str)>,
     /// Return from `run` as soon as the guest has written a whole line to
     /// `link`.
     pub yield_on_line: bool,
@@ -109,11 +112,35 @@ impl Vm {
             uart_imsc: 0,
             pci,
             link,
+            logs: Vec::new(),
             yield_on_line: false,
             stopped: None,
             line: Vec::new(),
             console: Vec::new(),
             echo: None,
+        }
+    }
+
+    /// Plug in one more virtio console, whose lines gen prints with
+    /// `prefix` when `filter` accepts them. Linux numbers consoles in PCI
+    /// order: the provider link is `hvc0`, the first log `hvc1`, and so on.
+    pub fn add_log_console(&mut self, filter: Option<fn(&str) -> bool>, prefix: &'static str) {
+        let pipe = Rc::new(RefCell::new(Pipe::default()));
+        self.pci.add(Box::new(VirtioConsole { pipe: pipe.clone() }));
+        self.logs.push((pipe, filter, prefix));
+    }
+
+    fn print_logs(&mut self) {
+        for (pipe, filter, prefix) in &self.logs {
+            let mut pipe = pipe.borrow_mut();
+            while let Some(end) = pipe.from_guest.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pipe.from_guest.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&line);
+                let line = line.trim_end();
+                if filter.is_some_and(|keep| keep(line)) {
+                    crate::println!("{prefix}{line}");
+                }
+            }
         }
     }
 
@@ -153,6 +180,7 @@ impl Vm {
                 return Stop::Line;
             }
             self.raise_interrupts();
+            self.print_logs();
             let exit = hyp::run(&mut self.ctx);
             // A physical interrupt is still pending here, and gen takes it
             // now that it runs with interrupts unmasked again.

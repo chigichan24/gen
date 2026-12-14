@@ -57,6 +57,23 @@ fn provider() -> Option<&'static mut Provider> {
     unsafe { (*(&raw mut PROVIDER)).as_mut() }
 }
 
+/// A guest provider that did not answer by its boot deadline: gen keeps
+/// saying hello, every `GUEST_RETRY_TICKS`, while it is idle (`poll`).
+struct Pending {
+    link: Rc<RefCell<HostLink>>,
+    hello: u64,
+    next: u64,
+}
+
+/// How often gen says hello again to a guest provider that is not up yet.
+const GUEST_RETRY_TICKS: u64 = 10 * TICK_HZ;
+
+static mut PENDING: Option<Pending> = None;
+
+fn hello() -> Value {
+    json!({ "type": "hello", "protocol": PROTOCOL })
+}
+
 /// Connect to the provider on the second console, if there is one, and
 /// register its Functions. Returns how many were registered.
 pub fn attach(registry: &mut Registry) -> usize {
@@ -64,24 +81,62 @@ pub fn attach(registry: &mut Registry) -> usize {
         // A guest under gen's own hypervisor (docs/hypervisor.md). It needs
         // time to boot first, and nothing tells gen when its provider has
         // opened the link, so the hello is repeated until the guest's boot
-        // deadline.
+        // deadline, and after it while gen is idle (`poll`).
         let link = HostLink::over(Box::new(guest));
         let deadline = crate::timer::ticks() + GUEST_BOOT_TICKS;
         let hello = loop {
-            let hello = link.borrow_mut().request_within(json!({ "type": "hello", "protocol": PROTOCOL }), Some(HELLO_TICKS));
+            let hello = link.borrow_mut().request_within(hello(), Some(HELLO_TICKS));
             if hello.is_ok() || crate::timer::ticks() >= deadline {
                 break hello;
             }
         };
+        if hello.is_err() {
+            crate::println!("gen: guest provider not up yet; asking again while idle");
+            let id = link.borrow_mut().send(self::hello());
+            let next = crate::timer::ticks() + GUEST_RETRY_TICKS;
+            // SAFETY: as in `provider`.
+            unsafe { *(&raw mut PENDING) = Some(Pending { link, hello: id, next }) };
+            return 0;
+        }
         (link, hello)
     } else {
         let Some(console) = Console::init_nth(1) else {
             return 0;
         };
         let link = HostLink::new(console);
-        let hello = link.borrow_mut().request_within(json!({ "type": "hello", "protocol": PROTOCOL }), Some(HELLO_TICKS));
+        let hello = link.borrow_mut().request_within(hello(), Some(HELLO_TICKS));
         (link, hello)
     };
+    finish(link, hello, registry)
+}
+
+/// gen is idle: if a guest provider is still booting, see whether it has
+/// answered, and say hello again now and then. Never waits, except to list
+/// the Functions of a provider that has just answered.
+pub fn poll() {
+    // SAFETY: as in `provider`; never called re-entrantly (the guest runs
+    // inside, but gen's own code does not).
+    let Some(pending) = (unsafe { (*(&raw mut PENDING)).as_mut() }) else { return };
+    let reply = pending.link.borrow_mut().poll(pending.hello);
+    match reply {
+        Some(Ok(reply)) => {
+            // SAFETY: as above.
+            let pending = unsafe { (*(&raw mut PENDING)).take() }.expect("pending");
+            let count = finish(pending.link, Ok(reply), crate::function::registry());
+            if count > 0 {
+                crate::println!("gen: the guest's AppFunctions are ready");
+            }
+        }
+        _ if crate::timer::ticks() >= pending.next => {
+            pending.hello = pending.link.borrow_mut().send(hello());
+            pending.next = crate::timer::ticks() + GUEST_RETRY_TICKS;
+        }
+        _ => {}
+    }
+}
+
+/// The provider answered `hello`: list its Functions and register them.
+fn finish(link: Rc<RefCell<HostLink>>, hello: Result<Value, String>, registry: &mut Registry) -> usize {
     let name = match hello {
         Ok(reply) if reply["protocol"] == PROTOCOL => String::from(reply["provider"].as_str().unwrap_or("unnamed")),
         Ok(reply) => {

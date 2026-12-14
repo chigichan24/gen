@@ -48,7 +48,9 @@ there is no hypervisor and nothing here runs.
 | UART (PL011) | `0x0900_0000`, SPI 1 | emulated; each line goes to gen's console as `guest: ...` |
 | PCI host bridge | ECAM `0x3f00_0000` (bus 0), memory window `0x1000_0000..0x3eff_0000` | emulated in `vpci.rs` (`pci-host-ecam-generic`): config space and every BAR trap to gen. Slot n interrupts with INTA on SPI 3 + n (INTID 35 + n) |
 | virtio console | PCI slot 0 | `vconsole.rs` behind virtio-pci (modern, one 16 KiB BAR, INTx): the provider link. Linux shows it as `/dev/hvc0` |
-| virtio block | PCI slot 1, if the host gave the guest a disk | `vblk.rs`: the host disk with id `gen-guest` (QEMU `serial=`), passed through request by request with gen's own driver. The Store never touches that disk |
+| virtio consoles | PCI slots 1 and 2 | two more `vconsole.rs` consoles whose lines gen reads as logs (`Vm::add_log_console`): `hvc1`, dropped, and `hvc2`, where Cuttlefish's init writes logcat; gen prints its warnings and errors and the system server's progress as `logcat: ...` |
+| virtio block | PCI slot 3, if the host gave the guest a disk | `vblk.rs`: the host disk with id `gen-guest` (QEMU `serial=`), passed through request by request with gen's own driver. The Store never touches that disk |
+| virtio GPU | PCI slot 4, with the disk (an Android guest) | `vgpu.rs`: 2D, one 720x1280 scanout, no 3D. gen answers every 2D command and shows nothing; Android needs `/dev/dri/card0` or its compositor aborts |
 
 The guest's GIC is the same version as the host's, so the same guest
 kernel runs on QEMU's GICv2 and on a GICv3 like a phone's (Tensor). A guest
@@ -114,10 +116,24 @@ tools/qemu.py --guest cf.bundle --guest-gib 2 --guest-disk cf.disk --gic 3 --sec
 
 With that, on QEMU (TCG, no KVM), Android's kernel boots, first-stage init
 finds its partitions on the virtio-blk disk, mounts `system`, `vendor` and
-the rest from `super` with dm-verity, second-stage init formats and
-encrypts `userdata` on first boot, and zygote starts after about two and
-a half minutes of guest time. HALs that need a Cuttlefish host service
-(Bluetooth and the like) crash and are restarted.
+the rest from `super`, second-stage init formats and encrypts `userdata`
+on first boot, and zygote starts after about two and a half minutes of
+guest time. HALs that need a Cuttlefish host service (Bluetooth and the
+like) crash and are restarted.
+
+Graphics are set up as Cuttlefish's `--gpu_mode=guest_swiftshader` does:
+gen's virtio GPU is 2D only, the guest renders on its CPU (SwiftShader
+behind ANGLE, gralloc `minigbm`) and the ranchu composer drives the
+display over DRM. Without a GPU, SurfaceFlinger aborted on start and
+took zygote down with it, over and over.
+
+`cf_disk.py --bridge` also installs the AppFunctions bridge
+(gen-AppFunctions' `guest/android/bridge`, stage 2 of providers.md): a
+`gen` partition holds the binary, and `odm` is rebuilt with an init script
+that mounts it and starts the bridge on `/dev/hvc0` once Android has
+booted (`sys.boot_completed`). dm-verity is switched off in `vbmeta`, as
+`adb disable-verity` does, so the changed `odm` is accepted; the
+bootconfig says the device is unlocked.
 
 The bundle (66 MiB) does not fit in the first part of guest RAM, so QEMU
 loads it at the start of the high part (`BUNDLE_HIGH_IPA`), which gen also
@@ -135,7 +151,10 @@ written a whole line.
 
 Nothing tells gen when the provider inside the guest has opened the link,
 so gen repeats `hello` (each with the usual 2 s deadline) until one is
-answered or the guest's 60 s boot deadline passes. A terminal in the guest
+answered or the guest's 60 s boot deadline passes. An Android guest takes
+many minutes to boot, so after the deadline gen keeps the link and says
+hello again every 10 s while it is idle (`provider::poll`, without
+waiting); the provider's Functions are registered when it answers. A terminal in the guest
 may echo what gen sent before the provider makes it raw; gen skips a line
 identical to its request, and drops a CR before the LF.
 

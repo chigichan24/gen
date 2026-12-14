@@ -120,6 +120,9 @@ impl LineLink for Console {
 pub struct HostLink {
     console: Box<dyn LineLink>,
     next_id: u64,
+    /// The last request sent, as sent: a terminal on the other end may echo
+    /// it back.
+    sent: String,
 }
 
 impl HostLink {
@@ -128,7 +131,7 @@ impl HostLink {
     }
 
     pub fn over(console: Box<dyn LineLink>) -> Rc<RefCell<HostLink>> {
-        Rc::new(RefCell::new(HostLink { console, next_id: 1 }))
+        Rc::new(RefCell::new(HostLink { console, next_id: 1, sent: String::new() }))
     }
 
     pub fn request(&mut self, request: Value) -> Result<Value, String> {
@@ -137,36 +140,51 @@ impl HostLink {
 
     /// Like `request`, but give up after `ticks` timer ticks without a
     /// reply (`timer::TICK_HZ` per second).
-    pub fn request_within(&mut self, mut request: Value, ticks: Option<u64>) -> Result<Value, String> {
+    pub fn request_within(&mut self, request: Value, ticks: Option<u64>) -> Result<Value, String> {
+        let id = self.send(request);
+        let deadline = ticks.map(|t| crate::timer::ticks() + t);
+        loop {
+            if let Some(reply) = self.poll(id) {
+                return reply;
+            }
+            if deadline.is_some_and(|d| crate::timer::ticks() >= d) {
+                return Err(String::from("no reply in time"));
+            }
+            self.console.idle();
+        }
+    }
+
+    /// Send a request without waiting; `poll` with the id it returns.
+    pub fn send(&mut self, mut request: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         request["id"] = json!(id);
-        let sent = request.to_string();
-        self.console.send_line(&sent);
-        let deadline = ticks.map(|t| crate::timer::ticks() + t);
-        loop {
-            let line = match self.console.try_line() {
-                Some(line) => line,
-                None if deadline.is_some_and(|d| crate::timer::ticks() >= d) => {
-                    return Err(String::from("no reply in time"));
-                }
-                None => {
-                    self.console.idle();
-                    continue;
-                }
-            };
-            if line == sent {
-                continue; // our own request, echoed by a terminal on the other end
+        self.sent = request.to_string();
+        self.console.send_line(&self.sent);
+        id
+    }
+
+    /// The reply to request `id`, if it has arrived. Lines that are not it
+    /// (a terminal's echo of a request, a late answer to an older one) are
+    /// dropped.
+    pub fn poll(&mut self, id: u64) -> Option<Result<Value, String>> {
+        while let Some(line) = self.console.try_line() {
+            if line == self.sent {
+                continue; // our own request, echoed
             }
-            let reply: Value = serde_json::from_str(&line).map_err(|e| alloc::format!("bad reply: {e}"))?;
+            let reply: Value = match serde_json::from_str(&line) {
+                Ok(reply) => reply,
+                Err(e) => return Some(Err(alloc::format!("bad reply: {e}"))),
+            };
             if reply["id"].as_u64() != Some(id) {
-                continue; // a late answer to an older request
+                continue;
             }
             if reply["type"] == "error" {
-                return Err(String::from(reply["error"].as_str().unwrap_or("host error")));
+                return Some(Err(String::from(reply["error"].as_str().unwrap_or("host error"))));
             }
-            return Ok(reply);
+            return Some(Ok(reply));
         }
+        None
     }
 }
 
