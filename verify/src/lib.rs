@@ -76,6 +76,27 @@ mod tests {
         assert_eq!(w(RAM_START, El::El1, Access::Execute), Walk::Allowed { pa: RAM_START, device: false });
     }
 
+    #[cfg(feature = "board-pixel8")]
+    #[test]
+    fn pixel8_layout() {
+        let (l1, l2) = tables();
+        let w = |va, el, a| walk(&l1, &l2, RAM_START + 0x10_0000, va, el, a);
+        // The bootloader's splash framebuffer, in the fourth GiB.
+        let fb = 0xfac0_0000;
+        assert_eq!(w(fb, El::El1, Access::Write), Walk::Allowed { pa: fb, device: true });
+        assert_eq!(w(fb, El::El0, Access::Read), Walk::Fault);
+        assert_eq!(w(fb, El::El1, Access::Execute), Walk::Fault);
+        // GIC, watchdog and display controller, below 1 GiB.
+        for reg in [0x1040_0000, 0x1006_0000, 0x1947_0030] {
+            assert_eq!(w(reg, El::El1, Access::Write), Walk::Allowed { pa: reg, device: true });
+        }
+        // Firmware-reserved RAM between gen's GiBs is not mapped at all.
+        assert_eq!(w(0x8000_0000, El::El1, Access::Read), Walk::Fault);
+        assert_eq!(w(0x8_8000_0000, El::El1, Access::Read), Walk::Fault);
+        // gen runs above 4 GiB.
+        assert_eq!(w(RAM_START, El::El1, Access::Execute), Walk::Allowed { pa: RAM_START, device: false });
+    }
+
     /// `Policy` keeps one `Entry` per package and changes only the package
     /// an event names (the harnesses in permission.rs check `Entry`).
     #[test]

@@ -29,6 +29,7 @@ codegen-units = 1
 conformance = []
 # isolation.rs picks its memory layout by board; the demo uses QEMU's.
 board-pixel4 = []
+board-pixel8 = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

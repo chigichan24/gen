@@ -38,7 +38,10 @@ pub const FRAMEBUFFER: Option<Framebuffer> = Some(Framebuffer {
 /// The Qualcomm APSS watchdog (sm8150.dtsi: watchdog@17c10000). If the
 /// bootloader leaves it running it resets the phone unless petted, so gen
 /// pets it on every timer tick (`timer::on_tick`).
-pub const WATCHDOG_QCOM: Option<usize> = Some(0x17c1_0000);
+pub const WATCHDOG: super::Watchdog = super::Watchdog::Qualcomm(0x17c1_0000);
+
+/// The bootloader leaves the panel refreshing from the framebuffer.
+pub const DISPLAY_KICK: Option<super::DisplayKick> = None;
 
 /// No virtio on real hardware.
 pub const VIRTIO_MMIO_BASE: usize = 0;

@@ -188,6 +188,7 @@ impl Gpu {
         if let Backend::Framebuffer(fb) = self.backend {
             let (width, height) = (self.width, self.height);
             crate::framebuffer::blit_scaled(&fb, self.pixels(), width, height);
+            crate::framebuffer::show();
             return;
         }
         let full = self.full();

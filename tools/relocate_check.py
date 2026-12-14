@@ -37,7 +37,11 @@ def run(image, link, load):
     span_lo = min(link, load) & ~(MIB - 1)
     span_hi = (max(link, load) + len(image) + 2 * MIB) & ~(MIB - 1)
     uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
-    uc.mem_map(span_lo, span_hi - span_lo)
+    if span_hi - span_lo <= 1 << 30:
+        uc.mem_map(span_lo, span_hi - span_lo)
+    else:  # far apart (a board whose RAM is above 4 GiB): map each end
+        for base in (load, link):
+            uc.mem_map(base & ~(MIB - 1), (len(image) + 4 * MIB) & ~(MIB - 1))
     uc.mem_write(load, image)
     uc.reg_write(UC_ARM64_REG_X0, DEVICE_TREE)
     done = []
@@ -74,6 +78,9 @@ def main():
         "far below": link - size - 4 * MIB,
         "far above": link + size + 4 * MIB,
     }
+    if link >= 1 << 32:
+        # The kernel lives above 4 GiB (Pixel 8); the bootloader loads it low.
+        cases["below 4 GiB, where the bootloader loads it"] = 0x8008_0000
     failed = 0
     for name, load in cases.items():
         error = run(image, link, load)

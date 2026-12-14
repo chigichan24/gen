@@ -34,7 +34,8 @@ pub const FRAMEBUFFER: Option<Framebuffer> = Some(Framebuffer {
 pub const CAN_EXIT: bool = cfg!(not(feature = "simple-framebuffer"));
 
 /// No watchdog to pet.
-pub const WATCHDOG_QCOM: Option<usize> = None;
+pub const WATCHDOG: super::Watchdog = super::Watchdog::None;
+pub const DISPLAY_KICK: Option<super::DisplayKick> = None;
 
 pub const GIC: GicRegions = GicRegions {
     distributor: 0x0800_0000,

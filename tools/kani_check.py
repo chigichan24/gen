@@ -24,7 +24,8 @@ VERIFY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))
 
 
 # cargo arguments that select each board (verify/Cargo.toml features).
-BOARDS = {"QEMU virt": [], "Pixel 4": ["--features", "board-pixel4"]}
+BOARDS = {"QEMU virt": [], "Pixel 4": ["--features", "board-pixel4"],
+          "Pixel 8": ["--features", "board-pixel8"]}
 
 
 def main(argv):

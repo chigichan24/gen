@@ -56,4 +56,5 @@ pub fn show(title: &str, alarm: bool) {
         let y = LINE * (row as u32 + 1) + 4;
         framebuffer::text(&fb, 8, y, SCALE, text.trim_end_matches('\r'), color, BACKGROUND);
     }
+    framebuffer::show();
 }

@@ -11,6 +11,18 @@ fn row(fb: &Framebuffer, y: u32) -> *mut u32 {
     (fb.base + (y * fb.stride) as usize) as *mut u32
 }
 
+/// Make what was drawn reach the panel. Video-mode panels (Pixel 4,
+/// QEMU) scan memory out continuously and need nothing; a command-mode
+/// panel (Pixel 8) only refreshes when its display controller is told to,
+/// which the board's `DISPLAY_KICK` register write does.
+pub fn show() {
+    if let Some(kick) = crate::board::DISPLAY_KICK {
+        // SAFETY: a display-controller register the board names; it is in a
+        // device block of the kernel's map.
+        unsafe { (kick.register as *mut u32).write_volatile(kick.value) };
+    }
+}
+
 /// Fill the whole framebuffer with one colour.
 pub fn clear(fb: &Framebuffer, color: u32) {
     for y in 0..fb.height {

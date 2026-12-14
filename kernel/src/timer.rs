@@ -54,13 +54,22 @@ pub fn on_tick() {
     arm_next_tick();
 }
 
-/// Restart the board's watchdog count, if it has one. Writing 1 to the
-/// reset register (offset 4, as in Linux's qcom-wdt) does nothing else, so
-/// it is harmless when the bootloader left the watchdog off.
+/// Restart the board's watchdog count, if it has one. Both kinds of write
+/// only restart the count (as Linux's qcom-wdt and s3c2410_wdt do), so they
+/// are harmless when the bootloader left the watchdog off.
 fn pet_watchdog() {
-    if let Some(base) = board::WATCHDOG_QCOM {
-        // SAFETY: the board's watchdog MMIO region.
-        unsafe { ((base + 4) as *mut u32).write_volatile(1) };
+    // SAFETY: the board's watchdog MMIO regions.
+    unsafe {
+        match board::WATCHDOG {
+            board::Watchdog::None => {}
+            board::Watchdog::Qualcomm(base) => ((base + 4) as *mut u32).write_volatile(1),
+            board::Watchdog::Samsung(bases) => {
+                for &base in bases {
+                    let reload = ((base + 4) as *const u32).read_volatile();
+                    ((base + 8) as *mut u32).write_volatile(reload);
+                }
+            }
+        }
     }
 }
 

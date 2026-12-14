@@ -23,9 +23,9 @@
 // board is compiled in; tools/kani_check.py runs them for every board.
 
 /// QEMU `virt`: RAM from 1 GiB, every device below it.
-#[cfg(not(feature = "board-pixel4"))]
+#[cfg(not(any(feature = "board-pixel4", feature = "board-pixel8")))]
 pub const RAM_START: u64 = 0x4000_0000;
-#[cfg(not(feature = "board-pixel4"))]
+#[cfg(not(any(feature = "board-pixel4", feature = "board-pixel8")))]
 pub const DEVICE_GIBS: [u64; 1] = [0];
 
 /// Pixel 4: peripherals below 1 GiB, the bootloader's framebuffer in the
@@ -36,6 +36,16 @@ pub const DEVICE_GIBS: [u64; 1] = [0];
 pub const RAM_START: u64 = 0xc000_0000;
 #[cfg(feature = "board-pixel4")]
 pub const DEVICE_GIBS: [u64; 2] = [0, 2];
+
+/// Pixel 8: peripherals below 1 GiB, the bootloader's framebuffer at
+/// 0xfac0_0000 in the fourth GiB (device memory, as on the Pixel 4), and
+/// gen at 36 GiB, in the third of its four 2 GiB RAM banks (0x8000_0000,
+/// 0x8_8000_0000, 0x9_0000_0000, 0x9_8000_0000), away from the firmware
+/// carve-outs in the first; the device tree check confirms it is free.
+#[cfg(feature = "board-pixel8")]
+pub const RAM_START: u64 = 0x9_0000_0000;
+#[cfg(feature = "board-pixel8")]
+pub const DEVICE_GIBS: [u64; 2] = [0, 3];
 
 pub const RAM_SIZE: u64 = 128 * 1024 * 1024; // matches `-m 128M`
 pub const BLOCK_2M: u64 = 2 * 1024 * 1024;

@@ -36,6 +36,8 @@ linked_list_allocator = { version = "0.10", default-features = false }
 conformance = []
 # Build for the Google Pixel 4 instead of QEMU virt (docs/hardware.md).
 board-pixel4 = []
+# Build for the Google Pixel 8 instead of QEMU virt (docs/hardware.md).
+board-pixel8 = []
 # Tick with the virtual timer on QEMU, as on Snapdragon phones (tools/boot_check.py).
 virtual-timer = []
 # QEMU with a phone-like framebuffer in RAM instead of virtio-gpu (tools/boot_check.py).

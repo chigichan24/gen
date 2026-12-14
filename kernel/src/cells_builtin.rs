@@ -41,7 +41,8 @@ cell_hello_end:
 // Tries to reach kernel memory twice: through a system call, then directly.
 .global cell_snoop_start, cell_snoop_end
 cell_snoop_start:
-    movz    x0, #{kernel_hi}, lsl #16 // the kernel image
+    movz    x0, #{kernel_16}, lsl #16 // the kernel image
+    movk    x0, #{kernel_32}, lsl #32
     mov     x1, #16
     mov     x8, #1                  // log(kernel address) must be refused
     svc     #0
@@ -50,7 +51,8 @@ cell_snoop_start:
     mov     x1, #(2f - 1f)
     mov     x8, #1
     svc     #0
-3:  movz    x0, #{kernel_hi}, lsl #16
+3:  movz    x0, #{kernel_16}, lsl #16
+    movk    x0, #{kernel_32}, lsl #32
     ldr     x1, [x0]                // must fault: kernel memory is EL1-only
     mov     x0, #0
     mov     x8, #0
@@ -192,13 +194,14 @@ cell_relay_start:
 .balign 4
 cell_relay_end:
 "#,
-    kernel_hi = const KERNEL_IMAGE >> 16,
+    kernel_16 = const (KERNEL_IMAGE >> 16) & 0xffff,
+    kernel_32 = const KERNEL_IMAGE >> 32,
     window_hi = const crate::isolation::USER_WINDOW_SIZE >> 16,
 );
 
 /// Where the kernel image starts; 'snoop' tries to reach it.
 pub const KERNEL_IMAGE: u64 = crate::isolation::RAM_START + 0x8_0000;
-const _: () = assert!(KERNEL_IMAGE & 0xffff == 0 && KERNEL_IMAGE >> 32 == 0, "one movz must load it");
+const _: () = assert!(KERNEL_IMAGE & 0xffff == 0 && KERNEL_IMAGE >> 48 == 0, "movz + movk must load it");
 
 pub fn clock() -> &'static [u8] {
     cell_bytes!(cell_clock_start, cell_clock_end)

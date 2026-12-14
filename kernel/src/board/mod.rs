@@ -7,15 +7,23 @@
 //! board uses (where RAM is, which address ranges are devices) is in
 //! `isolation.rs`, next to the proofs about it. See docs/hardware.md.
 
-#[cfg(not(feature = "board-pixel4"))]
+#[cfg(not(any(feature = "board-pixel4", feature = "board-pixel8")))]
 mod qemu_virt;
-#[cfg(not(feature = "board-pixel4"))]
+#[cfg(not(any(feature = "board-pixel4", feature = "board-pixel8")))]
 pub use qemu_virt::*;
 
 #[cfg(feature = "board-pixel4")]
 mod pixel4;
 #[cfg(feature = "board-pixel4")]
 pub use pixel4::*;
+
+#[cfg(feature = "board-pixel8")]
+mod pixel8;
+#[cfg(feature = "board-pixel8")]
+pub use pixel8::*;
+
+#[cfg(all(feature = "board-pixel4", feature = "board-pixel8"))]
+compile_error!("choose one board feature");
 
 /// Where the interrupt controller lives. Which GIC version is present is
 /// read from the hardware at boot (`gic::init`), so one kernel image runs
@@ -51,4 +59,26 @@ pub struct Framebuffer {
     pub height: u32,
     /// Bytes from one row to the next.
     pub stride: u32,
+}
+
+/// A watchdog the bootloader may leave running, which resets the phone
+/// unless gen restarts its count (`timer::on_tick` does, on every tick).
+#[allow(dead_code)] // each board uses one variant
+#[derive(Clone, Copy)]
+pub enum Watchdog {
+    None,
+    /// Qualcomm APSS watchdog: write 1 to the reset register (offset 4).
+    Qualcomm(usize),
+    /// Samsung-style watchdogs (Google Tensor): copy the reload value
+    /// (WTDAT, offset 4) into the counter (WTCNT, offset 8).
+    Samsung(&'static [usize]),
+}
+
+/// A register write that makes the display show the framebuffer: on
+/// panels in DSI command mode the display controller sends a frame only
+/// when triggered, and the bootloader may leave its trigger masked.
+#[derive(Clone, Copy)]
+pub struct DisplayKick {
+    pub register: usize,
+    pub value: u32,
 }
