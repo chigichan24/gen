@@ -210,9 +210,13 @@ impl Vm {
         let ctx = &mut self.ctx;
         if ctl & 0b11 == 0b01 && ctx.sys[sys::CNTV_CVAL] <= counter() {
             // Masked until the guest programs it again, so it fires once,
-            // as the hardware would deliver one level interrupt.
-            ctx.sys[sys::CNTV_CTL] |= 0b10;
-            gic.raise(ctx, TIMER_IRQ);
+            // as the hardware would deliver one level interrupt. Only once
+            // it is raised: with every list register busy (several devices
+            // interrupting) it is raised on a later exit instead, or the
+            // guest would never hear from its timer again.
+            if gic.raise(ctx, TIMER_IRQ) {
+                ctx.sys[sys::CNTV_CTL] |= 0b10;
+            }
         }
         if uart {
             gic.raise(ctx, UART_IRQ);
@@ -573,6 +577,44 @@ pub fn self_test() {
     );
     let spin = run_test("spin", guest_bytes!(guest_spin_start, guest_spin_end));
     assert_eq!(spin.0, Stop::OutOfTime, "hypervisor self-test: spin");
+    timer_waits_for_a_list_register();
+}
+
+/// The guest's timer expires while every list register is busy (devices
+/// interrupting): it must stay unmasked until gen can raise it, or the
+/// guest never hears from its timer again.
+fn timer_waits_for_a_list_register() {
+    let mut vm = Vm::new(GUEST_IPA_BASE, 0);
+    let Some(v3) = vm.gic.as_ref().map(Distributor::is_v3) else { return };
+    // What the guest's GIC driver does: enable the distributor, the timer
+    // and the shared interrupts.
+    let enable = |vm: &mut Vm| {
+        let gic = vm.gic.as_mut().unwrap();
+        gic.write(&mut vm.ctx, 0x000, 4, 0b11);
+        gic.write(&mut vm.ctx, 0x104, 4, 0xffff_ffff);
+        if v3 {
+            gic.write_redist(0x1_0100, 4, 1 << TIMER_IRQ);
+        } else {
+            gic.write(&mut vm.ctx, 0x100, 4, 1 << TIMER_IRQ);
+        }
+    };
+    enable(&mut vm);
+    let mut spi = 32;
+    while vm.gic.as_mut().unwrap().raise(&mut vm.ctx, spi) {
+        spi += 1;
+    }
+    vm.ctx.sys[sys::CNTV_CTL] = 0b01; // enabled, not masked, and expired:
+    vm.ctx.sys[sys::CNTV_CVAL] = 0;
+    vm.raise_interrupts();
+    assert_eq!(vm.ctx.sys[sys::CNTV_CTL], 0b01, "hypervisor self-test: timer masked but not raised");
+    // The guest completes its interrupts: the list registers are free.
+    vm.gic = Some(Distributor::new(v3, &mut vm.ctx));
+    enable(&mut vm);
+    vm.raise_interrupts();
+    let gic = vm.gic.as_ref().unwrap();
+    assert!(gic.in_flight(&vm.ctx, TIMER_IRQ), "hypervisor self-test: timer not raised");
+    assert_eq!(vm.ctx.sys[sys::CNTV_CTL], 0b11, "hypervisor self-test: timer raised but not masked");
+    crate::println!("gen: guest timer with busy list registers: ok");
 }
 
 fn run_test(name: &str, code: &[u8]) -> (Stop, Vec<String>) {

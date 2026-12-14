@@ -93,6 +93,10 @@ impl Distributor {
         }
     }
 
+    pub fn is_v3(&self) -> bool {
+        self.v3
+    }
+
     fn lr_count(&self) -> usize {
         if self.v3 { ICH_LRS } else { self.gich_lrs }
     }
