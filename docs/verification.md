@@ -43,6 +43,23 @@ every exception syndrome), so a passing harness holds for all of them.
 | `cell_layout_fits_the_window` | Code, arguments, result and stack fit in the window without overlapping. |
 | `cell_time_is_bounded` | A Cell is stopped exactly when it has run for its CPU budget (2 s), whatever tick it started on, even if the tick counter wraps. |
 | `cells_cannot_use_fp_registers` | With the kernel's `CPACR_EL1`, FP/SIMD instructions trap at EL0 but not at EL1, and that trap stops the Cell. |
+| `cells_start_with_a_clean_window` | Whatever the previous Cell left in the window, the next one starts with every byte zero except its code and arguments. |
+
+The user's permissions ([`kernel/src/permission.rs`](../kernel/src/permission.rs),
+[prior-art.md](prior-art.md) A6, A7) are checked the same way:
+
+| Harness | What it proves |
+| --- | --- |
+| `only_system_taps_answer` | Only a tap on gen's own surface, on one of its three buttons, answers a permission prompt, and only about the package it asks about. |
+| `apps_run_only_with_the_users_yes` | An app's Function never runs unless the user allowed its package, whatever revocations, other prompts and ended requests came before. |
+| `revoking_is_immediate_and_sticks` | After a revocation, from any state, the package's next call is denied until the user allows it again; the permissions package cannot be revoked. |
+| `once_ends_with_the_request` | "Only this time" ends when the request is answered; the app is asked about again. |
+| `defaults` | On a new device gen's own Functions run and an app's wait for the user. |
+
+The harnesses check one package's state machine (`permission::Entry`);
+`cargo test` in `verify/` checks that `Policy` changes only the package an
+event names, for every sequence of three events over three packages, and
+that saving and restoring keeps every standing decision.
 
 **No vacuous proofs.** A harness whose `kani::assume` rules out every input,
 or that never reaches the branch it is about, passes without proving
@@ -50,19 +67,20 @@ anything, and Kani still reports success. Every harness therefore has
 `kani::cover!` conditions for the cases it is about (the first and last byte
 of the window, a granted call that is invoked, an `svc` and a non-`svc`
 trap, ...), and `tools/kani_check.py` fails unless every one of them is
-reachable. 17 harnesses, 43 cover conditions, all reached (on each board).
+reachable. 23 harnesses, 53 cover conditions, all reached (on each board).
 
 **Checked on the hardware, at every boot.** Kani proves the rules; the boot
 self-test (`isolation_self_test` in `main.rs`) checks that the CPU, as the
-kernel configures it, enforces them. It runs three Cells that break rules
+kernel configures it, enforces them. It runs Cells that break rules
 and panics unless each is stopped the documented way: `snoop` reads kernel
-memory (data abort, class 0x24), `fpu` reads `v0` (FP trap, class 0x07), and
-`spin` never exits (stopped by its budget). Every CI job that boots the
+memory (data abort, class 0x24), `fpu` reads `v0` (FP trap, class 0x07),
+`spin` never exits (stopped by its budget), and `scan` looks for what
+`stash`, the Cell before it, left in the window (it must find nothing). Every CI job that boots the
 kernel runs it. Setting `CPACR_EL1.FPEN` back to `0b11` makes it panic.
 
 ```sh
 cargo install --locked kani-verifier && cargo kani setup   # once
-tools/kani_check.py            # cargo kani in verify/ plus the cover check, about 30 s
+tools/kani_check.py            # cargo kani in verify/ plus the cover check, a few minutes
 cd verify && cargo test        # the same functions on concrete values
 ```
 

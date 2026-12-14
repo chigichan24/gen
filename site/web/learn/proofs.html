@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5. Proofs: Kani, Lean and contracts — Learn gen</title>
+<meta name="description" content="How gen proves its isolation rules with Kani, makes models hand in Lean proofs with their code, and lets the user confirm the spec on one screen.">
+<link rel="stylesheet" href="../demo/style.css">
+</head>
+<body class="learn">
+<header class="topbar"><div class="wrap">
+  <a class="home" href="../">gen</a>
+  <nav>
+    <a href="./">Learn</a>
+    <a href="idea.html">1 The idea</a>
+    <a href="a2ui.html">2 Screens</a>
+    <a href="appfunctions.html">3 Capabilities</a>
+    <a href="isolation.html">4 Isolation</a>
+    <a href="proofs.html" class="on">5 Proofs</a>
+    <a href="android.html">6 Android inside</a>
+  </nav>
+</div></header>
+
+<main class="wrap prose">
+<div class="chapter-head">
+  <h1>5. Proofs: Kani, Lean and contracts</h1>
+  <p class="lede">Tests show that code worked on the inputs someone tried. A proof shows it
+    works on every input. gen runs code a model wrote a moment ago, so it uses proofs in
+    three places.</p>
+</div>
+
+<section>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 150" role="img" aria-label="Three questions: can a bad Cell hurt the system (Kani), does a Cell give the right answer by its spec (Lean), is the spec what the user meant (contracts)">
+      <rect class="gen" x="10" y="20" width="270" height="110" rx="8"/>
+      <text x="145" y="46" text-anchor="middle" class="head">Can a bad Cell hurt the system?</text>
+      <text x="145" y="72" text-anchor="middle">No: isolation rules,</text>
+      <text x="145" y="90" text-anchor="middle">model-checked with Kani</text>
+      <text x="145" y="116" text-anchor="middle" class="small">for every address and input</text>
+      <rect class="gen" x="295" y="20" width="270" height="110" rx="8"/>
+      <text x="430" y="46" text-anchor="middle" class="head">Is the Cell's answer right?</text>
+      <text x="430" y="72" text-anchor="middle">By its spec: the model hands in</text>
+      <text x="430" y="90" text-anchor="middle">a Lean proof with the code</text>
+      <text x="430" y="116" text-anchor="middle" class="small">for Functions that have a spec</text>
+      <rect class="warm" x="580" y="20" width="270" height="110" rx="8"/>
+      <text x="715" y="46" text-anchor="middle" class="head">Is the spec what you meant?</text>
+      <text x="715" y="72" text-anchor="middle">You say so, on one screen of</text>
+      <text x="715" y="90" text-anchor="middle">examples Lean has checked</text>
+      <text x="715" y="116" text-anchor="middle" class="small">a contract, not a proof</text>
+    </svg>
+  </figure>
+</section>
+
+<section>
+  <h2>Part 1. Kani: checking every input</h2>
+  <p>A <strong>model checker</strong> takes a program and a property and searches
+    <em>all</em> possible executions for one that breaks it. <a href="https://github.com/model-checking/kani">Kani</a>
+    does this for Rust: inputs marked <code>kani::any()</code> stand for every value of their
+    type at once, and Kani turns the program into a logic formula that a solver either
+    satisfies (here is a counterexample) or proves impossible (the property holds).</p>
+  <p>gen keeps its isolation rules as small, pure Rust functions in
+    <code>kernel/src/isolation.rs</code>, and the kernel calls those same functions, so the
+    proofs are about the code that runs, not a copy. Here is the check the kernel makes on
+    every buffer a Cell passes in, and the harness that proves it:</p>
+<pre>pub fn user_range_ok(ptr: u64, len: u64) -> bool {
+    ptr >= USER_WINDOW
+        && len <= USER_WINDOW_SIZE
+        && ptr.checked_add(len).is_some_and(|end| end <= USER_WINDOW_END)
+}
+
+#[kani::proof]
+fn user_range_check_is_exact() {
+    let ptr: u64 = kani::any();          // every possible pointer
+    let len: u64 = kani::any();          // every possible length
+    let inside = (ptr as u128) >= USER_WINDOW as u128
+        && (ptr as u128) + (len as u128) <= USER_WINDOW_END as u128;
+    assert!(user_range_ok(ptr, len) == inside);
+    kani::cover!(inside && ptr.checked_add(len) == Some(USER_WINDOW_END));
+    kani::cover!(!inside && ptr.checked_add(len).is_none());
+}</pre>
+  <p>The assertion compares the kernel's 64-bit check with the plain mathematical meaning
+    computed in 128 bits, for all 2<sup>128</sup> pairs. The classic bug, where
+    <code>ptr + len</code> overflows and wraps around to a small number, cannot hide.</p>
+  <p>Other harnesses prove, among others:</p>
+  <ul>
+    <li>A Cell can read, write or execute only addresses inside its window, and they lead to
+      the same physical memory, never to a device. (The proof walks the real page tables the
+      kernel builds, through a model of how the Arm MMU reads them.)</li>
+    <li>Any exception other than <code>svc</code> stops the Cell; <code>call</code> never runs
+      a Function missing from its grants.</li>
+    <li>A Cell is stopped exactly at its 2-second budget, even when the tick counter wraps.</li>
+    <li>Whatever the previous Cell left, the next starts with every byte zero except its code
+      and arguments.</li>
+    <li>An app's Function never runs unless you allowed its package, whatever happened
+      before; a revocation sticks; only a tap on gen's own surface answers a prompt.</li>
+    <li>A guest VM reaches only its own RAM (stage-2 tables, chapter 3).</li>
+  </ul>
+
+  <h3>Guarding against empty proofs</h3>
+  <p>A proof can pass for a silly reason: if the assumptions rule out every input, there is
+    nothing left to fail. Kani would still say "verified". So every gen harness also has
+    <code>kani::cover!</code> conditions naming the cases it is meant to be about (the last
+    byte of the window, an overflowing length, a granted call that really runs), and the
+    checking script fails unless each one is actually reachable. Today: 23 harnesses and 53
+    cover conditions, all reached.</p>
+
+  <div class="aside">
+    <h4>What is still trusted</h4>
+    <p>The page-table walk is a model written from the Arm reference manual, not proved
+      against the silicon. The assembly that switches to EL0 and back, cache maintenance and
+      some register settings are outside the proofs. That is why the boot self-test of
+      chapter 4 also checks the real CPU, and why breaking a rule on purpose (opening a kernel
+      page to EL0, widening the buffer check by one byte) was confirmed to make Kani fail.</p>
+  </div>
+</section>
+
+<section>
+  <h2>Part 2. Lean: code that arrives with its proof</h2>
+  <p>A <strong>proof assistant</strong> such as <a href="https://lean-lang.org">Lean 4</a> works
+    the other way round. You state a theorem and write a proof; Lean's small kernel checks every
+    step. Checking is mechanical and fast, even if writing the proof was hard. That asymmetry
+    is the idea behind <em>proof-carrying code</em>: let the untrusted party, here the model,
+    do the hard work of proving, and have the system only check.</p>
+
+  <h3>A spec</h3>
+  <p>A Function can have a spec: a Lean proposition about what it returns, written by a
+    person. The spec of <code>money#split</code>:</p>
+<pre>def spec (p : Program) : Prop :=
+  p.params = ["total", "people"] ∧
+  ∀ total people : Int, 0 ≤ total → 0 < people →
+    ∃ shares : List Int,
+      p.run [total, people] = [("shares", .list shares)] ∧
+      shares.length = people.toNat ∧
+      shares.sum = total ∧
+      ∀ a ∈ shares, ∀ b ∈ shares, a ≤ b + 1</pre>
+  <p>In words: one share per person, the shares add up to exactly the total, and no share is
+    more than 1 larger than another. That is a statement about <em>every</em> total and every
+    number of people.</p>
+
+  <h3>A language Lean can reason about</h3>
+  <p>Lean cannot reason about raw assembly, because assembly has no meaning Lean knows. So a
+    Function with a spec is written in a small Cell language defined in Lean: integer
+    parameters, arithmetic, comparisons and if-then-else, and results that are integers or
+    lists built element by element. <code>Program.run</code> defines what each program
+    computes. There are no loops beyond building a list, no memory and no system calls, so
+    every program terminates and a proved Cell needs no grants.</p>
+
+  <h3>The pipeline</h3>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 230" role="img" aria-label="The model sends a program and proof; the host screens it; Lean checks the proof; two kernels certify it; it is compiled and test-run; the result must match Lean's">
+      <defs>
+        <marker id="d1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#6b6b6b"/></marker>
+        <marker id="d1r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#c62828"/></marker>
+      </defs>
+      <rect class="warm" x="6" y="40" width="128" height="70" rx="6"/><text x="70" y="64" text-anchor="middle" class="head">Model</text><text x="70" y="82" text-anchor="middle" class="small">program + proof</text><text x="70" y="98" text-anchor="middle" class="small">of the exact theorem</text>
+      <rect class="box" x="160" y="40" width="120" height="70" rx="6"/><text x="220" y="64" text-anchor="middle" class="head">Screen</text><text x="220" y="82" text-anchor="middle" class="small">no sorry, axiom,</text><text x="220" y="98" text-anchor="middle" class="small">macros, options…</text>
+      <rect class="gen" x="306" y="40" width="120" height="70" rx="6"/><text x="366" y="64" text-anchor="middle" class="head">Lean checks</text><text x="366" y="82" text-anchor="middle" class="mono">spec cell</text><text x="366" y="98" text-anchor="middle" class="small">only 3 std axioms</text>
+      <rect class="gen" x="452" y="40" width="130" height="70" rx="6"/><text x="517" y="64" text-anchor="middle" class="head">Certify</text><text x="517" y="82" text-anchor="middle" class="small">replayed by Lean's</text><text x="517" y="98" text-anchor="middle" class="small">kernel and by nanoda</text>
+      <rect class="gen" x="608" y="40" width="110" height="70" rx="6"/><text x="663" y="64" text-anchor="middle" class="head">Compile</text><text x="663" y="82" text-anchor="middle" class="small">to AArch64</text>
+      <rect class="good" x="744" y="40" width="110" height="70" rx="6"/><text x="799" y="64" text-anchor="middle" class="head">Test run</text><text x="799" y="82" text-anchor="middle" class="small">must equal</text><text x="799" y="98" text-anchor="middle" class="small">Lean's answer</text>
+      <path class="line" d="M134,75 H156" marker-end="url(#d1)"/>
+      <path class="line" d="M280,75 H302" marker-end="url(#d1)"/>
+      <path class="line" d="M426,75 H448" marker-end="url(#d1)"/>
+      <path class="line" d="M582,75 H604" marker-end="url(#d1)"/>
+      <path class="line" d="M718,75 H740" marker-end="url(#d1)"/>
+      <path d="M366,110 C366,170 70,170 70,114" fill="none" stroke="#c62828" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#d1r)"/>
+      <text x="218" y="182" text-anchor="middle" class="small">rejected: Lean's error message goes back to the model (up to 6 times)</text>
+      <text x="580" y="140" class="small">"Certify" proves by rfl that the program handed to the</text>
+      <text x="580" y="156" class="small">compiler is the one proved, and that the expected</text>
+      <text x="580" y="172" class="small">result is its run on the call's arguments.</text>
+      <text x="6" y="222" class="small">The proved Cell is registered and kept in the Store like any other.</text>
+    </svg>
+  </figure>
+  <p>gen's offline test model shows the loop: its first program forgets the remainder, Lean
+    rejects the proof, and the second is accepted. In a run with a real model that saw only
+    gen's prompt, the first proof used a lemma name that does not exist in Lean; with Lean's
+    error message it fixed that line, and the second proof was accepted.</p>
+<pre>gen: function fault: money#split does not exist, generating a Cell
+gen: money#split has a spec, so its Cell must come with a proof
+gen: proof attempt 1 for money#split rejected: … Tactic `rewrite` failed …
+gen: Lean accepted the proof for money#split; compiled to 638 bytes
+gen: proved Cell for money#split passed its test run: {"shares":[334,333,333]} (Lean agrees)</pre>
+
+  <h3>Not fooling the checker</h3>
+  <p>A model that cannot prove something might try to make the checker <em>believe</em> it
+    did: write <code>sorry</code> (Lean's "trust me"), declare a new axiom, redefine
+    notation, or ask Lean's compiler instead of its kernel. gen keeps a corpus of such
+    attacks and requires every one to be rejected, also with the text filter switched off, so
+    no attack is stopped by a word list alone. Two independent kernels (Lean's own and
+    <code>nanoda</code>, written in Rust) must agree.</p>
+
+  <h3>What the guarantee is</h3>
+  <p>If a proved Cell returns a result, that result is what the proved program computes, so
+    it meets the spec whenever the spec's preconditions hold. The machine has 64-bit integers
+    and Lean's are unbounded, so the compiled code checks for overflow and returns
+    <code>{"error":"OVERFLOW"}</code> rather than a wrong number. The compiler itself is not
+    proved; every Cell's first run must match Lean's evaluation byte for byte, and a self-test
+    compares hundreds of random programs with Lean on edge cases.</p>
+</section>
+
+<section>
+  <h2>Part 3. Contracts: is the spec what you meant?</h2>
+  <p>A proof shows code meets its spec. It cannot show the spec is what you wanted: your
+    intent is not written in Lean. Most Functions gen generates have no spec someone wrote in
+    advance. So gen puts that last step where a person can check it in seconds.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 200" role="img" aria-label="A spec model writes a contract; Lean checks its examples; the user accepts or revises; a separate implementation model sees only the contract and must prove it">
+      <defs>
+        <marker id="e1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#6b6b6b"/></marker>
+        <marker id="e1b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#2f6feb"/></marker>
+      </defs>
+      <rect class="warm" x="6" y="40" width="150" height="76" rx="6"/><text x="81" y="62" text-anchor="middle" class="head">Spec model</text><text x="81" y="80" text-anchor="middle" class="small">sentences, pre/post,</text><text x="81" y="96" text-anchor="middle" class="small">examples, wrong answers</text>
+      <rect class="gen" x="186" y="40" width="150" height="76" rx="6"/><text x="261" y="62" text-anchor="middle" class="head">Lean checks</text><text x="261" y="80" text-anchor="middle" class="small">examples are accepted,</text><text x="261" y="96" text-anchor="middle" class="small">wrong answers ruled out</text>
+      <rect class="good" x="366" y="40" width="150" height="76" rx="6"/><text x="441" y="62" text-anchor="middle" class="head">You, one screen</text><text x="441" y="80" text-anchor="middle" class="small">accept, cancel,</text><text x="441" y="96" text-anchor="middle" class="small">or type what is wrong</text>
+      <rect class="warm" x="546" y="40" width="150" height="76" rx="6"/><text x="621" y="62" text-anchor="middle" class="head">Implementation</text><text x="621" y="80" text-anchor="middle" class="small">a separate model, sees</text><text x="621" y="96" text-anchor="middle" class="small">only the contract</text>
+      <rect class="gen" x="726" y="40" width="128" height="76" rx="6"/><text x="790" y="62" text-anchor="middle" class="head">Proved Cell</text><text x="790" y="80" text-anchor="middle" class="small">Part 2's pipeline</text><text x="790" y="96" text-anchor="middle" class="small">against the contract</text>
+      <path class="line" d="M156,78 H182" marker-end="url(#e1)"/>
+      <path class="line" d="M336,78 H362" marker-end="url(#e1)"/>
+      <path class="line" d="M516,78 H542" marker-end="url(#e1)"/>
+      <path class="line" d="M696,78 H722" marker-end="url(#e1)"/>
+      <path class="line accent dash" d="M441,116 C441,166 81,166 81,120" marker-end="url(#e1b)"/>
+      <text x="260" y="180" text-anchor="middle" class="small">"round to 100 yen": revised, rechecked, shown again</text>
+      <path class="line accent dash" d="M790,116 C790,196 441,196 441,120" marker-end="url(#e1b)"/>
+      <text x="640" y="192" text-anchor="middle" class="small">later "that is wrong": a spec fault reopens the contract</text>
+    </svg>
+  </figure>
+  <ul>
+    <li><strong>The screen is checked data.</strong> The examples and the answers it rules
+      out are exactly what Lean checked, rendered by the OS on its own <code>gen.</code>
+      surface, not prose from the model.</li>
+    <li><strong>Two models, kept apart.</strong> The implementation model never sees your
+      request, only the accepted contract, so one misunderstanding cannot slip into both the
+      contract and the code.</li>
+    <li><strong>Friction by risk.</strong> A contract marked low risk (you will not act on the
+      answer) is accepted without asking, but still checked and still binding. Anything about
+      money, dates, health or sending needs your tap.</li>
+    <li><strong>"That is wrong" is a spec fault.</strong> The code is proved to meet the
+      contract, so a wrong result means the contract was wrong. gen drops the Function,
+      reopens the contract with your complaint, and regenerates the code.</li>
+  </ul>
+  <p>From a run where every model request was answered by a fresh model that saw only that
+    request. Asked to split a 12,000-yen bill between three men and two women, with the men
+    paying 1.5 times as much:</p>
+  <div class="shots">
+    <figure><img src="../images/contract-live-c1.png" alt="The first contract: shares within 1 yen of the exact weighted amount, adding up to 12000, with examples" loading="lazy"><figcaption>The contract, with examples Lean checked.</figcaption></figure>
+    <figure><img src="../images/contract-live-c2.png" alt="The revised contract: everyone except the organiser rounded down to 100 yen" loading="lazy"><figcaption>After typing "round to 100 yen; the first man, the organiser, pays the remainder".</figcaption></figure>
+    <figure><img src="../images/contract-live-after.png" alt="The result: 3000, 2700, 2700, 1800, 1800" loading="lazy"><figcaption>The proved result: 3,000 / 2,700 / 2,700 / 1,800 / 1,800.</figcaption></figure>
+  </div>
+  <p>A contract can still be right on every example shown and wrong elsewhere; your tap is
+    the only link to intent, and it is made cheap, not infallible. Choosing examples where
+    plausible readings disagree is the next step.</p>
+</section>
+
+<nav class="pager">
+  <a href="isolation.html"><span>Previous</span>← 4. Keeping generated code in a box</a>
+  <a href="android.html"><span>Next</span>6. Running Android inside gen →</a>
+</nav>
+</main>
+
+<footer class="wrap">
+  <p>More in the repository: <a href="https://github.com/chigichan24/gen/blob/main/docs/verification.md">verification</a>,
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/prior-art.md">prior art and decision log</a>,
+    <a href="https://github.com/chigichan24/gen/tree/main/proofs"><code>proofs/</code></a>.</p>
+</footer>
+</body>
+</html>

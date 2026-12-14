@@ -29,7 +29,7 @@ pub mod sys {
 }
 
 pub use crate::isolation::{
-    ERR_BAD_ARGUMENT, ERR_BAD_BUFFER, ERR_NOT_FOUND, ERR_NO_SUCH_CALL,
+    ERR_BAD_ARGUMENT, ERR_BAD_BUFFER, ERR_DENIED, ERR_NOT_FOUND, ERR_NO_SUCH_CALL,
 };
 
 /// How a Cell finished.
@@ -164,7 +164,7 @@ const FAULTED: u64 = u64::MAX;
 /// Copy `code` into the user window and run it at EL0 until it finishes.
 /// The Cell may call only the Functions named in `grants`.
 pub fn run(code: &[u8], grants: &[&str]) -> Outcome {
-    run_with(code, grants, [0; 4])
+    run_with(code, grants, &[], [0; 4])
 }
 
 /// Run a Cell that implements a Function. It starts with
@@ -174,15 +174,12 @@ pub fn run_function(code: &[u8], grants: &[String], args: &str) -> Result<String
     if args.len() as u64 > IO_SIZE {
         return Err(CellError::BadOutput(String::from("arguments too large")));
     }
-    // SAFETY: the user window is mapped and no Cell is running.
-    unsafe {
-        if RUNNING {
-            return Err(CellError::Busy);
-        }
-        core::ptr::copy_nonoverlapping(args.as_ptr(), ARGS_AT as *mut u8, args.len());
+    // SAFETY: single core; RUNNING is only written around a Cell run.
+    if unsafe { RUNNING } {
+        return Err(CellError::Busy);
     }
     let grants: Vec<&str> = grants.iter().map(String::as_str).collect();
-    result_of(run_with(code, &grants, [ARGS_AT, args.len() as u64, OUT_AT, IO_SIZE]))
+    result_of(run_with(code, &grants, args.as_bytes(), [ARGS_AT, args.len() as u64, OUT_AT, IO_SIZE]))
 }
 
 /// Run a proof-carrying Cell (compiled by `tools/pcc.py`). It starts with
@@ -192,16 +189,12 @@ pub fn run_proved(code: &[u8], args: &[i64]) -> Result<String, CellError> {
     if args.len() as u64 * 8 > IO_SIZE {
         return Err(CellError::BadOutput(String::from("too many arguments")));
     }
-    // SAFETY: the user window is mapped and no Cell is running.
-    unsafe {
-        if RUNNING {
-            return Err(CellError::Busy);
-        }
-        for (i, value) in args.iter().enumerate() {
-            (ARGS_AT as *mut i64).add(i).write(*value);
-        }
+    // SAFETY: single core; RUNNING is only written around a Cell run.
+    if unsafe { RUNNING } {
+        return Err(CellError::Busy);
     }
-    result_of(run_with(code, &[], [ARGS_AT, args.len() as u64, OUT_AT, IO_SIZE]))
+    let bytes: Vec<u8> = args.iter().flat_map(|v| v.to_le_bytes()).collect();
+    result_of(run_with(code, &[], &bytes, [ARGS_AT, args.len() as u64, OUT_AT, IO_SIZE]))
 }
 
 /// A Function Cell exits with the length of the JSON it wrote.
@@ -258,13 +251,14 @@ pub fn on_interrupt_from_el0(frame: &TrapFrame) {
     }
 }
 
-fn run_with(code: &[u8], grants: &[&str], args: [u64; 4]) -> Outcome {
+fn run_with(code: &[u8], grants: &[&str], input: &[u8], args: [u64; 4]) -> Outcome {
     assert!(code.len() as u64 <= CODE_MAX, "Cell too large");
-    let dst = USER_WINDOW as *mut u8;
+    assert!(input.len() as u64 <= IO_SIZE, "Cell arguments too large");
     // SAFETY: the user window is mapped, writable by the kernel, and no
     // Cell is running, so nothing else uses it.
     unsafe {
-        core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+        let window = core::slice::from_raw_parts_mut(USER_WINDOW as *mut u8, isolation::USER_WINDOW_SIZE as usize);
+        isolation::fresh_window(window, code, (ARGS_AT - USER_WINDOW) as usize, input);
         sync_icache(USER_WINDOW, code.len() as u64);
         LAST_FAULT = None;
         TIMED_OUT = None;
@@ -375,6 +369,10 @@ fn call(id_ptr: u64, id_len: u64, args_ptr: u64, args_len: u64, out_ptr: u64, ou
         Err(function::Error::App { code, message }) => {
             crate::println!("gen: {id} failed in its app ({code}): {message}");
             ERR_BAD_ARGUMENT
+        }
+        Err(function::Error::Denied { package }) => {
+            crate::println!("gen: a Cell called {id}, but the user has not allowed {package}");
+            ERR_DENIED
         }
     }
 }

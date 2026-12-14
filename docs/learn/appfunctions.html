@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3. Capabilities: AppFunctions — Learn gen</title>
+<meta name="description" content="What Android AppFunctions are, how gen uses their shape for every capability, and how it calls real apps running in an Android virtual machine under its own hypervisor.">
+<link rel="stylesheet" href="../demo/style.css">
+</head>
+<body class="learn">
+<header class="topbar"><div class="wrap">
+  <a class="home" href="../">gen</a>
+  <nav>
+    <a href="./">Learn</a>
+    <a href="idea.html">1 The idea</a>
+    <a href="a2ui.html">2 Screens</a>
+    <a href="appfunctions.html" class="on">3 Capabilities</a>
+    <a href="isolation.html">4 Isolation</a>
+    <a href="proofs.html">5 Proofs</a>
+    <a href="android.html">6 Android inside</a>
+  </nav>
+</div></header>
+
+<main class="wrap prose">
+<div class="chapter-head">
+  <h1>3. Capabilities: AppFunctions</h1>
+  <p class="lede">Everything gen can do is a typed, described Function, in the same shape
+    Android uses to let assistants call into apps. That shape also lets gen call the apps you
+    already have.</p>
+</div>
+
+<section>
+  <h2>AppFunctions on Android</h2>
+  <p>On a normal phone, what an app can do is locked behind its screens. An assistant that
+    wants to "add milk to my shopping list" has to open the app and tap through it, or hope
+    the app accepts some ad-hoc message. <a href="https://developer.android.com/ai/appfunctions">AppFunctions</a>,
+    new in Android 16, give apps a direct, typed door instead. Android's own documentation
+    calls them the mobile equivalent of tools in the Model Context Protocol (MCP).</p>
+  <ol>
+    <li><strong>Declare.</strong> The app developer annotates the Kotlin functions to offer,
+      such as <code>createNote(title)</code>, and documents them in KDoc.</li>
+    <li><strong>Describe.</strong> At build time, the AppFunctions compiler (part of Jetpack)
+      writes an XML file into the APK listing every function: its id, parameter and return
+      types, and the descriptions an agent reads.</li>
+    <li><strong>Index.</strong> When the app is installed, Android reads that file and adds
+      the functions to a system-wide index.</li>
+    <li><strong>Call.</strong> An agent searches the index and executes a function by id through
+      <code>AppFunctionManager</code>, with an <code>ExecuteAppFunctionRequest</code>. It gets
+      back a typed result, or an <code>AppFunctionException</code> with an error code. Only
+      callers holding <code>EXECUTE_APP_FUNCTIONS</code>, which Android gives to trusted system
+      assistants, may do this.</li>
+  </ol>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 190" role="img" aria-label="An app declares functions; the compiler writes metadata; Android indexes it; an agent calls by id">
+      <defs><marker id="b1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#6b6b6b"/></marker></defs>
+      <rect class="band" x="0" y="0" width="860" height="190" rx="8"/>
+      <text x="14" y="22" class="small">On Android</text>
+      <rect class="box" x="14" y="40" width="180" height="84" rx="6"/>
+      <text x="104" y="62" text-anchor="middle" class="head">Notes app</text>
+      <text x="104" y="84" text-anchor="middle" class="mono">@AppFunction…</text>
+      <text x="104" y="102" text-anchor="middle" class="mono">createNote(title)</text>
+      <rect class="box" x="234" y="40" width="170" height="84" rx="6"/>
+      <text x="319" y="62" text-anchor="middle" class="head">Metadata (XML)</text>
+      <text x="319" y="84" text-anchor="middle" class="small">ids, schemas,</text>
+      <text x="319" y="100" text-anchor="middle" class="small">descriptions</text>
+      <rect class="box" x="444" y="40" width="170" height="84" rx="6"/>
+      <text x="529" y="62" text-anchor="middle" class="head">System index</text>
+      <text x="529" y="84" text-anchor="middle" class="small">every installed</text>
+      <text x="529" y="100" text-anchor="middle" class="small">app's functions</text>
+      <rect class="warm" x="654" y="40" width="192" height="84" rx="6"/>
+      <text x="750" y="62" text-anchor="middle" class="head">Agent / assistant</text>
+      <text x="750" y="84" text-anchor="middle" class="small">holds EXECUTE_APP_FUNCTIONS</text>
+      <text x="750" y="100" text-anchor="middle" class="small">searches, then executes</text>
+      <path class="line" d="M194,82 H230" marker-end="url(#b1)"/><text x="212" y="74" text-anchor="middle" class="small">build</text>
+      <path class="line" d="M404,82 H440" marker-end="url(#b1)"/><text x="422" y="74" text-anchor="middle" class="small">install</text>
+      <path class="line" d="M650,82 H618" marker-end="url(#b1)"/>
+      <path class="line" d="M750,124 C750,170 104,170 104,128" marker-end="url(#b1)"/>
+      <text x="430" y="180" text-anchor="middle" class="mono">ExecuteAppFunctionRequest → result or AppFunctionException</text>
+    </svg>
+  </figure>
+  <p>The important property for gen: <strong>a capability is a declaration, not code.</strong>
+    An agent reads the description, sends typed arguments, and gets a typed answer. It never
+    needs to know how the app is built.</p>
+</section>
+
+<section>
+  <h2>In gen, every capability is a Function</h2>
+  <p>gen uses that same shape for everything it can do, not only for apps. A Function has an
+    id written <code>package#name</code> (<code>clock#now</code>, <code>dice#roll</code>), a
+    parameter schema, a return schema, instructions for the model, an enabled flag and typed
+    errors. The model sees one list of Functions, with signatures, and calls them all the same
+    way. Behind the registry, a Function can be implemented four ways:</p>
+  <table>
+    <thead><tr><th>Kind</th><th>Implemented by</th><th>Example</th></tr></thead>
+    <tbody>
+      <tr><td>Device</td><td>The kernel itself, wrapping hardware</td><td><code>clock#now</code></td></tr>
+      <tr><td>Cell</td><td>Generated AArch64 code, isolated (chapter 4)</td><td><code>dice#roll</code></td></tr>
+      <tr><td>Proved Cell</td><td>Generated code that came with a Lean proof (chapter 5)</td><td><code>money#split</code></td></tr>
+      <tr><td>External</td><td>A real Android app, through an external provider</td><td><code>com.example.notes…#createNote</code></td></tr>
+    </tbody>
+  </table>
+  <p>gen reads and writes the same metadata format Android's compiler produces; its
+    conformance harness round-trips every golden file from the androidx AppFunctions compiler
+    and checks the error codes against the androidx sources.</p>
+</section>
+
+<section>
+  <h2>Calling the apps you already have</h2>
+  <p>Some of what you need already exists as an app. So the function fault from chapter 1
+    becomes: <em>call it if an app provides it, generate it if nothing does.</em> The part that
+    knows about Android is kept outside gen, in a separate repository,
+    <a href="https://github.com/chigichan24/gen-appfunctions">gen-AppFunctions</a>. gen holds
+    only a small hook and a protocol, and works exactly as before without it.</p>
+  <p>The protocol, <code>gen-provider/1</code>, is JSON, one object per line, over a virtual
+    serial link. It has four messages: <code>hello</code>, <code>list</code> (which apps and
+    their metadata), <code>execute</code> and <code>error</code>:</p>
+<pre>→ {"id": 3, "type": "execute", "request": {
+     "targetPackageName": "com.example.notes",
+     "functionIdentifier": "com.example.notes.NoteFunctions#createNote",
+     "parameters": {"title": "groceries"}}}
+← {"id": 3, "type": "execute", "response": {
+     "androidAppfunctionsReturnValue": {"id": 1, "title": "groceries"}}}</pre>
+  <p>The request and response are Android's own <code>ExecuteAppFunctionRequest</code> and
+    <code>ExecuteAppFunctionResponse</code> as JSON, and an app's error code reaches the caller
+    unchanged. Where the other end of the link runs has changed in stages; the protocol has not:</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 200" role="img" aria-label="Three stages: a bridge on the host driving an emulator; a bridge inside the guest; the guest under gen's own hypervisor">
+      <defs><marker id="b2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b6b6b"/></marker></defs>
+      <text x="10" y="20" class="head">1. Host bridge</text>
+      <rect class="gen" x="10" y="34" width="80" height="44" rx="6"/><text x="50" y="61" text-anchor="middle">gen</text>
+      <rect class="box" x="120" y="34" width="150" height="44" rx="6"/><text x="195" y="54" text-anchor="middle">bridge (host)</text><text x="195" y="70" text-anchor="middle" class="small">adb, cmd app_function</text>
+      <rect class="warm" x="120" y="100" width="150" height="44" rx="6"/><text x="195" y="127" text-anchor="middle">Android emulator</text>
+      <path class="line" d="M90,56 H116" marker-start="url(#b2)" marker-end="url(#b2)"/>
+      <path class="line" d="M195,78 V96" marker-end="url(#b2)"/>
+      <text x="10" y="172" class="small">Works today; run against a real</text>
+      <text x="10" y="186" class="small">Android emulator.</text>
+
+      <text x="300" y="20" class="head">2. Bridge in the guest</text>
+      <rect class="gen" x="300" y="34" width="80" height="44" rx="6"/><text x="340" y="61" text-anchor="middle">gen</text>
+      <rect class="warm" x="410" y="34" width="150" height="110" rx="6"/><text x="485" y="56" text-anchor="middle">Android</text>
+      <rect class="box" x="422" y="66" width="126" height="40" rx="5"/><text x="485" y="84" text-anchor="middle">bridge service</text><text x="485" y="99" text-anchor="middle" class="small">AppFunctionManager</text>
+      <path class="line" d="M380,56 H418" marker-start="url(#b2)" marker-end="url(#b2)"/>
+      <text x="300" y="172" class="small">The bridge calls AppFunctions</text>
+      <text x="300" y="186" class="small">from inside Android.</text>
+
+      <text x="590" y="20" class="head">3. The guest under gen</text>
+      <rect class="gen" x="590" y="34" width="260" height="130" rx="6"/>
+      <text x="720" y="54" text-anchor="middle">gen, with an EL2 hypervisor</text>
+      <rect class="warm" x="606" y="64" width="228" height="86" rx="6"/><text x="720" y="84" text-anchor="middle">Android guest VM</text>
+      <rect class="box" x="660" y="96" width="120" height="40" rx="5"/><text x="720" y="120" text-anchor="middle">bridge service</text>
+      <text x="590" y="186" class="small">No host needed. In progress (below).</text>
+    </svg>
+  </figure>
+</section>
+
+<section>
+  <h2>A virtual machine inside gen</h2>
+  <p>Android is millions of lines of code, and an app's code cannot be proved correct. gen
+    therefore never runs it in its own world. Stage 3 gives gen's kernel a
+    <strong>hypervisor</strong>: code at EL2, the CPU level above the kernel, that can run a
+    whole second operating system as a virtual machine (VM), the way Android's own pKVM does
+    for protected workloads.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 250" role="img" aria-label="Privilege levels: Cells and guest apps at EL0, gen's kernel and the guest kernel at EL1, gen's small world switch at EL2">
+      <text x="10" y="56" class="head">EL0</text><text x="10" y="72" class="small">programs</text>
+      <text x="10" y="126" class="head">EL1</text><text x="10" y="142" class="small">kernels</text>
+      <text x="10" y="206" class="head">EL2</text><text x="10" y="222" class="small">hypervisor</text>
+      <rect class="band" x="80" y="30" width="770" height="60" rx="6"/>
+      <rect class="band" x="80" y="100" width="770" height="60" rx="6"/>
+      <rect class="band" x="80" y="180" width="770" height="60" rx="6"/>
+      <rect class="warm" x="100" y="40" width="300" height="40" rx="5"/><text x="250" y="65" text-anchor="middle">Cells (generated code)</text>
+      <rect class="gen" x="100" y="110" width="300" height="40" rx="5"/><text x="250" y="135" text-anchor="middle">gen's kernel · vm.rs emulates devices</text>
+      <rect class="box" x="510" y="40" width="320" height="40" rx="5"/><text x="670" y="65" text-anchor="middle">Android apps (their AppFunctions)</text>
+      <rect class="box" x="510" y="110" width="320" height="40" rx="5"/><text x="670" y="135" text-anchor="middle">guest kernel (Linux / Android)</text>
+      <rect class="dark" x="100" y="190" width="730" height="40" rx="5"/><text class="on-dark" x="465" y="215" text-anchor="middle">hyp.rs: world switch only (save one side's registers, load the other's)</text>
+      <rect x="470" y="34" width="372" height="124" rx="8" fill="none" stroke="#b26a00" stroke-dasharray="6 4"/>
+      <text x="836" y="28" text-anchor="end" class="small">the guest VM: sees only its own RAM (stage 2)</text>
+      <text x="250" y="28" text-anchor="middle" class="small">gen</text>
+    </svg>
+  </figure>
+  <ul>
+    <li><strong>Stage-2 translation.</strong> A guest kernel manages its own page tables, as
+      any kernel does. The hypervisor adds a second layer of translation underneath, which
+      the guest cannot see or change. Whatever address the guest uses, it ends up in the RAM
+      gen gave it. That rule is model-checked with Kani (chapter 5): the guest never reaches
+      gen's kernel, a Cell's window or a device gen did not give it.</li>
+    <li><strong>A tiny top level.</strong> The EL2 code is assembly that only switches between
+      gen and the guest; it interprets nothing the guest sends. Device emulation (interrupt
+      controller, timer, a virtual PCI bus, serial consoles, a disk, a 2D display) is ordinary
+      gen code at EL1. This is the same split pKVM uses.</li>
+    <li><strong>One door.</strong> The guest's only way to reach gen's Functions is the virtio
+      console that carries <code>gen-provider/1</code>. Its apps are trusted only as far as the
+      VM is isolated, and they run only after you allow them (chapter 4).</li>
+  </ul>
+  <p>A minimal Linux guest already boots under gen and its provider passes gen's
+    <code>providers</code> suite; Android (AOSP Cuttlefish) gets as far as its system server.
+    <a href="android.html">Chapter 6</a> tells that story in detail.</p>
+</section>
+
+<nav class="pager">
+  <a href="a2ui.html"><span>Previous</span>← 2. Screens as data: A2UI</a>
+  <a href="isolation.html"><span>Next</span>4. Keeping generated code in a box →</a>
+</nav>
+</main>
+
+<footer class="wrap">
+  <p>More in the repository: <a href="https://github.com/chigichan24/gen/blob/main/docs/providers.md">providers</a>,
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/hypervisor.md">hypervisor</a>,
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/compatibility.md">compatibility</a>,
+    and <a href="https://github.com/chigichan24/gen-appfunctions">gen-AppFunctions</a>.</p>
+</footer>
+</body>
+</html>

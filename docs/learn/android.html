@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6. Running Android inside gen — Learn gen</title>
+<meta name="description" content="How gen runs a whole Android system as a virtual machine under its own EL2 hypervisor, so it can call the AppFunctions of real apps, and what it took to boot it.">
+<link rel="stylesheet" href="../demo/style.css">
+</head>
+<body class="learn">
+<header class="topbar"><div class="wrap">
+  <a class="home" href="../">gen</a>
+  <nav>
+    <a href="./">Learn</a>
+    <a href="idea.html">1 The idea</a>
+    <a href="a2ui.html">2 Screens</a>
+    <a href="appfunctions.html">3 Capabilities</a>
+    <a href="isolation.html">4 Isolation</a>
+    <a href="proofs.html">5 Proofs</a>
+    <a href="android.html" class="on">6 Android inside</a>
+  </nav>
+</div></header>
+
+<main class="wrap prose">
+<div class="chapter-head">
+  <h1>6. Running Android inside gen</h1>
+  <p class="lede">gen stays tiny, yet it wants to call the apps you already use. So it runs
+    a whole Android system as a sealed-off virtual machine and talks to it through one narrow
+    door.</p>
+</div>
+
+<section>
+  <h2>Why a virtual machine</h2>
+  <p>Chapter 3 showed how gen calls an app's AppFunctions through an <em>external
+    provider</em>. Those apps need Android: its runtime, its services, its idea of packages
+    and permissions. That is tens of millions of lines of code that gen will never prove
+    correct and does not want in its own world. A <strong>virtual machine</strong> (VM) solves
+    both problems at once. Android gets a complete computer of its own to boot on, and that
+    computer is an illusion that gen controls: whatever Android does, it can only touch what
+    gen put inside the illusion.</p>
+</section>
+
+<section>
+  <h2>A hypervisor in one page</h2>
+  <p>A <strong>hypervisor</strong> is to operating systems what a kernel is to programs. Arm
+    CPUs have a privilege level just for it, <strong>EL2</strong>, above the kernels at EL1
+    (chapter 1). Code at EL2 can do three things nothing below it can:</p>
+  <ul>
+    <li><strong>Switch whole worlds.</strong> It can save every register of one operating
+      system and load another's, so two kernels take turns on the same CPU, each believing it
+      owns it.</li>
+    <li><strong>Translate memory a second time.</strong> A guest kernel keeps its own page
+      tables, as any kernel does. Underneath them, the CPU applies a second set of tables the
+      guest cannot see or change: <em>stage 2</em>.</li>
+    <li><strong>Catch the guest.</strong> It decides which guest actions trap to it: touching
+      an address with no memory behind it, certain system registers, a call for help
+      (<code>hvc</code>). Each trap is an <em>exit</em> from the guest.</li>
+  </ul>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 200" role="img" aria-label="Two-stage translation: a guest virtual address goes through the guest's own page tables to an intermediate physical address, then through gen's stage-2 tables to real memory">
+      <defs><marker id="f1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#6b6b6b"/></marker></defs>
+      <rect class="box" x="10" y="40" width="170" height="60" rx="6"/><text x="95" y="64" text-anchor="middle" class="head">Virtual address</text><text x="95" y="84" text-anchor="middle" class="small">what an Android app uses</text>
+      <rect class="warm" x="230" y="40" width="160" height="60" rx="6"/><text x="310" y="64" text-anchor="middle" class="head">Stage 1</text><text x="310" y="84" text-anchor="middle" class="small">the guest kernel's tables</text>
+      <rect class="box" x="440" y="40" width="170" height="60" rx="6"/><text x="525" y="64" text-anchor="middle" class="head">"Physical" address</text><text x="525" y="84" text-anchor="middle" class="small">what the guest thinks is RAM</text>
+      <rect class="gen" x="660" y="40" width="190" height="60" rx="6"/><text x="755" y="64" text-anchor="middle" class="head">Stage 2</text><text x="755" y="84" text-anchor="middle" class="small">gen's tables, hidden</text>
+      <path class="line" d="M180,70 H226" marker-end="url(#f1)"/>
+      <path class="line" d="M390,70 H436" marker-end="url(#f1)"/>
+      <path class="line" d="M610,70 H656" marker-end="url(#f1)"/>
+      <rect class="good" x="560" y="136" width="140" height="46" rx="6"/><text x="630" y="164" text-anchor="middle">guest RAM</text>
+      <rect class="bad" x="710" y="136" width="140" height="46" rx="6"/><text x="780" y="156" text-anchor="middle">anything else</text><text x="780" y="172" text-anchor="middle" class="small">exit to gen</text>
+      <path class="line" d="M730,100 L640,132" marker-end="url(#f1)"/>
+      <path class="line" d="M770,100 L780,132" marker-end="url(#f1)"/>
+      <text x="10" y="150" class="small">The guest controls stage 1 completely.</text>
+      <text x="10" y="166" class="small">Only gen controls stage 2, so every guest address</text>
+      <text x="10" y="182" class="small">ends in guest RAM or traps to gen.</text>
+    </svg>
+  </figure>
+</section>
+
+<section>
+  <h2>gen's split: a tiny switch and a careful emulator</h2>
+  <p>Code at EL2 can see everything, so a bug there is a bug everywhere. Android's own
+    protected-VM hypervisor, pKVM, keeps that code small, and gen copies the idea:</p>
+  <ul>
+    <li><strong><code>hyp.rs</code> at EL2</strong> is a few hundred lines of assembly that
+      only switch worlds. It saves one side's registers, loads the other's, and reports why
+      the guest stopped. It never reads anything the guest wrote.</li>
+    <li><strong><code>vm.rs</code> at EL1</strong> is ordinary gen code. It decides what an
+      exit means: emulate a device register, deliver an interrupt, answer a power request, or
+      stop a guest that misbehaves.</li>
+  </ul>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 260" role="img" aria-label="An exit: the guest touches a device, the CPU traps to hyp.rs at EL2, which switches back to gen; vm.rs emulates the device and enters the guest again">
+      <defs><marker id="f2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#6b6b6b"/></marker></defs>
+      <rect class="warm" x="40" y="10" width="180" height="34" rx="6"/><text x="130" y="32" text-anchor="middle" class="head">Android (guest, EL1)</text>
+      <rect class="dark" x="340" y="10" width="180" height="34" rx="6"/><text class="on-dark" x="430" y="32" text-anchor="middle">hyp.rs (EL2)</text>
+      <rect class="gen" x="640" y="10" width="180" height="34" rx="6"/><text x="730" y="32" text-anchor="middle" class="head">gen: vm.rs (EL1)</text>
+      <path d="M130,44 V250 M430,44 V250 M730,44 V250" stroke="#dcdcd8" stroke-width="2"/>
+      <path class="line" d="M130,74 H426" marker-end="url(#f2)"/><text x="140" y="66" class="small">writes a disk register: no RAM there, so the CPU traps</text>
+      <path class="line" d="M430,108 H726" marker-end="url(#f2)"/><text x="440" y="100" class="small">save guest, restore gen, "exit: data abort at …"</text>
+      <rect class="box" x="560" y="122" width="290" height="44" rx="5"/><text x="705" y="141" text-anchor="middle">emulate it: read the disk request,</text><text x="705" y="157" text-anchor="middle">check every address with stage 2</text>
+      <path class="line" d="M730,190 H434" marker-end="url(#f2)"/><text x="590" y="182" class="small" text-anchor="middle">hvc #0: "run the guest"</text>
+      <path class="line" d="M430,224 H134" marker-end="url(#f2)"/><text x="280" y="216" class="small" text-anchor="middle">save gen, restore guest</text>
+      <text x="140" y="246" class="small">the guest continues as if the disk had answered</text>
+    </svg>
+  </figure>
+  <p>The guest never keeps the CPU. Every real interrupt, gen's own timer included, exits to
+    gen, and gen runs the guest only when it has nothing else to do, for a bounded slice of
+    time. gen stays responsive to you even while Android boots.</p>
+</section>
+
+<section>
+  <h2>The machine gen pretends to be</h2>
+  <p>An operating system expects hardware: an interrupt controller, a timer, a serial port,
+    a disk, a screen. Inside the VM none of it is real. gen describes a small machine in a
+    <em>device tree</em> (the data structure Arm boards use to tell a kernel what hardware
+    exists) and emulates every device on it. The devices use <strong>virtio</strong>, a
+    standard designed for VMs: instead of imitating a real chip register by register, guest
+    and host share queues of requests in memory. Android's kernel finds them on an emulated
+    PCI bus, the way a PC finds its cards.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 300" role="img" aria-label="The guest machine: a virtual PCI bus with a console carrying the provider link, two log consoles, a disk and a 2D display; plus an interrupt controller, timer and serial port">
+      <rect x="10" y="10" width="840" height="280" rx="10" fill="none" stroke="#b26a00" stroke-dasharray="6 4"/>
+      <text x="24" y="32" class="head">The Android guest's machine (all emulated by gen)</text>
+      <rect class="warm" x="24" y="46" width="250" height="60" rx="6"/><text x="149" y="70" text-anchor="middle" class="head">CPU + RAM</text><text x="149" y="90" text-anchor="middle" class="small">one CPU; 256 MiB + up to 4 GiB more</text>
+      <rect class="box" x="290" y="46" width="170" height="60" rx="6"/><text x="375" y="70" text-anchor="middle">Interrupt controller</text><text x="375" y="90" text-anchor="middle" class="small">GICv2 or GICv3 (vgic.rs)</text>
+      <rect class="box" x="476" y="46" width="170" height="60" rx="6"/><text x="561" y="70" text-anchor="middle">Virtual timer</text><text x="561" y="90" text-anchor="middle" class="small">delivered by gen</text>
+      <rect class="box" x="662" y="46" width="174" height="60" rx="6"/><text x="749" y="70" text-anchor="middle">Serial port (PL011)</text><text x="749" y="90" text-anchor="middle" class="small">kernel messages</text>
+      <rect class="band" x="24" y="124" width="812" height="150" rx="6"/>
+      <text x="36" y="144" class="small">Emulated PCI bus (vpci.rs), virtio devices</text>
+      <rect class="gen" x="36" y="154" width="200" height="104" rx="6"/><text x="136" y="176" text-anchor="middle" class="head">slot 0: console</text><text x="136" y="196" text-anchor="middle" class="mono">/dev/hvc0</text><text x="136" y="218" text-anchor="middle" class="small">the provider link:</text><text x="136" y="234" text-anchor="middle" class="small">gen-provider/1</text>
+      <rect class="box" x="250" y="154" width="180" height="104" rx="6"/><text x="340" y="176" text-anchor="middle" class="head">slots 1–2: consoles</text><text x="340" y="196" text-anchor="middle" class="mono">hvc1, hvc2</text><text x="340" y="218" text-anchor="middle" class="small">Android's log (logcat),</text><text x="340" y="234" text-anchor="middle" class="small">shown on gen's console</text>
+      <rect class="box" x="444" y="154" width="180" height="104" rx="6"/><text x="534" y="176" text-anchor="middle" class="head">slot 3: disk</text><text x="534" y="196" text-anchor="middle" class="small">Android's partitions,</text><text x="534" y="212" text-anchor="middle" class="small">passed through request</text><text x="534" y="228" text-anchor="middle" class="small">by request; gen's own</text><text x="534" y="244" text-anchor="middle" class="small">Store never touches it</text>
+      <rect class="box" x="638" y="154" width="186" height="104" rx="6"/><text x="731" y="176" text-anchor="middle" class="head">slot 4: display</text><text x="731" y="196" text-anchor="middle" class="small">2D only, 720 × 1280;</text><text x="731" y="212" text-anchor="middle" class="small">Android draws on its CPU.</text><text x="731" y="228" text-anchor="middle" class="small">Without it, Android's</text><text x="731" y="244" text-anchor="middle" class="small">compositor crashes</text>
+    </svg>
+  </figure>
+  <p>Every address the guest hands a device, a queue, a buffer, a descriptor, goes through
+    the same stage-2 translation, which answers only for guest RAM. A malformed request marks
+    the device broken instead of reaching gen.</p>
+</section>
+
+<section>
+  <h2>Two guests: a small Linux, then Android</h2>
+  <p>gen boots a guest from a <em>guest bundle</em>: a Linux kernel, an initial RAM disk and
+    a command line, built in
+    <a href="https://github.com/chigichan24/gen-appfunctions">gen-AppFunctions</a>.</p>
+  <ol>
+    <li><strong>A minimal Linux</strong> with a tiny provider that plays a notes app. It
+      boots on both interrupt-controller versions, sleeps for the right time, sees the RAM gen
+      gives it, and its provider passes gen's <code>providers</code> conformance suite, 14 of
+      14 cases. That proved the whole path, VM included, before Android was involved.</li>
+    <li><strong>Android</strong>, from AOSP's <em>Cuttlefish</em>, Google's virtual phone for
+      testing Android itself (target <code>aosp_cf_arm64_only_phone</code>). gen-AppFunctions
+      turns Cuttlefish's images into a bundle and a disk, as Cuttlefish's own bootloader would,
+      and adds the AppFunctions bridge.</li>
+  </ol>
+  <p>Inside Android, the bridge is a small Rust program started by Android's init once the
+    system has booted. It speaks <code>gen-provider/1</code> on <code>/dev/hvc0</code> and
+    answers with the AppFunctions of the apps installed there:</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 150" role="img" aria-label="The model calls a Function; gen's registry routes it to the provider link; the bridge in Android calls the app through AppFunctionManager">
+      <defs><marker id="f3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b6b6b"/></marker></defs>
+      <rect class="gen" x="10" y="20" width="400" height="110" rx="8"/><text x="22" y="40" class="small">gen</text>
+      <rect class="box" x="24" y="52" width="110" height="60" rx="6"/><text x="79" y="78" text-anchor="middle">Generator</text><text x="79" y="96" text-anchor="middle" class="small">model's call</text>
+      <rect class="box" x="148" y="52" width="120" height="60" rx="6"/><text x="208" y="78" text-anchor="middle">Registry</text><text x="208" y="96" text-anchor="middle" class="small">+ your permission</text>
+      <rect class="box" x="282" y="52" width="116" height="60" rx="6"/><text x="340" y="78" text-anchor="middle">provider.rs</text><text x="340" y="96" text-anchor="middle" class="small">JSON lines</text>
+      <rect class="warm" x="450" y="20" width="400" height="110" rx="8"/><text x="462" y="40" class="small">Android guest VM</text>
+      <rect class="box" x="464" y="52" width="120" height="60" rx="6"/><text x="524" y="78" text-anchor="middle">bridge</text><text x="524" y="96" text-anchor="middle" class="small">on /dev/hvc0</text>
+      <rect class="box" x="598" y="52" width="120" height="60" rx="6"/><text x="658" y="72" text-anchor="middle" style="font-size:12px">AppFunction-</text><text x="658" y="88" text-anchor="middle" style="font-size:12px">Manager</text>
+      <rect class="box" x="732" y="52" width="106" height="60" rx="6"/><text x="785" y="78" text-anchor="middle">an app</text><text x="785" y="96" text-anchor="middle" class="small">createNote…</text>
+      <path class="line" d="M134,82 H144" marker-end="url(#f3)"/>
+      <path class="line" d="M268,82 H278" marker-end="url(#f3)"/>
+      <path class="line accent" d="M398,82 H460" marker-start="url(#f3)" marker-end="url(#f3)"/><text x="429" y="146" text-anchor="middle" class="small">virtio console: the only door</text>
+      <path class="line" d="M584,82 H594" marker-end="url(#f3)"/>
+      <path class="line" d="M718,82 H728" marker-end="url(#f3)"/>
+    </svg>
+  </figure>
+  <p>gen does not know when Android will finish booting, so it keeps saying
+    <code>hello</code> on the link while it is idle, and registers the apps' Functions when
+    the bridge first answers. Until then, and without a guest at all, gen works exactly as
+    before.</p>
+</section>
+
+<section>
+  <h2>What is proved</h2>
+  <p>The isolation of the VM is checked the same way as a Cell's (chapter 5). gen's stage-2
+    tables are built by pure Rust code with Kani harnesses that, for every address:</p>
+  <ul>
+    <li>the guest reaches only its own RAM (both parts, and only the gigabytes gen actually
+      found free), never gen's kernel, a Cell's window or a device gen did not give it;</li>
+    <li>all of guest RAM is mapped, and nothing else;</li>
+    <li>the translation gen uses to read what the guest hands its devices accepts exactly the
+      ranges inside guest RAM, and agrees with what the MMU would do;</li>
+    <li>gen never executes guest memory, and Cells cannot touch it.</li>
+  </ul>
+  <p>At every boot with EL2, a self-test also runs small guests that try to escape: one reads
+    past its RAM, one touches gen's interrupt controller, one never stops. gen refuses to start
+    unless each is stopped as documented. The EL2 assembly itself is not proved, which is why
+    it is kept so small.</p>
+</section>
+
+<section>
+  <h2>The honest story: booting Android the slow way</h2>
+  <p>This is being developed in a cloud container that has no hardware virtualization. So
+    QEMU emulates an Arm phone CPU in software, one instruction at a time, including EL2;
+    gen runs on that emulated CPU; and Android runs as a VM under gen. Everything Android
+    does is emulated, then trapped to gen, then emulated again. A boot that takes well under
+    a minute on a phone takes many minutes of guest time here, and much longer in real time.
+    Each step forward meant finding what Android expected and was not getting:</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 330" role="img" aria-label="Android's boot under gen, step by step, with what each step needed">
+      <path d="M30,30 V300" stroke="#dcdcd8" stroke-width="3"/>
+      <circle cx="30" cy="40" r="7" fill="#1a7f37"/><text x="50" y="44" class="head">Kernel boots, init finds its partitions</text>
+      <text x="420" y="38" class="small">needed: PCI and virtio-pci (Android's kernel has no other</text><text x="420" y="54" class="small">virtio driver), a disk, several GiB of RAM</text>
+      <circle cx="30" cy="84" r="7" fill="#1a7f37"/><text x="50" y="88" class="head">Second-stage init formats and encrypts user data</text>
+      <text x="420" y="82" class="small">needed: an empty user-data partition; KeyMint and</text><text x="420" y="98" class="small">Gatekeeper that run inside the guest</text>
+      <circle cx="30" cy="128" r="7" fill="#1a7f37"/><text x="50" y="132" class="head">zygote starts (about 2.5 min guest time)</text>
+      <text x="420" y="126" class="small">needed: a 2D display, or the compositor aborts</text><text x="420" y="142" class="small">and takes zygote down with it</text>
+      <circle cx="30" cy="172" r="7" fill="#1a7f37"/><text x="50" y="176" class="head">Android runs for minutes without freezing</text>
+      <text x="420" y="176" class="small">needed: two fixes to how gen delivers the guest's timer (below)</text>
+      <circle cx="30" cy="216" r="7" fill="#1a7f37"/><text x="50" y="220" class="head">system_server starts and scans its apps</text>
+      <text x="420" y="214" class="small">needed: Android's timeouts × 20; sensors with no host sensors;</text>
+      <text x="420" y="230" class="small">an OEM-lock host stand-in; host-only HALs stopped</text>
+      <circle cx="30" cy="260" r="7" fill="#fff" stroke="#b26a00" stroke-width="2"/><text x="50" y="264" class="head">Boot completed</text>
+      <text x="420" y="264" class="small">in progress</text>
+      <circle cx="30" cy="298" r="7" fill="#fff" stroke="#b26a00" stroke-width="2"/><text x="50" y="302" class="head">The bridge answers gen from inside Android</text>
+      <text x="420" y="302" class="small">next</text>
+    </svg>
+  </figure>
+  <p>Cuttlefish normally runs next to a set of <em>host services</em> on a Linux PC, and
+    several of Android's HALs (Hardware Abstraction Layers, the services that front each piece
+    of hardware) talk to them. gen has none. Some HALs could be swapped for in-guest versions,
+    some were configured with nothing behind them, ones that only crash were stopped, and for
+    the OEM-lock HAL, which the system server waits for, the bridge binary now plays the host
+    service on a pseudo-terminal.</p>
+
+  <h3>Two lost-timer bugs</h3>
+  <p>A guest learns that its timer expired through an interrupt that gen injects, using a
+    handful of slots in the interrupt controller's virtual interface called <em>list
+    registers</em>. Android froze twice because of how gen used them:</p>
+  <table>
+    <thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead>
+    <tbody>
+      <tr><td>Android froze after a few minutes</td><td>With five devices interrupting, every list register could be busy. gen masked the expired timer <em>before</em> trying to inject it; the injection failed, and the guest never heard from its timer again.</td><td>Mask the timer only once it is injected (<a href="https://github.com/chigichan24/gen/commit/641721d"><code>641721d</code></a>).</td></tr>
+      <tr><td>Android froze early in boot</td><td>A guest re-armed its timer inside the timer's own handler, and it expired again before the handler finished. gen saw the interrupt still in a list register, treated it as already delivered, and masked it.</td><td>Make an interrupt that is still being handled also pending again (<a href="https://github.com/chigichan24/gen/commit/9004209"><code>9004209</code></a>).</td></tr>
+    </tbody>
+  </table>
+  <p>Both came with a boot self-test that reproduces the situation and fails without the fix.
+    Neither showed up with the small Linux guest; it took a system as busy as Android.</p>
+
+  <div class="aside">
+    <h4>Where it stands (14 December 2026)</h4>
+    <p>Android's system server gets through its startup under gen, with all of the above.
+      A full boot to "boot completed" and the bridge answering from inside Android have not
+      been confirmed yet. This box will be updated when they are.</p>
+  </div>
+
+  <h3>On a real phone</h3>
+  <p>None of the slowness is inherent. On hardware the CPU does stage 2 and the world switch
+    itself. The hypervisor uses only what the Arm architecture defines for EL2 and a GICv3,
+    which phones have. What it needs is a phone that hands the OS control at EL2: a Pixel 6 or
+    later (Google Tensor), not the Pixel 4 that gen's first real-hardware port targets, which
+    starts the OS at EL1.</p>
+</section>
+
+<nav class="pager">
+  <a href="proofs.html"><span>Previous</span>← 5. Proofs: Kani, Lean and contracts</a>
+  <a href="../#demo"><span>Now</span>Try the demo →</a>
+</nav>
+</main>
+
+<footer class="wrap">
+  <p>More in the repository: <a href="https://github.com/chigichan24/gen/blob/main/docs/hypervisor.md">hypervisor</a>,
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/providers.md">providers</a>, and
+    <a href="https://github.com/chigichan24/gen-appfunctions">gen-AppFunctions</a>.</p>
+</footer>
+</body>
+</html>

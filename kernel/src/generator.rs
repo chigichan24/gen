@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use crate::a2ui::Renderer;
 use crate::function::{self, registry, Function, Implementation, Type};
 use crate::contract::{self, Draft};
+use crate::permission::{self, Choice};
 use crate::model::{Message, ModelBackend, Spec, Toolchain};
 
 const MAX_HISTORY: usize = 16;
@@ -40,14 +41,27 @@ pub struct Generator {
     specs: Option<Vec<(String, String)>>,
     /// A contract on screen, waiting for the user.
     pending: Option<Pending>,
+    /// A permission prompt on screen, waiting for the user.
+    asking: Option<Asking>,
 }
 
 /// Function calls held back until the user accepts a contract.
 struct Pending {
+    /// Results of the calls of the same reply that already ran.
+    done: Vec<Value>,
+    /// The calls still to run, starting with the one that needs the contract.
     calls: Vec<Value>,
     id: String,
     args: String,
     draft: Draft,
+}
+
+/// Function calls held back until the user answers a permission prompt.
+struct Asking {
+    done: Vec<Value>,
+    /// Starting with the call that needs the permission.
+    calls: Vec<Value>,
+    package: String,
 }
 
 /// What became of one Function call.
@@ -55,15 +69,34 @@ enum Called {
     Done(Value),
     /// The Function needs a contract the user has to accept first.
     Confirm { id: String, args: String, draft: Draft },
+    /// The user has to allow `package` first (kernel/src/permission.rs).
+    Ask { package: String },
 }
 
 impl Generator {
     pub fn new(backend: Box<dyn ModelBackend>, toolchain: Box<dyn Toolchain>) -> Self {
-        Generator { backend, toolchain, history: Vec::new(), specs: None, pending: None }
+        Generator { backend, toolchain, history: Vec::new(), specs: None, pending: None, asking: None }
     }
 
     pub fn handle(&mut self, intent: Intent, renderer: &mut Renderer) -> Result<(), String> {
-        if let Some(pending) = self.pending.take() {
+        let result = self.handle_intent(intent, renderer);
+        // "Only this time" lasts until the screen answers the request; a
+        // prompt still on screen keeps the request open.
+        if self.asking.is_none() && self.pending.is_none() {
+            registry().permissions.end_request();
+        }
+        result
+    }
+
+    fn handle_intent(&mut self, intent: Intent, renderer: &mut Renderer) -> Result<(), String> {
+        if let Some(asking) = self.asking.take() {
+            close_system_surface(renderer);
+            match self.answer(asking, intent, renderer)? {
+                Some(results) => self.push("user", results),
+                None => return Ok(()), // another prompt is on screen
+            }
+        } else if let Some(pending) = self.pending.take() {
+            close_system_surface(renderer);
             match self.resume(pending, intent, renderer)? {
                 Some(results) => self.push("user", results),
                 None => return Ok(()), // a revised contract is on screen
@@ -102,42 +135,139 @@ impl Generator {
                 ));
                 continue;
             }
-            match self.run_calls(calls, renderer)? {
+            match self.run_calls(Vec::new(), calls, renderer)? {
                 Some(results) => self.push("user", results),
-                None => return Ok(()), // a contract is on screen
+                None => return Ok(()), // a contract or a prompt is on screen
             }
         }
         Err(String::from("too many Function rounds"))
     }
 
-    /// Run the calls of one reply. `None` if one needs a contract first: it
-    /// is then on screen, and the calls wait in `pending`.
-    fn run_calls(&mut self, calls: Vec<Value>, renderer: &mut Renderer) -> Result<Option<String>, String> {
-        let mut results = Vec::new();
-        for c in &calls {
-            match self.call(c) {
-                Called::Done(value) => results.push(value),
+    /// Run the calls of one reply, after `done`, the results of those that
+    /// already ran. `None` if one needs a contract or a permission first:
+    /// it is then on screen, and the rest of the calls wait for the user.
+    /// No call runs twice.
+    fn run_calls(&mut self, mut done: Vec<Value>, calls: Vec<Value>, renderer: &mut Renderer) -> Result<Option<String>, String> {
+        for (i, c) in calls.iter().enumerate() {
+            let called = match self.permission_needed(c) {
+                Some(package) => Called::Ask { package },
+                None => self.call(c),
+            };
+            match called {
+                Called::Done(value) => done.push(value),
                 Called::Confirm { id, args, draft } => {
                     crate::println!("gen: showing the contract for {id}; waiting for the user");
                     show_contract(renderer, &id, &draft);
-                    self.pending = Some(Pending { calls, id, args, draft });
+                    self.pending = Some(Pending { done, calls: calls[i..].to_vec(), id, args, draft });
+                    return Ok(None);
+                }
+                Called::Ask { package } => {
+                    crate::println!("gen: asking the user to allow {package}");
+                    show(renderer, &permission_surface(&package, c, self.japanese()));
+                    self.asking = Some(Asking { done, calls: calls[i..].to_vec(), package });
                     return Ok(None);
                 }
             }
         }
-        Ok(Some(format!("Function results: {}", Value::Array(results))))
+        Ok(Some(format!("Function results: {}", Value::Array(done))))
+    }
+
+    /// The package the user must be asked about before `call` runs, if
+    /// any: one nobody has asked them about yet, or the one the model asks
+    /// for again with `permissions#ask`.
+    fn permission_needed(&self, call: &Value) -> Option<String> {
+        let id = call["id"].as_str()?;
+        if id == ASK {
+            let package = call.pointer("/args/package").and_then(Value::as_str)?;
+            return app_package_exists(package).then(|| String::from(package));
+        }
+        registry().to_ask(id).into_iter().next()
+    }
+
+    /// The user answered a permission prompt: record it, then run the
+    /// calls that waited. Any tap elsewhere, or typing, counts as "no" for
+    /// this request only, and is passed on to the model.
+    fn answer(&mut self, asking: Asking, intent: Intent, renderer: &mut Renderer) -> Result<Option<String>, String> {
+        let Asking { mut done, mut calls, package } = asking;
+        let tap = match &intent {
+            Intent::Action(action) => serde_json::from_str::<Value>(action).ok(),
+            Intent::Text(_) => None,
+        };
+        let surface = tap.as_ref().and_then(|v| v.pointer("/action/surfaceId")).and_then(Value::as_str).unwrap_or("");
+        let name = tap.as_ref().and_then(|v| v.pointer("/action/name")).and_then(Value::as_str).unwrap_or("");
+        let choice = match permission::answer(surface, name, package.clone()) {
+            Some(answer) => {
+                let choice = answer.choice();
+                registry().permissions.record(answer);
+                crate::println!("gen: the user answered {choice:?} for {package}");
+                Some(choice)
+            }
+            None => None,
+        };
+        let first_is_ask = calls.first().and_then(|c| c["id"].as_str()) == Some(ASK);
+        if first_is_ask {
+            let c = calls.remove(0);
+            let id = c["id"].as_str().unwrap_or(ASK);
+            done.push(match choice {
+                Some(choice) => json!({ "id": id, "result": { "package": package, "answer": choice_name(choice) } }),
+                None => json!({ "id": id, "error": "CANCELLED", "message": "the user did not answer" }),
+            });
+        }
+        if choice.is_none() || choice == Some(Choice::Deny) {
+            // Nothing of the package runs in this request; other calls do.
+            let why = format!("the user did not allow {package}");
+            let (held, rest): (Vec<Value>, Vec<Value>) =
+                calls.into_iter().partition(|c| self.needs(c, &package));
+            done.extend(held.iter().map(|c| json!({ "id": c["id"], "error": "DENIED", "message": why })));
+            calls = rest;
+        }
+        let results = self.run_calls(done, calls, renderer)?;
+        Ok(match (results, intent) {
+            (Some(mut results), Intent::Text(text)) if choice.is_none() => {
+                results.push_str(&format!("\nIntent (typed by the user): {text}"));
+                Some(results)
+            }
+            (Some(mut results), Intent::Action(action)) if choice.is_none() => {
+                results.push_str(&format!("\nIntent (A2UI action from a surface): {action}"));
+                Some(results)
+            }
+            (results, _) => results,
+        })
+    }
+
+    /// Does `call` reach `package`, directly or through a Cell's grants?
+    fn needs(&self, call: &Value, package: &str) -> bool {
+        let Some(id) = call["id"].as_str() else { return false };
+        let Some(f) = registry().get(id) else { return false };
+        let mut reached = alloc::vec![f];
+        if let Implementation::Cell { grants, .. } = &f.implementation {
+            reached.extend(grants.iter().filter_map(|g| registry().get(g)));
+        }
+        reached.iter().any(|f| function::Registry::subject(f).0 == package)
+    }
+
+    /// Did the user write their last request in Japanese?
+    fn japanese(&self) -> bool {
+        self.history
+            .iter()
+            .rev()
+            .find(|m| m.role == "user" && m.content.starts_with("Intent"))
+            .is_some_and(|m| m.content.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c)))
     }
 
     /// The user answered a contract: accepted it, declined it, or typed
     /// what is wrong with it.
     fn resume(&mut self, pending: Pending, intent: Intent, renderer: &mut Renderer) -> Result<Option<String>, String> {
+        // Only a tap on the system surface can accept: the model cannot
+        // draw a button there.
         let event = match &intent {
             Intent::Action(action) => serde_json::from_str::<Value>(action)
                 .ok()
+                .filter(|v| v.pointer("/action/surfaceId").and_then(Value::as_str) == Some(permission::SYSTEM_SURFACE))
                 .and_then(|v| v.pointer("/action/name").and_then(Value::as_str).map(String::from)),
             Intent::Text(_) => None,
         };
-        let Pending { calls, id, args, draft } = pending;
+        let Pending { done, calls, id, args, draft } = pending;
         match (event.as_deref(), intent) {
             (Some(contract::ACCEPT), _) => {
                 crate::println!("gen: the user accepted the contract for {id}");
@@ -150,7 +280,7 @@ impl Generator {
                 if let Err(e) = self.generate_proved_cell(&id, &args, &spec) {
                     crate::println!("gen: could not generate {id}: {e}");
                 }
-                self.run_calls(calls, renderer)
+                self.run_calls(done, calls, renderer)
             }
             (_, Intent::Text(text)) => {
                 crate::println!("gen: the user wants a different contract for {id}: {text}");
@@ -160,15 +290,15 @@ impl Generator {
                 match contract::draft(&mut *self.backend, &mut *self.toolchain, &language, conversation)? {
                     Some(draft) => {
                         show_contract(renderer, &id, &draft);
-                        self.pending = Some(Pending { calls, id, args, draft });
+                        self.pending = Some(Pending { done, calls, id, args, draft });
                         Ok(None)
                     }
-                    None => Ok(Some(self.declined(&calls, &id, "the Function cannot be written as the user asked"))),
+                    None => Ok(Some(self.declined(done, &calls, &id, "the Function cannot be written as the user asked"))),
                 }
             }
             (event, Intent::Action(action)) => {
                 crate::println!("gen: the user declined the contract for {id}");
-                let mut results = self.declined(&calls, &id, "the user declined the proposed contract");
+                let mut results = self.declined(done, &calls, &id, "the user declined the proposed contract");
                 if event != Some(contract::CANCEL) {
                     results.push_str(&format!("\nIntent (A2UI action from a surface): {action}"));
                 }
@@ -178,8 +308,8 @@ impl Generator {
     }
 
     /// Results for held-back calls when `id` will not be made.
-    fn declined(&mut self, calls: &[Value], id: &str, why: &str) -> String {
-        let results: Vec<Value> = calls
+    fn declined(&mut self, mut results: Vec<Value>, calls: &[Value], id: &str, why: &str) -> String {
+        results.extend(calls
             .iter()
             .map(|c| {
                 let cid = c["id"].as_str().unwrap_or("");
@@ -189,8 +319,7 @@ impl Generator {
                     let args = c.get("args").cloned().unwrap_or(json!({})).to_string();
                     call_result(cid, registry().call(cid, &args))
                 }
-            })
-            .collect();
+            }));
         format!("Function results: {}", Value::Array(results))
     }
 
@@ -216,7 +345,7 @@ impl Generator {
 }
 
 /// Apply every A2UI line; return the Function calls the reply asked for.
-fn apply_reply(reply: &str, renderer: &mut Renderer) -> Vec<Value> {
+pub fn apply_reply(reply: &str, renderer: &mut Renderer) -> Vec<Value> {
     let mut calls = Vec::new();
     for line in reply.lines().map(str::trim) {
         if !line.starts_with('{') {
@@ -226,6 +355,10 @@ fn apply_reply(reply: &str, renderer: &mut Renderer) -> Vec<Value> {
             crate::println!("gen: model sent invalid JSON: {line}");
             continue;
         };
+        if touches_system_surface(&value) {
+            crate::println!("gen: refused a model message that names a system surface: {line}");
+            continue;
+        }
         if let Some(call) = value.get("callFunction") {
             calls.push(call.clone());
             continue;
@@ -261,6 +394,10 @@ fn call_result(id: &str, result: Result<String, function::Error>) -> Value {
         Err(function::Error::App { code, message }) => {
             json!({ "id": id, "error": "APP_FAILED", "code": code, "message": message })
         }
+        Err(function::Error::Denied { package }) => json!({
+            "id": id, "error": "DENIED",
+            "message": format!("the user has not allowed {package}; call permissions#ask to ask them again"),
+        }),
     }
 }
 
@@ -547,13 +684,93 @@ fn show_contract(renderer: &mut Renderer, id: &str, draft: &Draft) {
     crate::println!("gen: the contract for {id} does not fit the screen");
 }
 
-/// Replace the screen with `message` (a createSurface).
+/// Put `message` (a createSurface for the system surface) on top of the
+/// screen. The model's surface stays underneath.
 fn show(renderer: &mut Renderer, message: &str) {
-    let delete = json!({"version": "1.0", "deleteSurface": {"surfaceId": "main"}});
-    let _ = renderer.apply(&delete.to_string());
+    close_system_surface(renderer);
     if let Err(e) = renderer.apply(message) {
-        crate::println!("gen: A2UI error in the contract screen: {e}");
+        crate::println!("gen: A2UI error in the system screen: {e}");
     }
+}
+
+fn close_system_surface(renderer: &mut Renderer) {
+    let delete = json!({"version": "1.0", "deleteSurface": {"surfaceId": permission::SYSTEM_SURFACE}});
+    let _ = renderer.apply(&delete.to_string());
+}
+
+/// The permission Function the model calls to ask the user again.
+const ASK: &str = "permissions#ask";
+
+fn choice_name(choice: Choice) -> &'static str {
+    match choice {
+        Choice::Allow => "allowed",
+        Choice::AllowOnce => "allowed this time",
+        Choice::Deny => "denied",
+    }
+}
+
+/// Does an app with this package offer any Function?
+fn app_package_exists(package: &str) -> bool {
+    registry().iter().any(|f| matches!(&f.implementation, Implementation::External { package: p } if p == package))
+}
+
+/// Does an A2UI message from the model name a system surface anywhere?
+/// Such a message is refused whole, so the model can never draw, change or
+/// remove what the user answers permissions and contracts on.
+pub fn touches_system_surface(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            (k == "surfaceId" && v.as_str().is_some_and(permission::is_system_surface)) || touches_system_surface(v)
+        }),
+        Value::Array(items) => items.iter().any(touches_system_surface),
+        _ => false,
+    }
+}
+
+/// The permission prompt for `package`, about `call`, the call that needs
+/// it: the app, what it would be asked to do, and three buttons.
+fn permission_surface(package: &str, call: &Value, ja: bool) -> String {
+    let t = |ja_text: &'static str, en: &'static str| if ja { ja_text } else { en };
+    let id = call["id"].as_str().unwrap_or("");
+    let what = if id == ASK {
+        String::new()
+    } else {
+        let name = id.split_once('#').map_or(id, |(_, n)| n);
+        let mut args = call.get("args").cloned().unwrap_or(json!({})).to_string();
+        if args.chars().count() > 80 {
+            args = args.chars().take(77).collect::<String>() + "...";
+        }
+        format!("{} {name} {args}", t("使おうとしている機能:", "It would run:"))
+    };
+    let button = |cid: &str, label: &str, action: &str, primary: bool| {
+        let mut b = json!({"id": cid, "component": "Button", "child": format!("{cid}_label"),
+            "action": {"event": {"name": action, "context": {"package": package}}}});
+        if primary {
+            b["variant"] = json!("primary");
+        }
+        [b, json!({"id": format!("{cid}_label"), "component": "Text", "text": label})]
+    };
+    let mut components = alloc::vec![
+        json!({"id": "root", "component": "Column", "children": ["title", "app", "what", "note", "allow", "once", "deny"]}),
+        json!({"id": "title", "component": "Text", "text": t("# アプリの利用を許可しますか?", "# Allow this app?")}),
+        json!({"id": "app", "component": "Text", "text": package}),
+        json!({"id": "what", "component": "Text", "variant": "caption", "text": what}),
+        json!({"id": "note", "component": "Text", "variant": "caption", "text": t(
+            "この画面は gen 自身が表示しています。許可はいつでも取り消せます。",
+            "gen itself shows this screen. You can take it back at any time.")}),
+    ];
+    components.extend(button("allow", t("許可する", "Allow"), permission::ALLOW, true));
+    components.extend(button("once", t("今回のみ", "Only this time"), permission::ALLOW_ONCE, false));
+    components.extend(button("deny", t("許可しない", "Don't allow"), permission::DENY, false));
+    json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": permission::SYSTEM_SURFACE,
+            "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+            "components": components,
+        }
+    })
+    .to_string()
 }
 
 /// `package#name`, with letters, digits and underscores on both sides.
@@ -595,7 +812,8 @@ The result comes back in x0; values >= 0xfffffffffffffff0 are errors.
   0 exit(code)
   1 log(ptr, len)
   2 call(id_ptr, id_len, args_ptr, args_len, out_ptr, out_cap) -> result length
-    Calls another Function; it must be listed in your grants.
+    Calls another Function; it must be listed in your grants. An app's
+    Function the user has not allowed fails with 0xfffffffffffffff9.
 
 Functions you may call (list the ones you use in "grants"). Their arguments
 are one JSON object; "(title: string, id?: int)" names its keys, and a name
@@ -659,6 +877,10 @@ and a name ending in "?" may be left out.
 If the user says the result of a Function generated with a proof is not what
 they meant, send {{"specFault":{{"id":"package#name","args":{{...}},"reason":"what the user says"}}}}
 instead of a call: its contract is revised with the user.
+An app's Function (its package has dots, like com.example.notes) runs only
+once the user allows that app. gen asks them on its own screen when you call
+it; never draw a permission prompt yourself. A "DENIED" result means the user
+said no: tell them, and call permissions#ask only if they want to change it.
 If you need a capability that is not listed, call it anyway with a clear id
 such as "dice#roll": the system generates missing Functions on demand.
 Prefer small Functions that return JSON."##

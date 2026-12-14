@@ -28,7 +28,7 @@ pub mod sys {
 }
 
 pub use crate::isolation::{
-    ERR_BAD_ARGUMENT, ERR_BAD_BUFFER, ERR_NOT_FOUND, ERR_NOT_GRANTED, ERR_NO_SUCH_CALL, ERR_OUT_TOO_SMALL,
+    ERR_BAD_ARGUMENT, ERR_BAD_BUFFER, ERR_DENIED, ERR_NOT_FOUND, ERR_NOT_GRANTED, ERR_NO_SUCH_CALL, ERR_OUT_TOO_SMALL,
 };
 
 /// The kernel has no time limit yet; a browser tab needs one.
@@ -216,6 +216,7 @@ fn error_name(value: u64) -> String {
         ERR_NOT_FOUND => String::from("ERR_NOT_FOUND"),
         ERR_BAD_ARGUMENT => String::from("ERR_BAD_ARGUMENT"),
         ERR_OUT_TOO_SMALL => String::from("ERR_OUT_TOO_SMALL"),
+        ERR_DENIED => String::from("ERR_DENIED"),
         v => format!("{v}"),
     }
 }
@@ -267,6 +268,10 @@ fn call(id_ptr: u64, id_len: u64, args_ptr: u64, args_len: u64, out_ptr: u64, ou
         Err(function::Error::App { code, message }) => {
             crate::println!("gen: {id} failed in its app ({code}): {message}");
             ERR_BAD_ARGUMENT
+        }
+        Err(function::Error::Denied { package }) => {
+            crate::println!("gen: a Cell called {id}, but the user has not allowed {package}");
+            ERR_DENIED
         }
     }
 }

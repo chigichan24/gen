@@ -89,6 +89,12 @@ A catalog lists the components and Functions a generator may use, each with
 is gen's syscall table: a Cell can only reach what its catalog grants. Adding
 a Function to a catalog is the only way the system grows.
 
+Grants say what a Cell may *ask* for. Above them sits what the *user*
+allows, per package: gen's own packages run unless the user revokes them,
+and an existing app runs only after the user allows it on a screen gen
+draws itself, never the model. Every call, whoever makes it, is checked
+against both ([prior-art.md](prior-art.md), A6 and A7).
+
 ### Cell
 
 A Cell is the only place generated code runs. It runs unprivileged (EL0 on

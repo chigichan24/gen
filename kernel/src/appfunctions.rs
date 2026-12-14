@@ -32,6 +32,8 @@ pub const PACKAGE: &str = "gen";
 
 /// `AppFunctionException` error codes (androidx `AppFunctionException`).
 pub mod code {
+    /// The caller may not run it: here, the user has not allowed the app.
+    pub const DENIED: u32 = 1000;
     pub const INVALID_ARGUMENT: u32 = 1001;
     pub const DISABLED: u32 = 1002;
     pub const FUNCTION_NOT_FOUND: u32 = 1003;
@@ -460,6 +462,9 @@ pub fn execute(index: &Index, registry: &mut Registry, request: &Value) -> Value
         Err(function::Error::InvalidArgument(why)) => exception(code::INVALID_ARGUMENT, why),
         Err(function::Error::Cell(why)) => exception(code::APP_UNKNOWN_ERROR, &why),
         Err(function::Error::App { code, message }) => exception(code, &message),
+        Err(function::Error::Denied { package }) => {
+            exception(code::DENIED, &format!("the user has not allowed {package}"))
+        }
     }
 }
 

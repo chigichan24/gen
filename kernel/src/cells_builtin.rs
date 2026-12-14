@@ -135,8 +135,65 @@ cell_clock_start:
 .Lmsg_not_found_end:
 .balign 4
 cell_clock_end:
+
+// Leaves a pattern in every byte of the user window after its own code:
+// arguments, result buffer and stack. The next Cell must not see it.
+.global cell_stash_start, cell_stash_end
+cell_stash_start:
+    adr     x0, cell_stash_end
+    adr     x1, cell_stash_start
+    movz    x2, #{window_hi}, lsl #16
+    add     x1, x1, x2              // the end of the window
+    movz    x3, #0x5a5a
+    movk    x3, #0x5a5a, lsl #16
+1:  str     x3, [x0], #8
+    cmp     x0, x1
+    b.lo    1b
+    mov     x0, #0
+    mov     x8, #0
+    svc     #0
+.balign 8
+cell_stash_end:
+
+// Counts the non-zero 8-byte words in the user window after its own code,
+// and exits with that count. A fresh window gives 0.
+.global cell_scan_start, cell_scan_end
+cell_scan_start:
+    adr     x0, cell_scan_end
+    adr     x1, cell_scan_start
+    movz    x2, #{window_hi}, lsl #16
+    add     x1, x1, x2
+    mov     x3, #0
+1:  ldr     x4, [x0], #8
+    cbz     x4, 2f
+    add     x3, x3, #1
+2:  cmp     x0, x1
+    b.lo    1b
+    mov     x0, x3
+    mov     x8, #0
+    svc     #0
+.balign 8
+cell_scan_end:
+
+// Calls the Function whose id is its arguments, with arguments {{}}, and
+// exits with what the call returned: the result length (the result is
+// already in the Cell's result buffer) or an error code.
+.global cell_relay_start, cell_relay_end
+cell_relay_start:
+    mov     x4, x2                  // the result buffer and its size
+    mov     x5, x3
+    adr     x2, 1f
+    mov     x3, #2
+    mov     x8, #2
+    svc     #0
+    mov     x8, #0
+    svc     #0
+1:  .ascii  "{{}}"
+.balign 4
+cell_relay_end:
 "#,
     kernel_hi = const KERNEL_IMAGE >> 16,
+    window_hi = const crate::isolation::USER_WINDOW_SIZE >> 16,
 );
 
 /// Where the kernel image starts; 'snoop' tries to reach it.
@@ -161,4 +218,17 @@ pub fn fpu() -> &'static [u8] {
 
 pub fn spin() -> &'static [u8] {
     cell_bytes!(cell_spin_start, cell_spin_end)
+}
+
+pub fn stash() -> &'static [u8] {
+    cell_bytes!(cell_stash_start, cell_stash_end)
+}
+
+pub fn scan() -> &'static [u8] {
+    cell_bytes!(cell_scan_start, cell_scan_end)
+}
+
+#[allow(dead_code)] // used by conformance builds
+pub fn relay() -> &'static [u8] {
+    cell_bytes!(cell_relay_start, cell_relay_end)
 }

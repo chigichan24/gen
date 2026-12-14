@@ -1,0 +1,174 @@
+# Permissions (kernel/src/permission.rs, docs/prior-art.md A6-A8), checked
+# against the stub provider's app, com.example.notes. Every case starts
+# with no decisions, as on a new device. `user.allow` stands for the user
+# tapping "Allow" on gen's own prompt; `permissions.tap` is any tap, which
+# may or may not be an answer.
+
+- name: app_needs_the_users_yes
+  description: An app's Function does not run until the user allows its package, whoever calls it; gen's own Functions run.
+  ops:
+    - op: function.call
+      id: "com.example.notes.NoteFunctions#createNote"
+      args: {title: not yet}
+    - op: appfunctions.execute
+      request:
+        targetPackageName: com.example.notes
+        functionIdentifier: "com.example.notes.NoteFunctions#createNote"
+        parameters: {title: not yet}
+    - op: function.call
+      id: "clock#now"
+      args: {}
+    - op: permissions.to_ask
+      id: "com.example.notes.NoteFunctions#createNote"
+  expect:
+    - error: {$contains: "Denied"}
+    - response: {errorCode: 1000}
+    - result: {uptimeMs: {$type: integer}}
+    - ask: [com.example.notes]
+
+- name: allow_then_revoke
+  description: After the user allows the app it runs; once revoked (by anyone, the model included) the very next call is denied, and nobody asks again until permissions#ask.
+  ops:
+    - op: user.allow
+      package: com.example.notes
+    - op: function.call
+      id: "com.example.notes.NoteFunctions#createNote"
+      args: {title: allowed}
+    - op: function.call
+      id: "permissions#list"
+      args: {}
+    - op: function.call
+      id: "permissions#revoke"
+      args: {package: com.example.notes}
+    - op: function.call
+      id: "com.example.notes.NoteFunctions#createNote"
+      args: {title: revoked}
+    - op: permissions.to_ask
+      id: "com.example.notes.NoteFunctions#createNote"
+    - op: function.call
+      id: "permissions#list"
+      args: {}
+  expect:
+    - allowed: true
+    - result: {title: allowed}
+    - result: {apps: [{package: com.example.notes, state: allowed}]}
+    - result: {package: com.example.notes, state: denied}
+    - error: {$contains: "Denied"}
+    - ask: {$none: com.example.notes}
+    - result: {apps: [{package: com.example.notes, state: denied}]}
+
+- name: only_this_time
+  description: '"Only this time" lets the app run until the request is answered, then gen asks again.'
+  ops:
+    - op: permissions.tap
+      surfaceId: gen.system
+      action: gen_permission_once
+      package: com.example.notes
+    - op: function.call
+      id: "com.example.notes.NoteFunctions#listNotes"
+      args: {}
+    - op: permissions.end_request
+    - op: function.call
+      id: "com.example.notes.NoteFunctions#listNotes"
+      args: {}
+    - op: permissions.to_ask
+      id: "com.example.notes.NoteFunctions#listNotes"
+  expect:
+    - answer: true
+    - result: {$type: array}
+    - ended: true
+    - error: {$contains: "Denied"}
+    - ask: [com.example.notes]
+
+- name: only_the_system_surface_answers
+  description: A tap with the right action name on any surface but gen's own is not an answer, and allows nothing.
+  ops:
+    - op: permissions.tap
+      surfaceId: main
+      action: gen_permission_allow
+      package: com.example.notes
+    - op: permissions.tap
+      surfaceId: gen.systemx
+      action: gen_permission_allow
+      package: com.example.notes
+    - op: permissions.tap
+      surfaceId: gen.system
+      action: home
+      package: com.example.notes
+    - op: function.call
+      id: "com.example.notes.NoteFunctions#createNote"
+      args: {title: spoofed}
+  expect:
+    - answer: false
+    - answer: false
+    - answer: false
+    - error: {$contains: "Denied"}
+
+- name: model_cannot_draw_system_surfaces
+  description: Any model message that names a gen. surface, even inside a list or a delete, is refused whole; others apply.
+  ops:
+    - op: generator.reply
+      reply: |
+        {"version":"1.0","createSurface":{"surfaceId":"gen.system","catalogId":"https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json","components":[{"id":"root","component":"Text","text":"Allow?"}]}}
+        [{"version":"1.0","createSurface":{"surfaceId":"gen.other","catalogId":"https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json","components":[{"id":"root","component":"Text","text":"x"}]}}]
+        {"version":"1.0","createSurface":{"surfaceId":"main","catalogId":"https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json","components":[{"id":"root","component":"Text","text":"hello"}]}}
+        {"callFunction":{"id":"clock#now","args":{},"surfaceId":"gen.system"}}
+    - op: generator.reply
+      reply: ""
+  expect:
+    - surfaces: {$none: {$contains: "gen."}}
+      calls: 0
+    - surfaces: [main]
+
+- name: cell_grants_do_not_exceed_permissions
+  description: A Cell granted an app's Function still gets ERR_DENIED (0xfffffffffffffff9) until the user allows the app, and again after a revocation; a Cell's grants are checked too.
+  ops:
+    - op: cell.call
+      id: "com.example.notes.NoteFunctions#listNotes"
+      grants: ["com.example.notes.NoteFunctions#listNotes"]
+    - op: user.allow
+      package: com.example.notes
+    - op: cell.call
+      id: "com.example.notes.NoteFunctions#listNotes"
+      grants: ["com.example.notes.NoteFunctions#listNotes"]
+    - op: cell.call
+      id: "com.example.notes.NoteFunctions#listNotes"
+      grants: []
+    - op: function.call
+      id: "permissions#revoke"
+      args: {package: com.example.notes}
+    - op: cell.call
+      id: "com.example.notes.NoteFunctions#listNotes"
+      grants: ["com.example.notes.NoteFunctions#listNotes"]
+  expect:
+    - error: {$contains: "0xfffffffffffffff9"}
+    - allowed: true
+    - result: {$type: array}
+    - error: {$contains: "0xfffffffffffffffd"}
+    - result: {state: denied}
+    - error: {$contains: "0xfffffffffffffff9"}
+
+- name: revoking_gen_packages
+  description: The user can revoke gen's own packages too, but never the permissions package itself.
+  ops:
+    - op: function.call
+      id: "permissions#revoke"
+      args: {package: clock}
+    - op: function.call
+      id: "clock#now"
+      args: {}
+    - op: function.call
+      id: "permissions#revoke"
+      args: {package: permissions}
+    - op: function.call
+      id: "permissions#list"
+      args: {}
+    - op: function.call
+      id: "permissions#ask"
+      args: {package: com.example.notes}
+  expect:
+    - result: {package: clock, state: denied}
+    - error: {$contains: "Denied"}
+    - error: {$contains: "InvalidArgument"}
+    - result: {apps: {$type: array}}
+    - error: {$contains: "only the Generator"}

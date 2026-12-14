@@ -5,7 +5,8 @@
 //!   sector 1.. payload: one JSON document
 //!
 //! The document holds every generated Cell (code, grants, instructions and
-//! usage), the surface on screen with its data model, and the Generator's
+//! usage), the surface on screen with its data model, what the user allows
+//! each package (kernel/src/permission.rs), and the Generator's
 //! recent conversation. Device Functions
 //! are not stored: they ship with the core. Cells that go unused are
 //! evicted; a later call brings them back through a function fault.
@@ -92,6 +93,10 @@ impl Store {
             });
             cells += 1;
         }
+        let packages = |key: &str| -> Vec<String> {
+            doc["permissions"][key].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
+        };
+        registry.permissions = crate::permission::Policy::restore(packages("allowed"), packages("denied"));
         let surface = doc.get("surface").filter(|s| !s.is_null()).map(Value::to_string);
         let history = doc["history"]
             .as_array()
@@ -147,6 +152,11 @@ impl Store {
             "clock": registry.clock,
             "cells": cells,
             "surface": renderer.export(),
+            // The user's standing decisions; "only this time" is not kept.
+            "permissions": {
+                "allowed": registry.permissions.with(crate::permission::Entry::Allowed),
+                "denied": registry.permissions.with(crate::permission::Entry::Denied),
+            },
             "history": history
                 .iter()
                 .map(|m| json!({"role": m.role, "content": m.content}))

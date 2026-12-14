@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2. Screens as data: A2UI — Learn gen</title>
+<meta name="description" content="Why gen never lets generated code draw pixels, and how an A2UI description becomes a screen you can tap.">
+<link rel="stylesheet" href="../demo/style.css">
+</head>
+<body class="learn">
+<header class="topbar"><div class="wrap">
+  <a class="home" href="../">gen</a>
+  <nav>
+    <a href="./">Learn</a>
+    <a href="idea.html">1 The idea</a>
+    <a href="a2ui.html" class="on">2 Screens</a>
+    <a href="appfunctions.html">3 Capabilities</a>
+    <a href="isolation.html">4 Isolation</a>
+    <a href="proofs.html">5 Proofs</a>
+    <a href="android.html">6 Android inside</a>
+  </nav>
+</div></header>
+
+<main class="wrap prose">
+<div class="chapter-head">
+  <h1>2. Screens as data: A2UI</h1>
+  <p class="lede">The model never draws a pixel. It describes a screen, and a renderer the
+    OS trusts draws it.</p>
+</div>
+
+<section>
+  <h2>The problem with generated UI code</h2>
+  <p>The obvious way to let a model build an app is to let it write UI code: some HTML and
+    JavaScript, or a Kotlin activity. Then that code runs, and it can do anything code can
+    do. It can loop forever, crash, read data it should not, or draw a button that looks
+    exactly like the system's "Allow" button. Every screen would need the same scrutiny as
+    any other program.</p>
+  <p>gen takes the other road: a screen is <strong>data</strong>. The model sends a
+    description built only from a fixed set of components, and the OS's own renderer turns it
+    into pixels. Data can be checked, stored, compared and thrown away. It cannot run.</p>
+</section>
+
+<section>
+  <h2>What A2UI is</h2>
+  <p><a href="https://github.com/google/A2UI">A2UI</a> (Agent-to-UI) is an open protocol from
+    Google for exactly this: an agent describes UI as JSON messages, and a client renders them
+    natively, with whatever toolkit it has. gen speaks A2UI 1.0 and has no other UI format.</p>
+  <ul>
+    <li><strong>Surfaces.</strong> A surface is one screen-sized area.
+      <code>createSurface</code> makes one, <code>updateComponents</code> and
+      <code>updateDataModel</code> change it, <code>deleteSurface</code> removes it.</li>
+    <li><strong>A catalog of components.</strong> A surface may only use components from the
+      catalog it names. gen implements the Basic Catalog: <code>Text</code>,
+      <code>Button</code>, <code>Row</code>, <code>Column</code>, <code>Card</code>,
+      <code>TextField</code>, <code>CheckBox</code>, <code>Slider</code>, <code>Tabs</code> and
+      the rest. An unknown component is an error, not a surprise.</li>
+    <li><strong>A flat list with ids.</strong> Components are not nested in the JSON. Each has
+      an id, and containers list their children by id. That makes it easy to update one
+      component without resending the screen.</li>
+    <li><strong>A data model.</strong> Values can live in a separate data model that
+      components bind to, so a counter can change its number without touching its layout.</li>
+    <li><strong>Actions.</strong> A Button carries an <code>action</code>. When you tap it,
+      the renderer sends that action back to the agent, with the context it names.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>One screen, end to end</h2>
+  <p>This is the screen the demo's offline model sends after a die roll (shortened), next to
+    what gen draws from it:</p>
+  <div class="two">
+<pre>{"version": "1.0", "createSurface": {
+  "surfaceId": "main",
+  "catalogId": "https://a2ui.org/…/basic/catalog.json",
+  "components": [
+    {"id": "root",  "component": "Column",
+     "children": ["title", "card", "again"]},
+    {"id": "title", "component": "Text",
+     "text": "# Dice"},
+    {"id": "card",  "component": "Card",
+     "child": "value"},
+    {"id": "value", "component": "Text",
+     "text": "# 4"},
+    {"id": "again", "component": "Button",
+     "variant": "primary", "child": "again_label",
+     "action": {"event": {"name": "suggestion",
+       "context": {"text": "roll a die"}}}},
+    {"id": "again_label", "component": "Text",
+     "text": "Roll again"}
+  ]}}</pre>
+    <figure class="shots" style="margin:6px 0"><figure style="flex-basis:220px">
+      <img src="../images/dice.png" alt="gen's screen showing a Dice card and a Roll again button" loading="lazy">
+      <figcaption>Drawn by gen's renderer, in Rust, into the framebuffer.</figcaption>
+    </figure></figure>
+  </div>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 170" role="img" aria-label="The model sends JSON; the renderer checks it against the catalog and draws it; a tap returns an action to the Generator">
+      <defs>
+        <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#6b6b6b"/></marker>
+        <marker id="a1b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#2f6feb"/></marker>
+      </defs>
+      <rect class="warm" x="10" y="40" width="130" height="56" rx="6"/><text x="75" y="64" text-anchor="middle" class="head">Model</text><text x="75" y="82" text-anchor="middle" class="small">untrusted</text>
+      <rect class="box" x="190" y="40" width="150" height="56" rx="6"/><text x="265" y="64" text-anchor="middle" class="mono">createSurface</text><text x="265" y="82" text-anchor="middle" class="small">JSON text, no code</text>
+      <rect class="gen" x="390" y="40" width="190" height="56" rx="6"/><text x="485" y="64" text-anchor="middle" class="head">Renderer (trusted)</text><text x="485" y="82" text-anchor="middle" class="small">checks catalog, ids, fit</text>
+      <rect class="dark" x="630" y="40" width="220" height="56" rx="6"/><text class="on-dark" x="740" y="64" text-anchor="middle">Pixels, 360 × 720</text><text class="on-dark" x="740" y="82" text-anchor="middle" style="font-size:11px">virtio-gpu, or a canvas here</text>
+      <path class="line" d="M140,68 H186" marker-end="url(#a1)"/>
+      <path class="line" d="M340,68 H386" marker-end="url(#a1)"/>
+      <path class="line" d="M580,68 H626" marker-end="url(#a1)"/>
+      <path class="line accent dash" d="M740,96 C740,150 75,150 75,100" marker-end="url(#a1b)"/>
+      <text x="410" y="160" text-anchor="middle" class="small">tap on "Roll again": {"action": {"name": "suggestion", "surfaceId": "main", "sourceComponentId": "again", "context": {"text": "roll a die"}, …}}</text>
+    </svg>
+  </figure>
+  <p>Nothing that crosses from the model to the screen is executable, and nothing that comes
+    back is more than a name and a few values. You can see the live JSON in the demo's
+    <a href="../#demo"><em>Screen JSON</em></a> tab.</p>
+</section>
+
+<section>
+  <h2>When the description does not fit</h2>
+  <p>gen's screen is 360 by 720 pixels and does not scroll. Models cannot see, so they
+    sometimes describe a screen that is too tall. The Generator then lays the screen out
+    without drawing it, tells the model how tall it came out, and gives it one chance to send
+    a screen that fits. This is the <em>layout fault</em>, a small cousin of the function
+    fault from chapter 1: a problem becomes a message back to the model rather than a broken
+    screen.</p>
+</section>
+
+<section>
+  <h2>Screens the model may not touch</h2>
+  <p>Because the model draws almost everything, a few screens must be provably not the
+    model's: the permission prompt and the contract screen (chapters 4 and 5). Surfaces whose
+    id starts with <code>gen.</code> belong to the OS. The Generator refuses any model message
+    that names one, and only taps on them count as your answer. Since a screen is data, this
+    is a simple check on an id rather than a guess about what some code might draw.</p>
+</section>
+
+<section>
+  <h2>Text in every script</h2>
+  <p>Every run of text on a surface carries a language. Japanese and Chinese share code
+    points for characters each writes differently (Han unification), so gen picks the glyph by
+    language from Noto Sans CJK rather than mixing forms.</p>
+  <figure class="shots"><figure style="flex-basis:240px">
+    <img src="../images/han-unification.png" alt="The same code points drawn with Japanese, Simplified Chinese, Traditional Chinese and Korean glyphs" loading="lazy">
+  </figure></figure>
+</section>
+
+<section>
+  <h2>Is it really A2UI?</h2>
+  <p>"Compatible" here is something a test can check. The A2UI project publishes conformance
+    suites: messages, and the exact surface state or error a renderer must produce. gen runs
+    them inside the kernel on every push, together with its own cases, and a baseline file
+    lists the few known failures (such as the older v0.9 protocol, which gen does not speak).
+    New upstream suites are first run blind, scored, and only then fixed.</p>
+</section>
+
+<nav class="pager">
+  <a href="idea.html"><span>Previous</span>← 1. An OS that starts empty</a>
+  <a href="appfunctions.html"><span>Next</span>3. Capabilities: AppFunctions →</a>
+</nav>
+</main>
+
+<footer class="wrap">
+  <p>More in the repository: <a href="https://github.com/chigichan24/gen/blob/main/docs/concepts.md">concepts</a>,
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/compatibility.md">compatibility</a>,
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/text.md">text</a>.</p>
+</footer>
+</body>
+</html>

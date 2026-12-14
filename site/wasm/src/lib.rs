@@ -46,6 +46,8 @@ mod font {
 mod gfx;
 #[path = "../../../kernel/src/isolation.rs"]
 mod isolation;
+#[path = "../../../kernel/src/permission.rs"]
+mod permission;
 #[path = "../../../kernel/src/store.rs"]
 mod store;
 
