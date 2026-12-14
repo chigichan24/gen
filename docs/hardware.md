@@ -108,7 +108,9 @@ included. That confirms:
   uncompressed Image (the stock kernel is uncompressed too);
 - the splash framebuffer at 0xfac0_0000, its size and colour order, and the
   DECON0 refresh kick;
-- RAM from 36 GiB is free for gen (the device tree check passed).
+- RAM from 36 GiB is free for gen (the device tree check passed);
+- the watchdog petting works: the phone stayed on gen's home surface for
+  minutes without restarting (the watchdogs' timeout is 30 s).
 
 Facts read from that build's images: boot.img is header version 4 with
 only a kernel (no ramdisk, no boot signature) and an AVB footer, 64 MiB in
@@ -118,7 +120,7 @@ gen's board constants for the GICv3 (0x1040_0000, redistributors at
 timeout). Its /memory node lists only the first bank; the bootloader fills
 in the rest at boot. It has no simple-framebuffer node.
 
-Still open: that the watchdogs stay quiet over a long run; whether gen
+Still open: whether gen
 entered at EL2 (gen shows nothing about it yet). Not done: touch and
 buttons, so gen cannot be operated on the phone yet.
 
