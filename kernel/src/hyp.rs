@@ -48,7 +48,22 @@ pub struct Context {
     pub esr: u64,
     pub far: u64,
     pub hpfar: u64,
+    /// Nonzero: this context has a GICv3 virtual CPU interface, and EL2
+    /// loads these ICH_*_EL2 registers on entry and saves them on exit
+    /// (gen cannot reach them from EL1). gen raises interrupts by writing
+    /// `ich_lr`.
+    pub gic3: u64,
+    pub ich_hcr: u64,
+    pub ich_vmcr: u64,
+    pub ich_ap0r0: u64,
+    pub ich_ap1r0: u64,
+    pub ich_lr: [u64; ICH_LRS],
 }
+
+/// List registers EL2 switches. GICv3 CPU interfaces have at least this
+/// many on the cores gen targets (QEMU, Cortex-A76/X1); `hyp_boot` checks
+/// ICH_VTR_EL2 and leaves `gic3_ok` false if there are fewer.
+pub const ICH_LRS: usize = 4;
 
 /// Indices into `Context::sys`. Must follow `SYSREGS` below.
 #[allow(dead_code)]
@@ -77,6 +92,12 @@ impl Context {
             esr: 0,
             far: 0,
             hpfar: 0,
+            gic3: 0,
+            ich_hcr: 0,
+            ich_vmcr: 0,
+            ich_ap0r0: 0,
+            ich_ap1r0: 0,
+            ich_lr: [0; ICH_LRS],
         }
     }
 }
@@ -124,6 +145,15 @@ static mut hyp_host_ctx: Context = Context::zeroed();
 unsafe extern "C" {
     /// Set to 1 by `hyp_boot` (in .data, so clearing .bss keeps it).
     static hyp_present: u8;
+    /// Set to 1 by `hyp_boot` if there is a GICv3 CPU interface with at
+    /// least `ICH_LRS` list registers.
+    static hyp_gic3: u8;
+}
+
+/// Can a guest get a GICv3 virtual CPU interface?
+pub fn gic3_ok() -> bool {
+    // SAFETY: written once by the boot code before Rust runs.
+    unsafe { (&raw const hyp_gic3).read_volatile() != 0 }
 }
 
 /// Is there an EL2 hypervisor? False when gen was started at EL1.
@@ -180,6 +210,7 @@ global_asm!(
 .equ CTX_FP,      {fp}
 .equ CTX_HCR,     {hcr}
 .equ CTX_ESR,     {esr}
+.equ CTX_GIC3,    {gic3}
 
 // Pairs of EL1 registers that gen and a guest each own. The timer's
 // compare value is loaded before its control, so it never fires early.
@@ -275,6 +306,56 @@ global_asm!(
     ldp     q28, q29, [x2, #(14 * 32)]
     ldp     q30, q31, [x2, #(15 * 32)]
     isb
+.endm
+
+// The GICv3 virtual CPU interface of the context at x0, if it has one.
+// Clobbers x2, x3.
+.macro LOAD_ICH
+    ldr     x2, [x0, #CTX_GIC3]
+    cbz     x2, 1f
+    ldr     x2, [x0, #(CTX_GIC3 + 8)]
+    msr     S3_4_C12_C11_0, x2      // ICH_HCR_EL2
+    ldr     x2, [x0, #(CTX_GIC3 + 16)]
+    msr     S3_4_C12_C11_7, x2      // ICH_VMCR_EL2
+    ldr     x2, [x0, #(CTX_GIC3 + 24)]
+    msr     S3_4_C12_C8_0, x2       // ICH_AP0R0_EL2
+    ldr     x2, [x0, #(CTX_GIC3 + 32)]
+    msr     S3_4_C12_C9_0, x2       // ICH_AP1R0_EL2
+    ldr     x2, [x0, #(CTX_GIC3 + 40)]
+    msr     S3_4_C12_C12_0, x2      // ICH_LR0_EL2
+    ldr     x2, [x0, #(CTX_GIC3 + 48)]
+    msr     S3_4_C12_C12_1, x2
+    ldr     x2, [x0, #(CTX_GIC3 + 56)]
+    msr     S3_4_C12_C12_2, x2
+    ldr     x2, [x0, #(CTX_GIC3 + 64)]
+    msr     S3_4_C12_C12_3, x2
+    isb
+1:
+.endm
+
+// Save it, and turn the virtual interface off while gen runs.
+.macro SAVE_ICH
+    ldr     x2, [x0, #CTX_GIC3]
+    cbz     x2, 1f
+    mrs     x2, S3_4_C12_C11_0
+    str     x2, [x0, #(CTX_GIC3 + 8)]
+    mrs     x2, S3_4_C12_C11_7
+    str     x2, [x0, #(CTX_GIC3 + 16)]
+    mrs     x2, S3_4_C12_C8_0
+    str     x2, [x0, #(CTX_GIC3 + 24)]
+    mrs     x2, S3_4_C12_C9_0
+    str     x2, [x0, #(CTX_GIC3 + 32)]
+    mrs     x2, S3_4_C12_C12_0
+    str     x2, [x0, #(CTX_GIC3 + 40)]
+    mrs     x2, S3_4_C12_C12_1
+    str     x2, [x0, #(CTX_GIC3 + 48)]
+    mrs     x2, S3_4_C12_C12_2
+    str     x2, [x0, #(CTX_GIC3 + 56)]
+    mrs     x2, S3_4_C12_C12_3
+    str     x2, [x0, #(CTX_GIC3 + 64)]
+    msr     S3_4_C12_C11_0, xzr
+    isb
+1:
 .endm
 
 // x4..x30 into the context at \base.
@@ -394,6 +475,7 @@ host_run:                           // gen's x1 = the guest's context
     ldr     x0, [x0, #8]
     msr     tpidr_el2, x0
     LOAD_EL1
+    LOAD_ICH
     LOAD_X_AND_ERET
 
 guest_exit:                         // x0 = the guest's context
@@ -409,6 +491,7 @@ guest_exit:                         // x0 = the guest's context
     mrs     x2, hpfar_el2
     str     x2, [x0, #(CTX_ESR + 16)]
     SAVE_EL1
+    SAVE_ICH
     msr     tpidr_el2, xzr
     ldr     x0, =hyp_host_ctx
     LOAD_EL1
@@ -467,6 +550,14 @@ hyp_boot:
     cbz     x1, 1f
     mov     x1, #0xf
     msr     S3_4_C12_C9_5, x1
+    isb
+    mrs     x1, S3_4_C12_C11_1      // ICH_VTR_EL2: ListRegs is n - 1
+    and     x1, x1, #0x1f
+    cmp     x1, #({ich_lrs} - 1)
+    b.lo    1f
+    ldr     x1, =hyp_gic3
+    mov     x2, #1
+    strb    w2, [x1]
 1:  isb
     ldr     x1, =hyp_present
     mov     x2, #1
@@ -476,6 +567,9 @@ hyp_boot:
 .section .data.hyp, "aw"
 .global hyp_present
 hyp_present:
+    .byte   0
+.global hyp_gic3
+hyp_gic3:
     .byte   0
 .balign 4096
 hyp_l1:
@@ -490,6 +584,8 @@ hyp_l1:
     fp = const offset_of!(Context, fp),
     hcr = const offset_of!(Context, hcr),
     esr = const offset_of!(Context, esr),
+    gic3 = const offset_of!(Context, gic3),
+    ich_lrs = const ICH_LRS,
     hvc_run = const HVC_RUN,
     hvc_flush = const HVC_FLUSH,
 );
@@ -503,4 +599,10 @@ const _: () = {
     assert!(offset_of!(Context, far) == offset_of!(Context, esr) + 8);
     assert!(offset_of!(Context, hpfar) == offset_of!(Context, esr) + 16);
     assert!(offset_of!(Context, fp) % 16 == 0);
+    assert!(offset_of!(Context, ich_hcr) == offset_of!(Context, gic3) + 8);
+    assert!(offset_of!(Context, ich_vmcr) == offset_of!(Context, gic3) + 16);
+    assert!(offset_of!(Context, ich_ap0r0) == offset_of!(Context, gic3) + 24);
+    assert!(offset_of!(Context, ich_ap1r0) == offset_of!(Context, gic3) + 32);
+    assert!(offset_of!(Context, ich_lr) == offset_of!(Context, gic3) + 40);
+    assert!(ICH_LRS == 4); // the assembly switches exactly four
 };

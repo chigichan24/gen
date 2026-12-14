@@ -91,8 +91,9 @@ pub fn find() -> Result<Option<Bundle>, String> {
 
 /// Lay out guest RAM for Linux from `bundle` and return the VM, ready to run.
 pub fn boot(bundle: &Bundle) -> Result<Vm, String> {
-    if crate::gic::version() != 2 {
-        return Err(String::from("a Linux guest needs a GICv2 host for now (QEMU: --gic 2)"));
+    let v3 = crate::gic::version() == 3;
+    if v3 && !crate::hyp::gic3_ok() {
+        return Err(String::from("this GICv3 has too few list registers for a guest"));
     }
     // The arm64 Image header: text_offset at 8, image_size (with .bss) at 16,
     // magic "ARM\x64" at 56.
@@ -118,7 +119,7 @@ pub fn boot(bundle: &Bundle) -> Result<Vm, String> {
     if i_len > 0 {
         copy_within_guest(i_ipa, INITRD_IPA, i_len);
     }
-    let dtb = device_tree(&bundle.cmdline, if i_len > 0 { Some((INITRD_IPA, i_len)) } else { None });
+    let dtb = device_tree(&bundle.cmdline, if i_len > 0 { Some((INITRD_IPA, i_len)) } else { None }, v3);
     vm.load(DTB_IPA, &dtb);
     vm.sync_instructions(entry, image_size);
     Ok(vm)
@@ -132,8 +133,9 @@ fn copy_within_guest(from: u64, to: u64, len: u64) {
 }
 
 /// The machine `vm.rs` emulates, for Linux: one CPU with PSCI over HVC,
-/// the generic timer, a GICv2, a PL011 UART, and RAM. Nothing else.
-pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>) -> Vec<u8> {
+/// the generic timer, a GICv2 or GICv3 (`gic3`, as the host has), a PL011
+/// UART, a virtio console, and RAM. Nothing else.
+pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>, gic3: bool) -> Vec<u8> {
     const GIC: u32 = 1;
     const CLOCK: u32 = 2;
     // GIC interrupt specifiers: <type number flags>.
@@ -180,16 +182,23 @@ pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>) -> Vec<u8> {
     dt.end();
 
     dt.begin("intc@8000000");
-    dt.str("compatible", "arm,cortex-a15-gic");
+    if gic3 {
+        dt.str("compatible", "arm,gic-v3");
+        dt.u64s("reg", &[vgic::GICD_IPA, vgic::GICD_SIZE, vgic::GICR_IPA, vgic::GICR_SIZE]);
+    } else {
+        dt.str("compatible", "arm,cortex-a15-gic");
+        dt.u64s("reg", &[vgic::GICD_IPA, vgic::GICD_SIZE, stage2::GICC_IPA, stage2::GICV_SIZE]);
+    }
     dt.u32("#interrupt-cells", 3);
     dt.empty("interrupt-controller");
-    dt.u64s("reg", &[vgic::GICD_IPA, 0x1_0000, stage2::GICC_IPA, stage2::GICV_SIZE]);
     dt.u32("phandle", GIC);
     dt.end();
 
     dt.begin("timer");
     dt.str("compatible", "arm,armv8-timer");
-    let ppi = |n: u32| [PPI, n, PPI_ONE_CPU | LEVEL_HIGH];
+    // GICv2 PPI specifiers carry a CPU mask; GICv3 ones do not.
+    let cpus = if gic3 { 0 } else { PPI_ONE_CPU };
+    let ppi = |n: u32| [PPI, n, cpus | LEVEL_HIGH];
     let irqs: Vec<u32> = [13, 14, 11, 10].iter().flat_map(|&n| ppi(n)).collect();
     dt.u32s("interrupts", &irqs);
     dt.empty("always-on");

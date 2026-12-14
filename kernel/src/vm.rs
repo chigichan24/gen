@@ -49,7 +49,8 @@ pub enum Stop {
 pub struct Vm {
     ctx: Box<Context>,
     _tables: Box<stage2::Tables>,
-    /// The guest's interrupt controller: GICv2 hosts only, for now.
+    /// The guest's interrupt controller, the same version as the host's;
+    /// none if the host's cannot be virtualized.
     gic: Option<Distributor>,
     uart_imsc: u64,
     /// The guest's end of the provider link.
@@ -74,6 +75,7 @@ impl Vm {
             Box::new(stage2::Tables { l1: [0; 512], l2: [0; 512], l2_dev: [0; 512], l3_dev: [0; 512] });
         let base = &raw const *tables as u64; // gen's memory is identity mapped
         let v2 = crate::gic::version() == 2;
+        let v3 = crate::gic::version() == 3 && hyp::gic3_ok();
         stage2::build(&mut tables, base, v2);
         // The walker reads the tables from memory, not from gen's cache.
         clean_to_poc(base, core::mem::size_of::<stage2::Tables>() as u64);
@@ -88,10 +90,11 @@ impl Vm {
         ctx.hcr = hyp::GUEST_HCR;
         ctx.vttbr = vttbr;
         ctx.cnthctl = hyp::GUEST_CNTHCTL;
+        let gic = if v2 || v3 { Some(Distributor::new(v3, &mut ctx)) } else { None };
         Vm {
             ctx,
             _tables: tables,
-            gic: if v2 { Some(Distributor::new()) } else { None },
+            gic,
             uart_imsc: 0,
             link: VirtioConsole::new(),
             yield_on_line: false,
@@ -164,17 +167,18 @@ impl Vm {
         self.link.pump();
         let link = self.link.interrupt();
         let Some(gic) = self.gic.as_mut() else { return };
-        if ctl & 0b11 == 0b01 && self.ctx.sys[sys::CNTV_CVAL] <= counter() {
+        let ctx = &mut self.ctx;
+        if ctl & 0b11 == 0b01 && ctx.sys[sys::CNTV_CVAL] <= counter() {
             // Masked until the guest programs it again, so it fires once,
             // as the hardware would deliver one level interrupt.
-            self.ctx.sys[sys::CNTV_CTL] |= 0b10;
-            gic.raise(TIMER_IRQ);
+            ctx.sys[sys::CNTV_CTL] |= 0b10;
+            gic.raise(ctx, TIMER_IRQ);
         }
         if uart {
-            gic.raise(UART_IRQ);
+            gic.raise(ctx, UART_IRQ);
         }
         if link {
-            gic.raise(vconsole::IRQ);
+            gic.raise(ctx, vconsole::IRQ);
         }
     }
 
@@ -182,7 +186,7 @@ impl Vm {
     /// happen, which is an interrupt of gen's or its own timer expiring.
     fn wait(&mut self) {
         self.raise_interrupts();
-        if self.gic.as_ref().is_some_and(|g| g.any_pending()) {
+        if self.gic.as_ref().is_some_and(|g| g.any_pending(&self.ctx)) {
             return;
         }
         let ctl = self.ctx.sys[sys::CNTV_CTL];
@@ -229,10 +233,19 @@ impl Vm {
                 self.psci()
             }
             0x18 => {
-                // A system register gen keeps for itself (the EL1 physical
-                // timer): reads as zero, writes are ignored.
+                // A trapped system register. ICC_SGI1R_EL1 (GICv3): the
+                // guest sends itself an SGI. Anything else is one gen
+                // keeps for itself (the EL1 physical timer): reads as
+                // zero, writes are ignored.
+                const ICC_SGI1R_EL1: u64 = (3 << 20) | (5 << 17) | (12 << 10) | (11 << 1);
                 let rt = (esr >> 5) & 0x1f;
-                if esr & 1 == 1 {
+                let write = esr & 1 == 0;
+                if esr & 0x3f_fc1e == ICC_SGI1R_EL1 && write {
+                    let id = ((self.reg(rt) >> 24) & 0xf) as u32;
+                    if let Some(gic) = self.gic.as_mut() {
+                        gic.sgi(&mut self.ctx, id);
+                    }
+                } else if !write {
                     self.set_reg(rt, 0);
                 }
                 self.ctx.pc += 4;
@@ -252,8 +265,11 @@ impl Vm {
         let write = esr & (1 << 6) != 0;
         let uart = (UART_IPA..UART_IPA + PAGE).contains(&ipa);
         let gicd = self.gic.is_some() && (vgic::GICD_IPA..vgic::GICD_IPA + vgic::GICD_SIZE).contains(&ipa);
+        let gicr = crate::gic::version() == 3
+            && self.gic.is_some()
+            && (vgic::GICR_IPA..vgic::GICR_IPA + vgic::GICR_SIZE).contains(&ipa);
         let virtio = (vconsole::IPA..vconsole::IPA + vconsole::SIZE).contains(&ipa);
-        if !uart && !gicd && !virtio {
+        if !uart && !gicd && !gicr && !virtio {
             return Some(Stop::Fault(format!(
                 "{} {ipa:#x}, which is neither its RAM nor a device, at {:#x}",
                 if write { "wrote" } else { "read" },
@@ -271,14 +287,18 @@ impl Vm {
                 self.uart_write(ipa - UART_IPA, value);
             } else if virtio {
                 self.link.write(ipa - vconsole::IPA, value as u32);
+            } else if gicr {
+                self.gic.as_mut().unwrap().write_redist(ipa - vgic::GICR_IPA, size, value);
             } else {
-                self.gic.as_mut().unwrap().write(ipa - vgic::GICD_IPA, size, value);
+                self.gic.as_mut().unwrap().write(&mut self.ctx, ipa - vgic::GICD_IPA, size, value);
             }
         } else {
             let value = if uart {
                 self.uart_read(ipa - UART_IPA)
             } else if virtio {
                 self.link.read(ipa - vconsole::IPA) as u64
+            } else if gicr {
+                self.gic.as_ref().unwrap().read_redist(ipa - vgic::GICR_IPA, size)
             } else {
                 self.gic.as_ref().unwrap().read(ipa - vgic::GICD_IPA, size)
             };
