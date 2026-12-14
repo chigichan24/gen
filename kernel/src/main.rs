@@ -56,7 +56,68 @@ global_asm!(
 .section .text.boot
 .global _start
 _start:
-    mrs     x1, mpidr_el1
+    // The arm64 Linux Image header (Linux: Documentation/arch/arm64/
+    // booting.rst), so a phone's bootloader accepts the raw image
+    // (tools/image.py) as a kernel. QEMU loads the ELF and starts here too.
+    b       relocate                // code0
+    .long   0                       // code1
+    .quad   0                       // text_offset
+    .quad   __image_size            // memory the kernel needs from _start
+    .quad   0b1010                  // little endian, 4 KiB pages, anywhere
+    .quad   0, 0, 0
+    .ascii  "ARM\x64"              // magic
+    .long   0
+
+    // A bootloader may load the image anywhere (2 MiB aligned). Until it
+    // runs where it was linked, this code uses only PC-relative addresses:
+    // copy the image there, then jump to the copy. The MMU is off, so data
+    // goes straight to memory; only the instruction cache can hold stale
+    // lines. x19 keeps the device tree the bootloader passed in x0 (0 if
+    // none) for kmain.
+relocate:
+    mov     x19, x0
+    adr     x1, _start              // where we run
+    ldr     x2, =_start             // where we were linked
+    cmp     x1, x2
+    b.eq    6f
+    ldr     x3, =__image_end
+    sub     x4, x3, x2              // bytes to copy, a multiple of 8
+    cmp     x2, x1
+    b.hi    8f
+    // Copying down, front to back, would overwrite this loop while it
+    // runs. So copy the first 4 KiB (this code) alone, continue in the
+    // copy, and copy the rest from there; the 2 MiB alignment keeps the
+    // two first pages apart.
+    mov     x6, #0x1000
+    sub     x4, x4, x6
+11: ldr     x5, [x1], #8
+    str     x5, [x2], #8
+    subs    x6, x6, #8
+    b.ne    11b
+    dsb     sy
+    ic      iallu
+    dsb     sy
+    isb
+    ldr     x5, =7f
+    br      x5
+7:  ldr     x5, [x1], #8            // the rest, front to back
+    str     x5, [x2], #8
+    subs    x4, x4, #8
+    b.ne    7b
+    b       9f
+8:  add     x1, x1, x4              // copying up: back to front, which
+    add     x2, x2, x4              // never reaches this code
+10: ldr     x5, [x1, #-8]!
+    str     x5, [x2, #-8]!
+    subs    x4, x4, #8
+    b.ne    10b
+9:  dsb     sy
+    ic      iallu
+    dsb     sy
+    isb
+    ldr     x1, =6f
+    br      x1
+6:  mrs     x1, mpidr_el1
     and     x1, x1, #0xff
     cbz     x1, 2f
 1:  wfe
@@ -81,14 +142,18 @@ _start:
     b.hs    4f
     str     xzr, [x1], #8
     b       3b
-4:  bl      kmain
+4:  mov     x0, x19
+    bl      kmain
     b       1b
 "#
 );
 
 #[unsafe(no_mangle)]
-extern "C" fn kmain() -> ! {
+extern "C" fn kmain(device_tree: usize) -> ! {
     println!("gen: hello from the kernel");
+    if device_tree != 0 {
+        println!("gen: device tree at {device_tree:#x}");
+    }
     println!("gen: running at EL{} on {}", current_el(), board::NAME);
 
     exceptions::init();

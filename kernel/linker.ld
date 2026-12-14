@@ -12,6 +12,8 @@ SECTIONS
 
     .rodata : ALIGN(8) { *(.rodata .rodata.*) }
     .data   : ALIGN(8) { *(.data .data.*) }
+    . = ALIGN(8);
+    __image_end = .; /* what a raw image holds; boot code copies this much */
 
     .bss (NOLOAD) : ALIGN(16) {
         __bss_start = .;
@@ -29,6 +31,10 @@ SECTIONS
 
     . = ALIGN(4096);
     __heap_start = .; /* 16 MiB kernel heap, see src/heap.rs */
+    . += 0x1000000;
+    /* The Image header's image_size: a bootloader keeps this much free
+       from the load address, with room for the copy to move up 2 MiB. */
+    __image_size = . - ADDR(.text) + 0x200000;
 
     /DISCARD/ : { *(.comment) *(.eh_frame*) }
 }
