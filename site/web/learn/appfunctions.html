@@ -17,6 +17,7 @@
     <a href="appfunctions.html" class="on">3 Capabilities</a>
     <a href="isolation.html">4 Isolation</a>
     <a href="proofs.html">5 Proofs</a>
+    <a href="android.html">6 Android inside</a>
   </nav>
 </div></header>
 
@@ -191,11 +192,9 @@
       console that carries <code>gen-provider/1</code>. Its apps are trusted only as far as the
       VM is isolated, and they run only after you allow them (chapter 4).</li>
   </ul>
-  <p><strong>Where it stands.</strong> A minimal Linux guest boots under gen, on both GICv2
-    and GICv3 interrupt controllers, and its provider passes gen's <code>providers</code>
-    conformance suite. An AOSP Cuttlefish Android image boots under gen on QEMU to the point
-    where Android's init starts zygote, the parent of every app process. Next is Android
-    finishing its boot and the bridge answering from inside it.</p>
+  <p>A minimal Linux guest already boots under gen and its provider passes gen's
+    <code>providers</code> suite; Android (AOSP Cuttlefish) gets as far as its system server.
+    <a href="android.html">Chapter 6</a> tells that story in detail.</p>
 </section>
 
 <nav class="pager">
