@@ -3,20 +3,24 @@
 //! gen is the guest's whole platform. The guest's RAM is the guest region
 //! (`stage2.rs`); every device it sees is emulated here, at EL1, by
 //! ordinary gen code: a PL011 UART for its console, a GICv2 distributor
-//! (`vgic.rs`), the virtual timer and PSCI for power. Any other access
+//! (`vgic.rs`), the virtual timer, PSCI for power, and a PCI bus with
+//! virtio devices (`vpci.rs`). Any other access
 //! outside its RAM stops the guest. The guest never keeps the
 //! CPU: every physical interrupt (gen's timer tick included) exits to gen,
 //! and `run` returns when the guest's time budget is used up.
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
+use core::cell::RefCell;
 
 use crate::hyp::{self, sys, Context, Exit};
 use crate::stage2::{self, GUEST_IPA_BASE};
-use crate::vconsole::{self, VirtioConsole};
+use crate::vconsole::{Pipe, VirtioConsole};
+use crate::vpci::Pci;
 use crate::vgic::{self, Distributor};
 
 /// The guest's view of its devices, as on QEMU `virt`.
@@ -53,8 +57,10 @@ pub struct Vm {
     /// none if the host's cannot be virtualized.
     gic: Option<Distributor>,
     uart_imsc: u64,
-    /// The guest's end of the provider link.
-    pub link: VirtioConsole,
+    /// The guest's PCI bus (`vpci.rs`).
+    pub pci: Pci,
+    /// The provider link: the virtio console in PCI slot 0.
+    pub link: Rc<RefCell<Pipe>>,
     /// Return from `run` as soon as the guest has written a whole line to
     /// `link`.
     pub yield_on_line: bool,
@@ -90,13 +96,17 @@ impl Vm {
         ctx.hcr = hyp::GUEST_HCR;
         ctx.vttbr = vttbr;
         ctx.cnthctl = hyp::GUEST_CNTHCTL;
+        let link = Rc::new(RefCell::new(Pipe::default()));
+        let mut pci = Pci::default();
+        pci.add(Box::new(VirtioConsole { pipe: link.clone() }));
         let gic = if v2 || v3 { Some(Distributor::new(v3, &mut ctx)) } else { None };
         Vm {
             ctx,
             _tables: tables,
             gic,
             uart_imsc: 0,
-            link: VirtioConsole::new(),
+            pci,
+            link,
             yield_on_line: false,
             stopped: None,
             line: Vec::new(),
@@ -137,7 +147,7 @@ impl Vm {
             if crate::timer::ticks() - start >= ticks {
                 return Stop::OutOfTime;
             }
-            if self.yield_on_line && self.link.from_guest.contains(&b'\n') {
+            if self.yield_on_line && self.link.borrow().from_guest.contains(&b'\n') {
                 return Stop::Line;
             }
             self.raise_interrupts();
@@ -164,8 +174,8 @@ impl Vm {
     fn raise_interrupts(&mut self) {
         let ctl = self.ctx.sys[sys::CNTV_CTL];
         let uart = self.uart_mis() != 0;
-        self.link.pump();
-        let link = self.link.interrupt();
+        self.pci.pump();
+        let devices: Vec<u32> = self.pci.asserted().collect();
         let Some(gic) = self.gic.as_mut() else { return };
         let ctx = &mut self.ctx;
         if ctl & 0b11 == 0b01 && ctx.sys[sys::CNTV_CVAL] <= counter() {
@@ -177,8 +187,8 @@ impl Vm {
         if uart {
             gic.raise(ctx, UART_IRQ);
         }
-        if link {
-            gic.raise(ctx, vconsole::IRQ);
+        for irq in devices {
+            gic.raise(ctx, irq);
         }
     }
 
@@ -268,8 +278,8 @@ impl Vm {
         let gicr = crate::gic::version() == 3
             && self.gic.is_some()
             && (vgic::GICR_IPA..vgic::GICR_IPA + vgic::GICR_SIZE).contains(&ipa);
-        let virtio = (vconsole::IPA..vconsole::IPA + vconsole::SIZE).contains(&ipa);
-        if !uart && !gicd && !gicr && !virtio {
+        let pci = self.pci.claims(ipa);
+        if !uart && !gicd && !gicr && !pci {
             return Some(Stop::Fault(format!(
                 "{} {ipa:#x}, which is neither its RAM nor a device, at {:#x}",
                 if write { "wrote" } else { "read" },
@@ -285,8 +295,8 @@ impl Vm {
             let value = self.reg(rt) & mask(size);
             if uart {
                 self.uart_write(ipa - UART_IPA, value);
-            } else if virtio {
-                self.link.write(ipa - vconsole::IPA, value as u32);
+            } else if pci {
+                self.pci.write(ipa, size, value);
             } else if gicr {
                 self.gic.as_mut().unwrap().write_redist(ipa - vgic::GICR_IPA, size, value);
             } else {
@@ -295,8 +305,8 @@ impl Vm {
         } else {
             let value = if uart {
                 self.uart_read(ipa - UART_IPA)
-            } else if virtio {
-                self.link.read(ipa - vconsole::IPA) as u64
+            } else if pci {
+                self.pci.read(ipa, size)
             } else if gicr {
                 self.gic.as_ref().unwrap().read_redist(ipa - vgic::GICR_IPA, size)
             } else {

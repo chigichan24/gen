@@ -33,6 +33,7 @@ use crate::vm::Stop;
 use crate::isolation::GUEST_RAM_SIZE;
 use crate::stage2::{self, GUEST_IPA_BASE, GUEST_IPA_END};
 use crate::vgic;
+use crate::vpci;
 use crate::vm::{Vm, UART_IPA};
 
 /// Where gen looks for a bundle: 192 MiB into guest RAM.
@@ -190,6 +191,8 @@ pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>, gic3: bool) -> Vec
         dt.u64s("reg", &[vgic::GICD_IPA, vgic::GICD_SIZE, stage2::GICC_IPA, stage2::GICV_SIZE]);
     }
     dt.u32("#interrupt-cells", 3);
+    // No unit address in interrupt-map entries that point here.
+    dt.u32("#address-cells", 0);
     dt.empty("interrupt-controller");
     dt.u32("phandle", GIC);
     dt.end();
@@ -212,11 +215,24 @@ pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>, gic3: bool) -> Vec
     dt.u32("phandle", CLOCK);
     dt.end();
 
-    dt.begin("virtio_mmio@a000000");
-    dt.str("compatible", "virtio,mmio");
-    dt.u64s("reg", &[crate::vconsole::IPA, crate::vconsole::SIZE]);
-    dt.u32s("interrupts", &[SPI, crate::vconsole::IRQ - 32, LEVEL_HIGH]);
+    // A generic ECAM host bridge; slot n interrupts with SPI FIRST_IRQ + n.
+    dt.begin("pcie@3f000000");
+    dt.str("compatible", "pci-host-ecam-generic");
+    dt.str("device_type", "pci");
+    dt.u64s("reg", &[vpci::ECAM_IPA, vpci::ECAM_SIZE]);
+    dt.u32s("bus-range", &[0, 0]);
+    dt.u32("#address-cells", 3);
+    dt.u32("#size-cells", 2);
+    dt.u32("#interrupt-cells", 1);
     dt.empty("dma-coherent");
+    const MEM32: u32 = 0x0200_0000;
+    let window = [MEM32, 0, vpci::MMIO_IPA as u32, 0, vpci::MMIO_IPA as u32, 0, vpci::MMIO_SIZE as u32];
+    dt.u32s("ranges", &window);
+    let map: Vec<u32> = (0..vpci::SLOTS_MAX)
+        .flat_map(|n| [(n as u32) << 11, 0, 0, 1, GIC, SPI, vpci::Pci::irq(n) - 32, LEVEL_HIGH])
+        .collect();
+    dt.u32s("interrupt-map", &map);
+    dt.u32s("interrupt-map-mask", &[0xf800, 0, 0, 7]);
     dt.end();
 
     dt.begin("pl011@9000000");
@@ -231,19 +247,21 @@ pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>, gic3: bool) -> Vec
 }
 
 /// The provider link to a guest: lines go through the guest's virtio
-/// console (`vconsole.rs`). While gen waits for a reply, the guest runs.
+/// console (`vconsole.rs`, on PCI). While gen waits for a reply, the guest runs.
 pub struct GuestLink {
     pub vm: Vm,
 }
 
 impl LineLink for GuestLink {
     fn send_line(&mut self, line: &str) {
-        self.vm.link.to_guest.extend(line.as_bytes());
-        self.vm.link.to_guest.push_back(b'\n');
+        let mut pipe = self.vm.link.borrow_mut();
+        pipe.to_guest.extend(line.as_bytes());
+        pipe.to_guest.push_back(b'\n');
     }
 
     fn try_line(&mut self) -> Option<String> {
-        let from = &mut self.vm.link.from_guest;
+        let mut pipe = self.vm.link.borrow_mut();
+        let from = &mut pipe.from_guest;
         let end = from.iter().position(|&b| b == b'\n')?;
         let line: Vec<u8> = from.drain(..=end).collect();
         // A terminal in the guest may end lines with CR LF (and echo what
