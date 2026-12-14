@@ -562,11 +562,18 @@ fn is_function_id(id: &str) -> bool {
     matches!(id.split_once('#'), Some((p, n)) if ok(p) && ok(n))
 }
 
-fn cell_system_prompt() -> String {
+/// Every enabled Function as the model sees it, one line each:
+/// `- id(arguments): instructions`.
+pub fn function_list() -> String {
     let mut functions = String::new();
     for f in registry().iter().filter(|f| f.enabled) {
-        functions.push_str(&format!("- {}: {}\n", f.id, f.instructions));
+        functions.push_str(&format!("- {}{}: {}\n", f.id, f.signature(), f.instructions));
     }
+    functions
+}
+
+fn cell_system_prompt() -> String {
+    let functions = function_list();
     format!(
         r##"You write Cells for gen, an operating system that generates its own
 capabilities. A Cell is position-independent AArch64 assembly (GNU syntax)
@@ -590,7 +597,9 @@ The result comes back in x0; values >= 0xfffffffffffffff0 are errors.
   2 call(id_ptr, id_len, args_ptr, args_len, out_ptr, out_cap) -> result length
     Calls another Function; it must be listed in your grants.
 
-Functions you may call (list the ones you use in "grants"):
+Functions you may call (list the ones you use in "grants"). Their arguments
+are one JSON object; "(title: string, id?: int)" names its keys, and a name
+ending in "?" may be left out:
 {functions}
 Answer with exactly one line of JSON and nothing else:
 {{"cell":{{"instructions":"what it does and its result shape","grants":["package#name"],"asm":"..."}}}}
@@ -599,10 +608,7 @@ Answer with exactly one line of JSON and nothing else:
 }
 
 fn system_prompt(specs: &[(String, String)]) -> String {
-    let mut functions = String::new();
-    for f in registry().iter().filter(|f| f.enabled) {
-        functions.push_str(&format!("- {}: {}\n", f.id, f.instructions));
-    }
+    let mut functions = function_list();
     for (id, description) in specs.iter().filter(|(id, _)| registry().get(id).is_none()) {
         functions.push_str(&format!("- {id}: {description} (generated with a proof on first use)\n"));
     }
@@ -646,7 +652,9 @@ one component for just that component and its children.
 
 Function calls: {{"callFunction":{{"id":"package#name","args":{{...}}}}}}
 If you call Functions, send only the calls; their results come back in the
-next message, then draw. Available Functions:
+next message, then draw. Available Functions, with their arguments where
+known: "(title: string, id?: int)" means "args" is {{"title":...,"id":...}},
+and a name ending in "?" may be left out.
 {functions}
 If the user says the result of a Function generated with a proof is not what
 they meant, send {{"specFault":{{"id":"package#name","args":{{...}},"reason":"what the user says"}}}}

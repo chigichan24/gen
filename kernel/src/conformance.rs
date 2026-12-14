@@ -101,6 +101,27 @@ fn run_op(op: &Value, renderer: &mut Renderer) -> Value {
             }
             Err(e) => json!({ "error": e }),
         },
+        // Metadata described the way the model reads an app's Functions.
+        "appfunctions.describe" => match Document::from_json(&op["document"]) {
+            Ok(doc) => {
+                let components = doc.components.as_ref();
+                let lines: Vec<Value> = doc
+                    .appfunction
+                    .iter()
+                    .map(|f| {
+                        let params: Vec<String> = f
+                            .parameters
+                            .iter()
+                            .map(|p| alloc::format!("{}: {}", p.name, appfunctions::type_text(&p.data_type_metadata, components)))
+                            .collect();
+                        let returns = appfunctions::type_text(&f.response.value_type, components);
+                        Value::String(alloc::format!("{}({}) -> {returns}", f.id, params.join(", ")))
+                    })
+                    .collect();
+                json!({ "functions": lines })
+            }
+            Err(e) => json!({ "error": e }),
+        },
         "appfunctions.export" => json!({ "document": appfunctions::export(registry()).to_json() }),
         "appfunctions.execute" => {
             json!({ "response": appfunctions::execute(appfunctions::index(), registry(), &op["request"]) })
@@ -122,6 +143,10 @@ fn run_op(op: &Value, renderer: &mut Renderer) -> Value {
                     _ => None,
                 })
                 .collect(),
+        ),
+        // The Function list the model is given, one line per Function.
+        "generator.functions" => Value::Array(
+            crate::generator::function_list().lines().map(|l| Value::String(String::from(l))).collect(),
         ),
         // Call a Function the way the Generator does, by id alone.
         "function.call" => match registry().call(op["id"].as_str().unwrap_or(""), &op["args"].to_string()) {

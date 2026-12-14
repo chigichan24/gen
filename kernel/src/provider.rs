@@ -107,13 +107,14 @@ fn functions(package: &str, document: &Value, registry: &Registry) -> Result<Vec
         return Err(String::from("not a package name an app may use"));
     }
     let doc = Document::from_json(document)?;
+    let components = doc.components.as_ref();
     Ok(doc
         .appfunction
         .iter()
         .filter(|f| registry.get(&f.id).is_none())
         .map(|f| Function {
             id: f.id.clone(),
-            instructions: f.description.clone().unwrap_or_default(),
+            instructions: instructions(f, components),
             params: f
                 .parameters
                 .iter()
@@ -122,6 +123,8 @@ fn functions(package: &str, document: &Value, registry: &Registry) -> Result<Vec
                     name: p.name.clone().leak(),
                     ty: appfunctions::gen_type(&p.data_type_metadata.kind),
                     required: p.is_required == "true",
+                    schema: appfunctions::type_text(&p.data_type_metadata, components),
+                    description: p.description.clone().unwrap_or_default(),
                 })
                 .collect(),
             returns: appfunctions::gen_type(&f.response.value_type.kind),
@@ -131,6 +134,17 @@ fn functions(package: &str, document: &Value, registry: &Registry) -> Result<Vec
             last_used: 0,
         })
         .collect())
+}
+
+/// The app's description of a Function, and what it returns, for the model.
+fn instructions(f: &appfunctions::AppFunction, components: Option<&appfunctions::Components>) -> String {
+    let returns = appfunctions::type_text(&f.response.value_type, components);
+    let description = f.description.as_deref().unwrap_or("").trim_end();
+    let returned = match f.response.description.as_deref() {
+        Some(d) if !d.is_empty() => alloc::format!("Returns {returns}: {d}"),
+        _ => alloc::format!("Returns {returns}."),
+    };
+    if description.is_empty() { returned } else { alloc::format!("{description} {returned}") }
 }
 
 /// Execute `id` in `package` on the provider. `args` is a JSON object.

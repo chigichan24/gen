@@ -296,6 +296,69 @@ pub fn gen_type(code: &str) -> Type {
     }
 }
 
+/// A short text for a data type, as a model reads it: `string`, `int`,
+/// `[{id: int, title: string}]`, `string (one of "a", "b")`. Optional
+/// properties end in `?`. References are resolved in `components`.
+pub fn type_text(dt: &DataType, components: Option<&Components>) -> String {
+    type_text_at(dt, components, 0)
+}
+
+fn type_text_at(dt: &DataType, components: Option<&Components>, depth: usize) -> String {
+    // Deep or recursive types are cut off; the model sees their name.
+    const MAX_DEPTH: usize = 4;
+    let named = || String::from(dt.object_qualified_name.as_deref().unwrap_or("object"));
+    let base = match dt.kind.as_str() {
+        "0" => String::from("nothing"),
+        ty::BOOLEAN => String::from("boolean"),
+        "2" => String::from("bytes"),
+        "4" | "5" => String::from("number"),
+        "6" | ty::INT => String::from("int"),
+        ty::STRING => String::from("string"),
+        ty::ARRAY => match &dt.item_type {
+            Some(item) => format!("[{}]", type_text_at(item, components, depth + 1)),
+            None => String::from("[any]"),
+        },
+        ty::REFERENCE => {
+            let target = dt.data_type_reference.as_deref().unwrap_or("");
+            let found = components.and_then(|c| c.data_types.iter().find(|p| p.name == target));
+            match found {
+                Some(p) if depth < MAX_DEPTH => type_text_at(&p.data_type_metadata, components, depth + 1),
+                _ => String::from(if target.is_empty() { "object" } else { target }),
+            }
+        }
+        ty::OBJECT | ty::ALL_OF if depth >= MAX_DEPTH => named(),
+        ty::OBJECT | ty::ALL_OF => {
+            let mut fields = Vec::new();
+            let mut add = |props: &[Property], required: &[String]| {
+                for p in props {
+                    let optional = if required.contains(&p.name) { "" } else { "?" };
+                    fields.push(format!("{}{optional}: {}", p.name, type_text_at(&p.data_type_metadata, components, depth + 1)));
+                }
+            };
+            add(&dt.properties, &dt.required);
+            for part in &dt.all_of {
+                let part = match (part.kind.as_str(), components) {
+                    (ty::REFERENCE, Some(c)) => c
+                        .data_types
+                        .iter()
+                        .find(|p| Some(p.name.as_str()) == part.data_type_reference.as_deref())
+                        .map(|p| &p.data_type_metadata)
+                        .unwrap_or(part),
+                    _ => part,
+                };
+                add(&part.properties, &part.required);
+            }
+            if fields.is_empty() { named() } else { format!("{{{}}}", fields.join(", ")) }
+        }
+        _ => String::from("any"),
+    };
+    if dt.enum_values.is_empty() {
+        return base;
+    }
+    let quote = |v: &String| if dt.kind == ty::STRING { format!("\"{v}\"") } else { v.clone() };
+    format!("{base} (one of {})", dt.enum_values.iter().map(quote).collect::<Vec<_>>().join(", "))
+}
+
 /// gen's index of AppFunctions metadata, like the platform's AppSearch
 /// index. It holds declarations imported from Android; gen's own Functions
 /// are described from the registry when asked.

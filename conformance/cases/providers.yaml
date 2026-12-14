@@ -4,7 +4,7 @@
 # what other cases did.
 #
 # Same format as appfunctions_execute.yaml. `{$none: x}` matches a list in
-# which no item matches x.
+# which no item matches x; `{$contains: s}` a string containing s.
 
 - name: provider_functions_registered
   description: Every AppFunction the provider lists becomes a Function, with its package, parameters and enabled flag.
@@ -145,3 +145,38 @@
   expect:
     - {$none: {id: {$present: true}}}
     - response: {androidAppfunctionsReturnValue: {uptimeMs: {$type: integer}}}
+
+# What the model is told. A model can only call a Function correctly if it
+# is given the argument names and types, so the list it reads says them.
+
+- name: model_sees_arguments
+  description: The Function list given to the model names each argument, its type, whether it is required and what it means, and what the Function returns.
+  ops:
+    - op: generator.functions
+  expect:
+    - - "- clock#now(): Returns the time since boot. Takes no arguments. Result: {\"uptimeMs\": integer}."
+      - "- com.example.notes.NoteFunctions#createNote(title: string (The note's title)): Create a note with a title. Returns {id: int, title: string}."
+      - "- com.example.notes.NoteFunctions#deleteNote(id: int): Delete the note with this id. Returns nothing."
+      - "- com.example.notes.NoteFunctions#tagNotes(ids: [int], tag?: string (one of \"work\", \"home\")): Tag notes. Returns [{id: int, title: string}]."
+
+- name: model_does_not_see_disabled
+  description: A disabled Function is not offered to the model.
+  ops:
+    - op: generator.functions
+    - op: generator.functions
+  expect:
+    - {$none: {$contains: "archiveNotes"}}
+    - [{$contains: "createNote"}]
+
+- name: call_with_listed_arguments
+  description: Calling tagNotes with the arguments as listed reaches the app, with the reference type resolved.
+  ops:
+    - op: function.call
+      id: "com.example.notes.NoteFunctions#createNote"
+      args: {title: tagged}
+    - op: function.call
+      id: "com.example.notes.NoteFunctions#tagNotes"
+      args: {ids: [1, 2, 3], tag: home}
+  expect:
+    - result: {title: tagged}
+    - result: {$type: array}

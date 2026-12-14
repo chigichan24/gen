@@ -34,6 +34,7 @@ CREATE = "com.example.notes.NoteFunctions#createNote"
 LIST = "com.example.notes.NoteFunctions#listNotes"
 DELETE = "com.example.notes.NoteFunctions#deleteNote"
 ARCHIVE = "com.example.notes.NoteFunctions#archiveNotes"
+TAG = "com.example.notes.NoteFunctions#tagNotes"
 
 
 def scalar(code):
@@ -52,16 +53,23 @@ def note_type():
     }
 
 
-def param(name, code, required=True):
-    return {"id": "unused", "name": name, "isRequired": "true" if required else "false",
-            "dataTypeMetadata": scalar(code)}
+def param(name, code, required=True, description=None, data_type=None):
+    p = {"id": "unused", "name": name, "isRequired": "true" if required else "false",
+         "dataTypeMetadata": data_type or scalar(code)}
+    if description:
+        p["description"] = description
+    return p
+
+
+def note_ref():
+    return {"id": "unused", "type": "11", "isNullable": "false", "dataTypeReference": "com.example.notes.Note"}
 
 
 # The app's metadata, in the JSON form of app_functions_v2.xml.
 DOCUMENT = {"appfunction": [
     {"id": CREATE, "functionId": CREATE, "enabledByDefault": "true",
-     "description": "Create a note with a title. Returns the note.",
-     "parameters": [param("title", "8")],
+     "description": "Create a note with a title.",
+     "parameters": [param("title", "8", description="The note's title")],
      "response": {"id": "unused", "valueType": note_type()}},
     {"id": LIST, "functionId": LIST, "enabledByDefault": "true",
      "description": "List every note, oldest first.",
@@ -74,7 +82,22 @@ DOCUMENT = {"appfunction": [
     {"id": ARCHIVE, "functionId": ARCHIVE, "enabledByDefault": "false",
      "description": "Archive every note (disabled by the app).",
      "response": {"id": "unused", "valueType": scalar("0")}},
-]}
+    {"id": TAG, "functionId": TAG, "enabledByDefault": "true",
+     "description": "Tag notes.",
+     "parameters": [
+         param("ids", None, data_type={"id": "unused", "type": "10", "isNullable": "false",
+                                       "itemType": scalar("7")}),
+         param("tag", None, required=False, data_type=dict(scalar("8"), enumValues=["work", "home"])),
+     ],
+     "response": {"id": "unused", "valueType": {
+         "id": "unused", "type": "10", "isNullable": "false", "itemType": note_ref()}}},
+],
+    # Types shared by reference, as the androidx compiler writes them.
+    "AppFunctionComponentMetadataDocument": {
+        "id": "com.example.notes.NoteFunctions",
+        "dataTypes": [{"id": "unused", "name": "com.example.notes.Note", "dataTypeMetadata": note_type()}],
+    },
+}
 
 
 class NotesApp:
@@ -91,7 +114,7 @@ class NotesApp:
         package = request.get("targetPackageName")
         function = request.get("functionIdentifier")
         params = request.get("parameters")
-        if package != PACKAGE or function not in (CREATE, LIST, DELETE, ARCHIVE):
+        if package != PACKAGE or function not in (CREATE, LIST, DELETE, ARCHIVE, TAG):
             return error(FUNCTION_NOT_FOUND, f"{package} has no {function}")
         if not isinstance(params, dict):
             return error(INVALID_ARGUMENT, "parameters must be an object")
@@ -105,6 +128,11 @@ class NotesApp:
             self.next_id += 1
             self.notes.append(note)
             return {RETURN_VALUE: note}
+        if function == TAG:
+            ids, tag = params.get("ids"), params.get("tag", "work")
+            if not isinstance(ids, list) or tag not in ("work", "home") or set(params) - {"ids", "tag"}:
+                return error(INVALID_ARGUMENT, "tagNotes takes ids, a list of integers, and an optional tag")
+            return {RETURN_VALUE: [dict(n, tag=tag) for n in self.notes if n["id"] in ids]}
         if function == LIST:
             if params:
                 return error(INVALID_ARGUMENT, "listNotes takes no parameters")

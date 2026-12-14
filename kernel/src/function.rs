@@ -27,6 +27,32 @@ pub struct Param {
     pub name: &'static str,
     pub ty: Type,
     pub required: bool,
+    /// The full type as a model reads it (`[{id: int, title: string}]`),
+    /// or empty to use `ty`.
+    pub schema: String,
+    /// What the parameter means, or empty.
+    pub description: String,
+}
+
+impl Param {
+    /// `title: string`, `id?: int`, then the description in parentheses.
+    pub fn describe(&self) -> String {
+        let ty = if self.schema.is_empty() { type_name(self.ty) } else { self.schema.as_str() };
+        let optional = if self.required { "" } else { "?" };
+        match self.description.as_str() {
+            "" => alloc::format!("{}{optional}: {ty}", self.name),
+            d => alloc::format!("{}{optional}: {ty} ({d})", self.name),
+        }
+    }
+}
+
+fn type_name(ty: Type) -> &'static str {
+    match ty {
+        Type::String => "string",
+        Type::Int => "int",
+        Type::Bool => "boolean",
+        Type::Object => "object",
+    }
 }
 
 /// Errors map to AppFunctions exception kinds.
@@ -93,6 +119,22 @@ pub struct Function {
     pub uses: u64,
     /// The registry clock at its last call: orders Cells for eviction.
     pub last_used: u64,
+}
+
+impl Function {
+    /// The arguments a caller passes, as a model reads them:
+    /// `(title: string, id?: int)`. Arguments are one JSON object with these
+    /// keys. Empty for a generated Cell, whose instructions say what it takes.
+    pub fn signature(&self) -> String {
+        let params: Vec<String> = match &self.implementation {
+            Implementation::Cell { .. } => return String::new(),
+            Implementation::ProvedCell { params, .. } => params.iter().map(|p| alloc::format!("{p}: int")).collect(),
+            Implementation::Device(_) | Implementation::External { .. } => {
+                self.params.iter().map(Param::describe).collect()
+            }
+        };
+        alloc::format!("({})", params.join(", "))
+    }
 }
 
 pub struct Registry {

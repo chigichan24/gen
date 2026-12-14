@@ -137,6 +137,13 @@ anything that changes the meaning of a message gets a new version.
   app Function whose id gen already has is skipped: what gen holds is never
   replaced from outside. `ExecuteAppFunctionRequest` routes by package, so an
   app's Function cannot be reached under another package.
+- **What the model reads.** The Function list in the model's prompt gives
+  each Function's arguments with their types, from the app's metadata:
+  `- com.example.notes.NoteFunctions#createNote(title: string (The note's
+  title)): Create a note with a title. Returns {id: int, title: string}.`
+  Object, list, enum and shared (referenced) types are written out, and a
+  name ending in `?` is optional. Without this a model has only the
+  description and guesses the argument names.
 - **Calls.** The Generator and Cells call an app's Function by id like any
   other. A disabled one fails with `ERROR_DISABLED` without reaching the
   app. Argument checks are the app's.
@@ -171,6 +178,7 @@ All of this runs in `tools/conformance.py`, on every push:
 | --- | --- |
 | `providers` | gen against the stub provider: registration, results, error codes passed through, disabled Functions, routing by package, no export, no replacement of gen's Functions. Two cases boot with no provider link and with a provider that never answers, and check that gen goes on alone |
 | `provider-protocol` | `tools/provider_check.py` against the stub provider |
+| `appfunctions-describe` | Every androidx golden metadata file described for the model: one line per Function, recursive types cut off |
 
 `tools/provider_check.py` checks any provider's side of the protocol
 without booting gen: the hello, the shape of the list and of every reply,

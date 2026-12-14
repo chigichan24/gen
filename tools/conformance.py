@@ -15,6 +15,7 @@ Suites:
                         external provider (tools/provider_stub.py), and
                         without any provider
   provider-protocol     tools/provider_check.py run on the stub provider
+  appfunctions-describe the same golden files, described for the model
 
 conformance/expected_failures.txt lists the cases gen fails today. The run
 fails on any other failure (a regression) and on any listed case that now
@@ -354,6 +355,20 @@ def metadata_cases():
             return None
 
         cases.append(Case(name, [{"op": "appfunctions.roundtrip", "document": doc}], grade))
+
+        # The same metadata described for a model: every Function gets a
+        # line, and recursive types do not hang the kernel.
+        def grade_describe(obs, doc=doc):
+            lines = obs[0].get("functions") if isinstance(obs[0], dict) else None
+            if not isinstance(lines, list):
+                return f"no description: {json.dumps(obs[0])[:200]}"
+            want = len(doc.get("appfunction", []))
+            if len(lines) != want or not all(isinstance(l, str) and "(" in l for l in lines):
+                return f"{len(lines)} lines for {want} Functions: {json.dumps(lines)[:200]}"
+            return None
+
+        cases.append(Case("appfunctions-describe/" + os.path.basename(path)[:-4],
+                          [{"op": "appfunctions.describe", "document": doc}], grade_describe))
     return cases
 
 
@@ -395,6 +410,9 @@ def match(exp, got, path=""):
             return f"{path} is not a list"
         hit = next((g for g in got if not match(exp["$none"], g)), None)
         return None if hit is None else f"{path}: an item matches but none should: {json.dumps(hit)[:80]}"
+    if isinstance(exp, dict) and "$contains" in exp:
+        ok = isinstance(got, str) and exp["$contains"] in got
+        return None if ok else f"{path or '/'} does not contain {exp['$contains']!r}"
     if isinstance(exp, dict) and "$present" in exp:
         return None if got is not None else f"{path or '/'} is missing"
     if isinstance(exp, dict) and "$type" in exp:
