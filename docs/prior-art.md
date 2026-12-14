@@ -184,6 +184,61 @@ generated (`kernel/src/contract.rs`, `dyn_source` in `tools/pcc.py`).
 (2) A proof checker facing a model must be tested against the tricks
 models use (A2).
 
+### GrapheneOS
+
+GrapheneOS is a hardened Android: same apps, same APIs, fewer privileges
+and more ways for the user to say no. The parts that matter for gen
+([features](https://grapheneos.org/features)):
+
+- **Sandboxed Google Play.** Play services run as an ordinary app in the
+  normal sandbox, with no special privileges, behind a compatibility layer.
+  ([#sandboxed-google-play](https://grapheneos.org/features#sandboxed-google-play))
+- **Permissions the user holds.** Network and Sensors are per-app toggles on
+  top of Android's permissions; a denied app sees the network as down or
+  gets zeroed sensor data. **Storage Scopes** and **Contact Scopes** let the
+  user hand an app just the files or contacts they pick instead of all of
+  them. ([#network-permission-toggle](https://grapheneos.org/features#network-permission-toggle),
+  [#storage-scopes](https://grapheneos.org/features#storage-scopes),
+  [#contact-scopes](https://grapheneos.org/features#contact-scopes))
+- **hardened_malloc.** Freed memory is zeroed (and checked to still be zero
+  on reuse, catching writes after free), freed slots are quarantined, and on
+  Pixels with MTE small allocations get memory tags, so use-after-free and
+  overflows fault. The kernel uses MTE in its allocators too.
+  ([#exploit-mitigations](https://grapheneos.org/features#exploit-mitigations))
+- **Restricted dynamic code** (no JIT in the base OS, per-app toggles for
+  loading code from memory or storage) and **exec spawning** (each app gets
+  fresh address-space secrets).
+- **Profiles and End session.** Each user profile has its own keys; ending
+  a session evicts them from memory, back to the at-rest state.
+  ([#end-session](https://grapheneos.org/features#end-session))
+- **Verified boot extended to apps**, plus anti-persistence features: auto
+  reboot after 18 hours locked, USB-C data off when locked.
+  ([#anti-persistence](https://grapheneos.org/features#anti-persistence))
+
+*Lessons for gen:*
+
+1. **An existing app gets no privilege until the user says so.** gen's
+   external apps (AppFunctions behind the provider) were reachable by any
+   Cell the model granted them to: the model, not the user, decided. Now an
+   app's package runs only after the user allows it on a screen gen draws
+   itself, always or only this time, and the answer can be taken back at
+   any time with effect on the next call (A6).
+2. **The prompt must be the user's.** A permission is only as good as the
+   tap that grants it. In gen the model draws the screen, so the model could
+   draw a fake "Allow" button. gen now reserves its own surfaces, refuses any
+   model message that touches them, and accepts answers (and contract
+   acceptances) only from them (A7).
+3. **Zero memory between owners.** hardened_malloc zeroes on free so data
+   does not outlive its owner. gen's Cells all share one user window, and
+   the kernel copied each new Cell over the old one without clearing the
+   rest: a Cell could read the previous Cell's arguments, result and stack.
+   The boot self-test now shows this concretely (262,137 leftover words
+   before the fix, 0 after), and the window is cleared before every run (A8).
+4. **Say "denied", don't fake it.** GrapheneOS makes a denied network look
+   like no network because existing apps crash on unexpected errors. gen's
+   callers are the model and Cells written for gen, so they get an explicit
+   `DENIED` / `ERR_DENIED` and can tell the user why (R5).
+
 ## Decision log
 
 ### Adopted
@@ -194,7 +249,10 @@ models use (A2).
 | A2 | **An attack corpus for the proof checker.** `proofs/attacks/` holds known ways to get a Lean check to pass without a proof: `sorry`, `sorryAx` by name, a new axiom, a macro hiding `sorryAx`, `native_decide`, `set_option`, closing the namespace, a weaker statement, an instance override, an honest wrong program, and a generated spec that declares an axiom. | eBPF verifier bugs and "verify the verifier", verifier gaming by LLMs, Comparator | `tools/pcc_attacks.py` requires each to be rejected at the layer it names, and again with the word filter switched off, so no attack is stopped by the filter alone. 11 attacks + 3 forgeries + 1 honest example. |
 | A3 | **A CPU budget for Cells.** A Cell is stopped at the first timer tick after 2 s (`isolation::CELL_BUDGET_TICKS`) and the Generator gets `RanTooLong`, like a fault. Before, a looping Cell hung the OS. | eBPF termination, Wasm fuel/epochs, seL4 budgets | Kani: `cell_time_is_bounded` (stopped exactly at the budget, also across counter wrap). Boot self-test: the `spin` Cell must end as `RanTooLong`. |
 | A4 | **No FP/SIMD at EL0.** `CPACR_EL1.FPEN` = `0b01`; the Cell prompt says so. Before, Cells could read `v0..v31` left by the kernel. | NaCl (all state is attack surface), seL4 information flow | Kani: `cells_cannot_use_fp_registers`. Boot self-test: reads `CPACR_EL1` and runs the `fpu` Cell, which must fault with class 0x07; with `FPEN` = `0b11` the kernel panics at boot (checked). |
-| A5 | **No vacuous model-checking proofs.** Every Kani harness has `kani::cover!` conditions for the cases it is about. | Vacuity checking in model checking; "verify the verifier" | `tools/kani_check.py` fails unless every harness verifies and every cover condition is reached (13 harnesses, 20 conditions). |
+| A5 | **No vacuous model-checking proofs.** Every Kani harness has `kani::cover!` conditions for the cases it is about. | Vacuity checking in model checking; "verify the verifier" | `tools/kani_check.py` fails unless every harness verifies and every cover condition is reached (23 harnesses, 53 conditions per board). |
+| A6 | **Permissions the user holds, per package.** Every Function call, from the Generator, a Cell or an outside AppFunctions caller, passes `function::Registry::call`, which asks `permission::Policy`. gen's own packages run unless revoked; an app's package (behind the external provider) runs only after the user allows it on gen's prompt (Allow / Only this time / Don't allow). Anyone, the model included, may revoke (`permissions#revoke`), never grant. A Cell's grants are its own wish list and never exceed the user's permissions, including grants stored before a revocation. Decisions persist in the Store; "only this time" ends with the request. | GrapheneOS sandboxed Play (no privilege by default), per-app toggles, Android runtime permissions | Kani: `apps_run_only_with_the_users_yes`, `revoking_is_immediate_and_sticks`, `once_ends_with_the_request`, `defaults` (over `permission::Entry`); host test `policy_changes_only_the_named_package` (every 3-event sequence over 3 packages, plus save/restore). Conformance suite `permissions`: denied before the user's yes (also `ERROR_DENIED`, 1000, for outside callers), allow then revoke, only this time, a Cell granted an app Function gets `ERR_DENIED`. Run by hand on QEMU with the fake model and the stub app: prompt, each answer, revoke, and a revocation that survives a reboot. |
+| A7 | **Trusted system surface.** Surfaces whose id starts with `gen.` belong to gen (`permission::SYSTEM_SURFACE`). The Generator refuses any model message that names one anywhere, also inside a list or a delete. Permission answers and contract acceptances count only from taps on it. It is never saved to the Store. | GrapheneOS/Android permission dialogs drawn by the system, not the app | Kani: `only_system_taps_answer` (every surface/action pair, near-misses included). Conformance: `model_cannot_draw_system_surfaces`, `only_the_system_surface_answers`. |
+| A8 | **A clean window for every Cell.** Before each run the kernel zeroes the whole 2 MiB user window, then places the code and arguments (`isolation::fresh_window`). Before, arguments, results and stack of the previous Cell stayed readable. | hardened_malloc zero-on-free | Kani: `cells_start_with_a_clean_window` (whatever the window held, every byte is code, arguments or zero). Boot self-test: the `stash` Cell fills the window, the `scan` Cell must find nothing (it found 262,137 words with the clearing removed). |
 
 The boot self-test (`isolation_self_test` in `kernel/src/main.rs`) runs in
 every CI job that boots the kernel, including the existing conformance job.
@@ -212,6 +270,11 @@ workflow (`.github/workflows/verification.yml`).
 | D5 | Save `v0..v31` across interrupts taken in the kernel. | *(guess)* Rust code in the IRQ handler may use FP/SIMD registers that the interrupted kernel code was using, since the exception entry saves only general-purpose registers. No Cell can see this any more (A4), and no failure has been observed. | If the IRQ path grows, or a heisenbug appears. |
 | D6 | A typed-assembly-style checker for ordinary assembly Cells (valid JSON output, stack discipline). | Isolation already holds for any code; this would only improve correctness of Cells without a spec. | When assembly Cells fail often in practice. |
 | D7 | An SMT-backed proof route (Dafny, Verus, F\*) for models. | Adds the solver to the TCB and a second language; Lean works for the current specs. | If models struggle with Lean tactics for bigger specs. |
+| D8 | MTE for the kernel heap and for guests (tagged allocations, as hardened_malloc and the GrapheneOS kernel do). | Cells have no heap and are isolated by the MMU (A8 covers their memory). The kernel is Rust, and QEMU can emulate MTE (`-machine virt,mte=on`), but the target phones differ: Pixel 8 and later have MTE, Pixel 6 does not *(guess, to confirm per board)*. | With the real-hardware port, on a board that has MTE. |
+| D9 | Scopes: hand an app only the items the user picks (GrapheneOS Contact and Storage Scopes), for example a scoped argument to an AppFunction. | gen has no contacts or files to scope yet; A6 decides per package, the first step. | When gen gains contacts, files or photos as device Functions. |
+| D10 | Authenticate the Store (and boot images), so a tampered disk cannot add permissions or Cells. | Needs a device key; the Store is unauthenticated today, so A6's decisions are only as trustworthy as the disk. Verified boot belongs with the real-hardware work. | With verified boot on real hardware. |
+| D11 | Profiles with their own keys, and ending a session evicts them (GrapheneOS End session); auto reboot when locked. | gen has one user, no lock screen and no encryption at rest yet. | When gen gains a lock screen or encryption. |
+| D12 | Network and sensor permissions with their own defaults (GrapheneOS asks or denies for user apps). | gen has no network or sensor device Functions yet; when it does, they are packages under A6 like any other. Whether they should default to asking is open. | With the first network or sensor device Function. |
 
 ### Rejected
 
@@ -221,3 +284,5 @@ workflow (`.github/workflows/verification.yml`).
 | R2 | An eBPF-style static termination proof for assembly Cells. | Too restrictive for model-written code, and a CPU budget (A3) gives the property gen needs with a much smaller TCB. |
 | R3 | Trusting `#eval` output for what gets compiled. | Replaced by the kernel certificate (A1). |
 | R4 | The word filter as the main defense. | Kept only as the first, cheapest layer; every attack must also fail without it (A2). |
+| R5 | Hiding denials (GrapheneOS shows a denied network as "no network"). | That trick keeps existing apps from crashing. gen's callers are the model and Cells written for gen; an explicit `DENIED` lets them tell the user the truth. |
+| R6 | hardened_malloc for Cells. | Cells have no allocator: each gets a fresh, private window (A8) and nothing else. |

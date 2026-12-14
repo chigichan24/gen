@@ -162,15 +162,24 @@ further than this:
 - The provider is untrusted input. Its metadata is checked like any
   imported metadata, every reply is checked for shape, and every request has
   a deadline, so a provider that stops answering costs a timeout, not a hang.
-- An app's Function is reachable only through grants, like every Function.
-  A Cell that was not granted it cannot call it.
+- An app has no privilege until the user gives it one. Its Functions run
+  only after the user allows its package on a prompt gen draws itself
+  (Allow, Only this time, Don't allow), and the user or the model can revoke
+  that at any time, with effect on the next call. Until then every caller
+  gets a denial: the model `DENIED`, a Cell `ERR_DENIED`, an outside
+  AppFunctions caller `ERROR_DENIED` (1000). The design follows GrapheneOS's
+  sandboxed Google Play; see [prior-art.md](prior-art.md) A6 and A7.
+- On top of that, a Cell reaches an app's Function only if it was granted
+  it. Grants are what the model asked for; permissions are what the user
+  allows, and the first never exceeds the second.
 - What the app does inside the guest is bounded by the guest's isolation,
   not by gen. In stage 1 that is whatever separates the emulator from the
   host; in stage 3 it is gen's own hypervisor.
 
-_Open:_ asking the user before a Function whose `behaviorHints` say
-`isDestructive`, using A2UI's `requiresUserActivation`; and which apps the
-provider exposes at all.
+_Open:_ asking again before each call of a Function whose `behaviorHints`
+say `isDestructive`, even for an allowed app; scoping what an app receives
+to items the user picks (prior-art.md D9); and which apps the provider
+exposes at all.
 
 ## How it is checked
 
@@ -180,6 +189,7 @@ All of this runs in `tools/conformance.py`, on every push:
 | --- | --- |
 | `providers` | gen against the stub provider: registration, results, error codes passed through, disabled Functions, routing by package, no export, no replacement of gen's Functions. Two cases boot with no provider link and with a provider that never answers, and check that gen goes on alone |
 | `provider-protocol` | `tools/provider_check.py` against the stub provider |
+| `permissions` | The user's permissions over the stub app: denied before the user's yes, allow then revoke, only this time, taps on other surfaces, model messages that touch gen's surfaces, and a Cell granted an app Function |
 | `appfunctions-describe` | Every androidx golden metadata file described for the model: one line per Function, recursive types cut off |
 
 `tools/provider_check.py` checks any provider's side of the protocol
