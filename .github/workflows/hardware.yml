@@ -37,6 +37,9 @@ jobs:
       - name: Pixel 8 boot image against AOSP's mkbootimg
         run: tools/pixel8_bootimg_check.py
       - name: Memory layout tests for each phone
+        # From verify/, so its host-target config wins over the root's
+        # aarch64-unknown-none one.
+        working-directory: verify
         run: |
-          cargo test --manifest-path verify/Cargo.toml --features board-pixel8
-          cargo test --manifest-path verify/Cargo.toml --features board-pixel4
+          cargo test --features board-pixel8
+          cargo test --features board-pixel4
