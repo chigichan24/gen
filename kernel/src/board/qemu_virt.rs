@@ -33,6 +33,9 @@ pub const FRAMEBUFFER: Option<Framebuffer> = Some(Framebuffer {
 /// With `simple-framebuffer` a panic stays on screen, as on a phone.
 pub const CAN_EXIT: bool = cfg!(not(feature = "simple-framebuffer"));
 
+/// No watchdog to pet.
+pub const WATCHDOG_QCOM: Option<usize> = None;
+
 pub const GIC: GicRegions = GicRegions {
     distributor: 0x0800_0000,
     cpu_interface: 0x0801_0000,

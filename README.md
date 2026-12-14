@@ -24,8 +24,9 @@ isolation, Lean proofs for generated Cells),
 [docs/prior-art.md](docs/prior-art.md) for the research behind it, and
 [docs/compatibility.md](docs/compatibility.md) for what compatibility with
 A2UI and Android AppFunctions means and how it is checked
-(`tools/conformance.py`), and [docs/providers.md](docs/providers.md) for
-how gen calls the AppFunctions of existing apps.
+(`tools/conformance.py`), [docs/providers.md](docs/providers.md) for
+how gen calls the AppFunctions of existing apps, and
+[docs/hardware.md](docs/hardware.md) for running it on a phone (Pixel 4).
 
 ## Status
 

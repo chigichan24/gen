@@ -181,8 +181,8 @@ def check_framebuffer():
         good = scale == 3 and changed < 0.01 and "display ready" in serial
         print(f"framebuffer-shell: {'ok' if good else 'FAILED'} (scale {scale}, {changed:.2%} pixels differ)")
         if not good:
-            fb.save(os.path.join(ROOT, "framebuffer-shell.png"))
-            print("  saved framebuffer-shell.png; serial log:\n    " + "\n    ".join(serial.splitlines()))
+            fb.save(os.path.join(ROOT, "kernel/target/framebuffer-shell.png"))
+            print("  saved kernel/target/framebuffer-shell.png; serial log:\n    " + "\n    ".join(serial.splitlines()))
         ok &= good
 
         dtb = device_tree(["-m", "384M"], "", RESERVED % (0x47000000, 0x47000000), tmp)
@@ -192,8 +192,8 @@ def check_framebuffer():
         good = red and "overlaps reserved" in serial and "gen: panic" in serial
         print(f"framebuffer-panic: {'ok' if good else 'FAILED'}")
         if not good:
-            fb.save(os.path.join(ROOT, "framebuffer-panic.png"))
-            print("  saved framebuffer-panic.png; serial log:\n    " + "\n    ".join(serial.splitlines()))
+            fb.save(os.path.join(ROOT, "kernel/target/framebuffer-panic.png"))
+            print("  saved kernel/target/framebuffer-panic.png; serial log:\n    " + "\n    ".join(serial.splitlines()))
         ok &= good
     return ok
 
