@@ -97,27 +97,30 @@ Nothing below writes to the phone except step 2, which erases it.
    Android, hold the power button until the phone restarts; nothing was
    installed.
 
-### What is not known until it runs on the Pixel 8
+### First boot (2026-12-14)
 
-These come from community device trees for zuma (Pixel 8 and 8a mainline
-work) and notes from people bringing up Linux on these phones, not from a
-Pixel 8 running gen:
+gen booted on a Pixel 8 (build BP1A.250305.019) on the first try, with
+`fastboot boot` and an image made by `tools/pixel8_bootimg.py` from that
+build's stock `boot.img`. It reached its home surface, Japanese text
+included. That confirms:
 
-- that the bootloader accepts `fastboot boot` of a modified, re-footered
-  boot image (if not, the fallback writes the phone's inactive slot, which
-  is undone by flashing the stock `boot.img` back; ask before doing it);
-- that it accepts an uncompressed Image;
-- that the splash framebuffer is at 0xfac0_0000, 1080 x 2400, 4 bytes per
-  pixel in B, G, R, A order, and that unmasking DECON0's trigger makes the
-  panel show what gen draws;
-- that RAM from 36 GiB (the third bank) is free; gen checks this against
-  the device tree and says so on screen;
-- which of the two watchdogs run, and that gen enters at EL2 (if it enters
-  at EL1 gen still boots, without the hypervisor).
+- the bootloader accepts `fastboot boot` of the re-footered image, and an
+  uncompressed Image (the stock kernel is uncompressed too);
+- the splash framebuffer at 0xfac0_0000, its size and colour order, and the
+  DECON0 refresh kick;
+- RAM from 36 GiB is free for gen (the device tree check passed).
 
-If the screen stays on the bootloader's logo, the panel refresh or the
-framebuffer address is the first suspect; if the phone restarts after some
-seconds, the watchdog.
+Facts read from that build's images: boot.img is header version 4 with
+only a kernel (no ramdisk, no boot signature) and an AVB footer, 64 MiB in
+all. The SoC device tree in `vendor_kernel_boot` (google,zuma) agrees with
+gen's board constants for the GICv3 (0x1040_0000, redistributors at
+0x1044_0000) and the two watchdogs (0x1006_0000, 0x1007_0000, 30 s
+timeout). Its /memory node lists only the first bank; the bootloader fills
+in the rest at boot. It has no simple-framebuffer node.
+
+Still open: that the watchdogs stay quiet over a long run; whether gen
+entered at EL2 (gen shows nothing about it yet). Not done: touch and
+buttons, so gen cannot be operated on the phone yet.
 
 ## Booting gen on a Pixel 4
 
