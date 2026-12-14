@@ -356,8 +356,8 @@ impl Spi {
 }
 
 /// The same bring-up on USI1 of HSI0 (spi_19, the speaker amplifier's
-/// port), to see whether its CH_CFG bit 4 also sticks at 1. Chip select
-/// stays inactive, so the amplifier ignores the loopback bytes.
+/// port), to see whether its CH_CFG bit 4 also sticks at 1 and whether
+/// its shifter runs in loopback.
 fn compare_usi1() {
     const BASE: usize = 0x111C_0000;
     for g in [0x211C, 0x20F4, 0x20F8, 0x20B0] {
@@ -374,7 +374,7 @@ fn compare_usi1() {
     delay_us(10);
     w32(BASE + 0xC4, 0);
     delay_us(10);
-    w32(BASE + 0x0C, 1); // CS inactive
+    w32(BASE + 0x0C, 1); // CS inactive while setting up
     w32(BASE, 0);
     let zero = r32(BASE);
     // Loopback of 2 bytes.
@@ -383,9 +383,13 @@ fn compare_usi1() {
     w32(BASE + 0x08, (0x3ff << 19) | (1 << 3));
     w32(BASE + 0x18, 0x5a);
     w32(BASE + 0x18, 0xa5);
+    // Manual chip select must be active or the master never shifts. Two
+    // bytes are not a whole command for the amplifier, so it ignores them.
+    w32(BASE + 0x0C, 0);
     w32(BASE, TXCH_ON | RXCH_ON);
     let done = wait_for(10_000, || (r32(BASE + 0x14) >> 15) & 0x7f >= 2);
     let status = r32(BASE + 0x14);
+    w32(BASE + 0x0C, 1);
     w32(BASE, SW_RST);
     w32(BASE, 0);
     w32(BASE + 0x08, 0);
