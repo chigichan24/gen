@@ -26,6 +26,8 @@
 - name: provider_execute_returns_value
   description: Executing an app's AppFunction through gen returns the app's result under androidAppfunctionsReturnValue.
   ops:
+    - op: user.allow  # the user allowed the app (docs/prior-art.md A6)
+      package: com.example.notes
     - op: appfunctions.execute
       request:
         targetPackageName: com.example.notes
@@ -37,38 +39,48 @@
         functionIdentifier: "com.example.notes.NoteFunctions#listNotes"
         parameters: {}
   expect:
+    - allowed: true
     - response: {androidAppfunctionsReturnValue: {id: {$type: integer}, title: groceries}}
     - response: {androidAppfunctionsReturnValue: [{title: groceries}]}
 
 - name: provider_call_by_id
   description: The Generator and Cells call an app's Function by id alone, like any other Function.
   ops:
+    - op: user.allow  # the user allowed the app (docs/prior-art.md A6)
+      package: com.example.notes
     - op: function.call
       id: "com.example.notes.NoteFunctions#createNote"
       args: {title: from a Cell}
   expect:
+    - allowed: true
     - result: {title: from a Cell}
 
 - name: provider_app_error_code_passes_through
   description: An AppFunctionException code from the app reaches the caller unchanged (ERROR_RESOURCE_NOT_FOUND, 1500).
   ops:
+    - op: user.allow  # the user allowed the app (docs/prior-art.md A6)
+      package: com.example.notes
     - op: appfunctions.execute
       request:
         targetPackageName: com.example.notes
         functionIdentifier: "com.example.notes.NoteFunctions#deleteNote"
         parameters: {id: 999999}
   expect:
+    - allowed: true
     - response: {errorCode: 1500, errorMessage: {$present: true}}
 
 - name: provider_invalid_argument
   description: The app's own argument check is the one that counts (ERROR_INVALID_ARGUMENT, 1001).
   ops:
+    - op: user.allow  # the user allowed the app (docs/prior-art.md A6)
+      package: com.example.notes
     - op: appfunctions.execute
       request:
         targetPackageName: com.example.notes
         functionIdentifier: "com.example.notes.NoteFunctions#createNote"
         parameters: {title: 7}
   expect:
+    - allowed: true
     - response: {errorCode: 1001}
 
 - name: provider_disabled
@@ -171,6 +183,8 @@
 - name: call_with_listed_arguments
   description: Calling tagNotes with the arguments as listed reaches the app, with the reference type resolved.
   ops:
+    - op: user.allow  # the user allowed the app (docs/prior-art.md A6)
+      package: com.example.notes
     - op: function.call
       id: "com.example.notes.NoteFunctions#createNote"
       args: {title: tagged}
@@ -178,5 +192,6 @@
       id: "com.example.notes.NoteFunctions#tagNotes"
       args: {ids: [1, 2, 3], tag: home}
   expect:
+    - allowed: true
     - result: {title: tagged}
     - result: {$type: array}

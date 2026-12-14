@@ -47,6 +47,11 @@ def surface(components, data=None):
     return json.dumps({"version": "1.0", "createSurface": msg})
 
 
+# The stub provider's app (tools/provider_stub.py), reached only once the
+# user allows it on gen's own prompt (kernel/src/permission.rs).
+NOTE_ID = "com.example.notes.NoteFunctions#createNote"
+
+
 def back_button():
     return [
         {"id": "back", "component": "Button", "child": "back_label",
@@ -206,6 +211,21 @@ def fake_complete(system, messages):
                  "text": "あなたが確認した仕様どおりであることを Lean が証明した Cell で計算しました。"},
                 *back_button(),
             ])
+        note = next((r for r in results if r.get("id") == NOTE_ID), None)
+        revoked = next((r for r in results if r.get("id") == "permissions#revoke"), None)
+        if note is not None or revoked is not None:
+            if revoked is not None:
+                body = "メモアプリの許可を取り消しました。"
+            elif "result" in note:
+                body = f"メモを追加しました: {note['result'].get('title')}"
+            else:
+                body = f"メモアプリを使えませんでした ({note.get('error')})"
+            return surface([
+                {"id": "root", "component": "Column", "children": ["title", "body", "back"]},
+                {"id": "title", "component": "Text", "text": "# メモ"},
+                {"id": "body", "component": "Text", "text": body},
+                *back_button(),
+            ])
         split = next((r for r in results if r.get("id") == "money#split"), None)
         if split is not None:
             shares = split.get("result", {}).get("shares")
@@ -267,6 +287,11 @@ def fake_complete(system, messages):
     if "wrong" in lowered or "違う" in text:
         return json.dumps({"specFault": {"id": "tip#compute", "args": {"bill": 4000, "percent": 15},
                                          "reason": text}}, ensure_ascii=False)
+    if "メモを止めて" in text or "stop notes" in lowered:
+        return json.dumps({"callFunction": {"id": "permissions#revoke", "args": {"package": "com.example.notes"}}})
+    if "メモ" in text or "note" in lowered:
+        return json.dumps({"callFunction": {"id": NOTE_ID, "args": {"title": "牛乳を買う"}}},
+                          ensure_ascii=False)
     if "tip" in lowered or "チップ" in text:
         return json.dumps({"callFunction": {"id": "tip#compute", "args": {"bill": 4000, "percent": 15}}})
     if "split" in lowered:
