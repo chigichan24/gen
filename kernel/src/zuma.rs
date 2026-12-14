@@ -118,9 +118,9 @@ const CMU_USI2_QCH: usize = CMU_HSI0 + 0x30CC;
 const CMU_BUSY: u32 = 1 << 16;
 const GATE_MANUAL: u32 = 1 << 20;
 const GATE_ON: u32 = 1 << 21;
+const GATE_HWACG: u32 = 1 << 28;
 const SYSREG_USI2_MODE: usize = 0x1102_101C;
 const USI_MODE_SPI: u32 = 0x2;
-const USI_MODE_I2C: u32 = 0x4;
 
 const SPI: usize = 0x111D_0000;
 const CH_CFG: usize = SPI;
@@ -173,28 +173,24 @@ impl Spi {
         for g in CMU_USI2_GATES {
             println!("zuma: gate {g:#x} = {:#x}", r32(g));
         }
-        // USI2 from the oscillator (24.576 or 26 MHz: sources differ),
-        // undivided, independent of any PLL. The port divides by 4: SCLK
-        // about 6 MHz (the IC takes 10).
-        rmw(CMU_USI2_MUX, 1, 1);
-        wait_for(100, || r32(CMU_USI2_MUX) & CMU_BUSY == 0);
-        rmw(CMU_USI2_DIV, 0xf, 0);
+        // As mainline Linux does on zuma (Pixel 8 Pro / 8a touch works
+        // there): keep the firmware's mux (PLL_SHARED2 / 2, 399.36 MHz),
+        // divide by 10 for a 40 MHz IP clock (10 MHz SCLK), and switch
+        // only USI2's source, IP and PCLK gates to manual-on. RSTNSYNC
+        // and the Q-channel keep their firmware settings.
+        rmw(CMU_USI2_DIV, 0xf, 9);
         wait_for(100, || r32(CMU_USI2_DIV) & CMU_BUSY == 0);
-        for g in CMU_USI2_GATES {
-            rmw(g, GATE_MANUAL | GATE_ON, GATE_MANUAL | GATE_ON);
+        for g in &CMU_USI2_GATES[..3] {
+            rmw(*g, GATE_MANUAL | GATE_ON | GATE_HWACG, GATE_MANUAL | GATE_ON);
         }
         println!("zuma: usi2 mux {:#x} div {:#x}", r32(CMU_USI2_MUX), r32(CMU_USI2_DIV));
 
-        // USI: I2C mode while leaving reset keeps CS from glitching (as
-        // Linux does), then SPI mode.
+        // exynos-usi: SW_CONF, leave reset, request the clock.
         println!("zuma: usi mode {:#x} con {:#x}", r32(SYSREG_USI2_MODE), r32(USI_CON));
-        rmw(SYSREG_USI2_MODE, 0x7, USI_MODE_I2C);
-        w32(USI_CON, 1);
-        delay_us(2);
-        w32(USI_CON, 0);
-        delay_us(2);
         rmw(SYSREG_USI2_MODE, 0x7, USI_MODE_SPI);
-        w32(USI_OPTION, 0x2); // keep the clock requested
+        rmw(USI_CON, 1, 0);
+        rmw(USI_OPTION, 0x6, 0x2);
+        delay_us(2);
         println!("zuma: usi mode {:#x} con {:#x}", r32(SYSREG_USI2_MODE), r32(USI_CON));
 
         // s3c64xx_spi_hwinit, polled, mode 0, 8-bit words, manual CS.
@@ -285,14 +281,34 @@ impl Spi {
         done && buf == sent
     }
 
-    /// Check the port works, trying the oscillator and then the PLL as the
-    /// clock source (Linux uses the PLL, at 40 MHz).
+    /// Check the port works with the controller's loopback, trying what
+    /// might hold it in slave mode.
     pub fn selftest(&self) -> bool {
         compare_usi1();
         self.probe_master();
         if self.loopback_ok() {
             return true;
         }
+        // sysreg_hsi0 + 0x1010 reads 0x30 and no driver names it: see
+        // whether either bit is what holds USI2's CH_CFG bit 4.
+        let odd = 0x1102_1010;
+        let was = r32(odd);
+        for bit in [4u32, 5] {
+            w32(odd, was & !(1 << bit));
+            w32(CH_CFG, 0);
+            println!("sysreg 1010 {:#x}: ch_cfg zero->{:#x}", r32(odd), r32(CH_CFG));
+        }
+        w32(odd, 0);
+        w32(CH_CFG, 0);
+        let cleared = r32(CH_CFG) & 0x10 == 0;
+        println!("sysreg 1010 {:#x}: ch_cfg zero->{:#x}", r32(odd), r32(CH_CFG));
+        if cleared {
+            TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
+            if self.loopback_ok() {
+                return true;
+            }
+        }
+        w32(odd, was);
         // The IP clock may not reach the core: force every gate of the
         // HSI0 CMU on (MANUAL | CG_VAL), as with HWACG disabled.
         let mut forced = 0;
