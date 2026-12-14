@@ -412,6 +412,9 @@ impl Generator {
         let args = call.get("args").cloned().unwrap_or(json!({})).to_string();
         crate::println!("gen: model calls {id} {args}");
         let mut result = registry().call(id, &args);
+        if let Err(function::Error::App { code, message }) = &result {
+            crate::println!("gen: {id} failed in the app: error {code}: {message}");
+        }
         if matches!(result, Err(function::Error::NotFound)) && is_function_id(id) {
             crate::println!("gen: function fault: {id} does not exist, generating a Cell");
             let generated = match self.toolchain.spec(id) {
