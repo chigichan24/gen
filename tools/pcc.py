@@ -432,6 +432,10 @@ def tool(name, lean):
 
 
 def certify(lean, env, tmp, module, constant, prog, expected_text, test_args):
+    # leanchecker starts `lean` itself, from PATH. With elan that is a shim
+    # that finds no toolchain in the temporary directory, so put this
+    # toolchain's bin first.
+    env = dict(env, PATH=os.pathsep.join([os.path.dirname(lean), env.get("PATH", "")]))
     args = [test_args.get(p, 0) for p in prog["params"]]
     validate = f"""import Gen
 import {module}
