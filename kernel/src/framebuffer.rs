@@ -42,9 +42,21 @@ pub fn fit(fb: &Framebuffer, width: u32, height: u32) -> (u32, u32, u32) {
 }
 
 /// Copy `pixels` (`width` x `height`), each pixel as a `scale`-sized
-/// square, centered.
+/// square, centered, with black around it (over whatever the boot log left
+/// there).
 pub fn blit_scaled(fb: &Framebuffer, pixels: &[u32], width: u32, height: u32) {
     let (x0, y0, scale) = fit(fb, width, height);
+    let (x1, y1) = (x0 + width * scale, y0 + height * scale);
+    for y in 0..fb.height {
+        let r = row(fb, y);
+        let inside = y >= y0 && y < y1;
+        for x in 0..fb.width {
+            if !inside || x < x0 || x >= x1 {
+                // SAFETY: inside the board's framebuffer.
+                unsafe { r.add(x as usize).write_volatile(0) };
+            }
+        }
+    }
     for y in 0..height {
         let src = &pixels[(y * width) as usize..((y + 1) * width) as usize];
         for dy in 0..scale {
