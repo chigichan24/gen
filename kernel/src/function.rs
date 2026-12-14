@@ -40,6 +40,9 @@ pub enum Error {
     Disabled,
     /// The Cell behind the Function failed.
     Cell(String),
+    /// An external provider's Function failed with an `AppFunctionException`
+    /// code, passed on unchanged (docs/providers.md).
+    App { code: u32, message: String },
 }
 
 pub type DeviceFn = fn(args: &str) -> Result<String, Error>;
@@ -58,6 +61,12 @@ pub enum Implementation {
         /// The contract the user accepted (spec object as JSON), or empty
         /// for a spec kept with the system.
         spec: String,
+    },
+    /// An AppFunction of an existing app, run by an external provider
+    /// outside gen (docs/providers.md). Nothing of it lives in gen.
+    External {
+        /// The Android package that implements it.
+        package: String,
     },
 }
 
@@ -153,6 +162,7 @@ impl Registry {
                 let args = proved_args(params, args)?;
                 crate::cell::run_proved(code, &args).map_err(|e| Error::Cell(alloc::format!("{e}")))
             }
+            Implementation::External { package } => crate::provider::call(package, id, args),
         }
     }
 }

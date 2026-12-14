@@ -34,6 +34,7 @@ mod irq;
 mod isolation;
 mod mmu;
 mod model;
+mod provider;
 mod rtc;
 mod shell;
 mod store;
@@ -116,6 +117,7 @@ extern "C" fn kmain() -> ! {
     isolation_self_test();
 
     device_functions::register_all(function::registry());
+    provider::attach(function::registry());
     for f in function::registry().iter() {
         println!(
             "gen: function {} ({} params, returns {:?}): {}",

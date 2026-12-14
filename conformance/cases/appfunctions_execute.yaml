@@ -47,7 +47,7 @@
   description: (guess) A package gen does not have is ERROR_FUNCTION_NOT_FOUND (1003).
   ops:
     - op: appfunctions.execute
-      request: {targetPackageName: com.example.notes, functionIdentifier: "clock#now", parameters: {}}
+      request: {targetPackageName: com.example.missing, functionIdentifier: "clock#now", parameters: {}}
   expect:
     - response: {errorCode: 1003}
 

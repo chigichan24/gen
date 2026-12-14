@@ -258,6 +258,9 @@ fn call_result(id: &str, result: Result<String, function::Error>) -> Value {
             json!({ "id": id, "error": "INVALID_ARGUMENT", "message": why })
         }
         Err(function::Error::Cell(why)) => json!({ "id": id, "error": "CELL_FAILED", "message": why }),
+        Err(function::Error::App { code, message }) => {
+            json!({ "id": id, "error": "APP_FAILED", "code": code, "message": message })
+        }
     }
 }
 

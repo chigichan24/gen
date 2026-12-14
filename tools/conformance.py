@@ -11,6 +11,10 @@ Suites:
   appfunctions-metadata every golden app_functions XML from the androidx
                         AppFunctions compiler, imported and exported again
   appfunctions          gen's own cases in conformance/cases/
+  providers             conformance/cases/providers.yaml, against the stub
+                        external provider (tools/provider_stub.py), and
+                        without any provider
+  provider-protocol     tools/provider_check.py run on the stub provider
 
 conformance/expected_failures.txt lists the cases gen fails today. The run
 fails on any other failure (a regression) and on any listed case that now
@@ -34,6 +38,9 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
+import provider_check
+import provider_stub
+
 try:
     import yaml
 except ImportError:
@@ -44,13 +51,16 @@ CONF = os.path.join(ROOT, "conformance")
 BASELINE = os.path.join(CONF, "expected_failures.txt")
 TARGET_DIR = os.path.join(ROOT, "kernel", "target", "conformance")
 KERNEL = os.path.join(TARGET_DIR, "aarch64-unknown-none", "debug", "gen-kernel")
+# One app for the whole run: like a real app, its state outlives gen's reboots.
+PROVIDER_APP = provider_stub.NotesApp()
 
 
 # ------------------------------------------------------------------ cases
 
 class Case:
-    def __init__(self, name, ops, grade, skip=None):
+    def __init__(self, name, ops, grade, skip=None, provider="stub"):
         self.name = name      # "suite/case"
+        self.provider = provider  # what answers the provider link: stub, none, silent
         self.ops = ops        # sent to the kernel
         self.grade = grade    # observed ops -> None if passed, else a reason
         self.skip = skip      # a reason not to run it
@@ -373,11 +383,18 @@ def gen_cases():
                     if why:
                         return f"op {i}: {why} (observed {json.dumps(got)[:200]})"
                 return None
-            cases.append(Case("appfunctions/" + case["name"], case["ops"], grade))
+            stem = os.path.splitext(os.path.basename(path))[0]
+            suite = "appfunctions" if stem.startswith("appfunctions") else stem
+            cases.append(Case(suite + "/" + case["name"], case["ops"], grade, provider=case.get("provider", "stub")))
     return cases
 
 
 def match(exp, got, path=""):
+    if isinstance(exp, dict) and "$none" in exp:
+        if not isinstance(got, list):
+            return f"{path} is not a list"
+        hit = next((g for g in got if not match(exp["$none"], g)), None)
+        return None if hit is None else f"{path}: an item matches but none should: {json.dumps(hit)[:80]}"
     if isinstance(exp, dict) and "$present" in exp:
         return None if got is not None else f"{path or '/'} is missing"
     if isinstance(exp, dict) and "$type" in exp:
@@ -410,24 +427,43 @@ def build():
         cwd=os.path.join(ROOT, "kernel"), check=True)
 
 
-def boot_and_serve(queue, results, log, timeout):
+def boot_and_serve(queue, results, log, timeout, provider_mode="stub"):
     """Boot once and serve cases from `queue` until the kernel stops.
-    Returns the case it was running if the kernel died during one."""
+    Returns the case it was running if the kernel died during one.
+
+    `provider_mode` says what is on the provider link: the stub provider,
+    nothing (no second console), or a peer that never answers."""
     tmp = tempfile.mkdtemp()
     sock_path = os.path.join(tmp, "link.sock")
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sock_path)
     srv.listen(1)
+    # The second console is the external provider link (docs/providers.md),
+    # served by the stub provider. It must come after the host link.
+    provider_path = os.path.join(tmp, "provider.sock")
+    if provider_mode == "stub":
+        provider = provider_stub.listen(provider_path, PROVIDER_APP)
+    else:
+        provider = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        provider.bind(provider_path)
+        provider.listen(1)  # QEMU connects; nobody ever answers
     cmd = [
         "qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a72",
         "-m", "128M", "-semihosting", "-display", "none", "-monitor", "none",
         "-serial", "file:" + os.path.join(tmp, "serial.log"),
         "-global", "virtio-mmio.force-legacy=false",
-        "-device", "virtio-serial-device",
+        "-device", "virtio-serial-device,id=linkbus",
         "-chardev", f"socket,id=link,path={sock_path}",
-        "-device", "virtconsole,chardev=link",
+        "-device", "virtconsole,chardev=link,bus=linkbus.0",
+        # Without bus=, QEMU would put this console on the first device as
+        # a second port, which gen does not use.
+        "-device", "virtio-serial-device,id=providerbus",
+        "-chardev", f"socket,id=provider,path={provider_path}",
+        "-device", "virtconsole,chardev=provider,bus=providerbus.0",
         "-kernel", KERNEL,
     ]
+    if provider_mode == "none":
+        cmd = cmd[:cmd.index("virtio-serial-device,id=providerbus") - 1] + ["-kernel", KERNEL]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     srv.settimeout(timeout)
     current = None
@@ -461,18 +497,20 @@ def boot_and_serve(queue, results, log, timeout):
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
+        provider.close()
         with open(os.path.join(tmp, "serial.log"), errors="replace") as s:
             log.append(s.read())
     return current
 
 
 def run(cases, timeout):
-    queue = [c for c in cases if not c.skip]
     results, log = {}, []
-    while queue:
-        died_on = boot_and_serve(queue, results, log, timeout)
-        if died_on is not None:
-            results[died_on.name] = None  # the kernel crashed or hung on it
+    for mode in ("stub", "none", "silent"):
+        queue = [c for c in cases if not c.skip and c.provider == mode]
+        while queue:
+            died_on = boot_and_serve(queue, results, log, timeout, mode)
+            if died_on is not None:
+                results[died_on.name] = None  # the kernel crashed or hung on it
     return results, "".join(log)
 
 
@@ -504,6 +542,13 @@ def main():
             why = c.grade(results[c.name])
             outcome[c.name] = ("pass", None) if why is None else ("fail", why)
 
+    # The provider protocol checker, run on the stub: it is what the real
+    # provider in gen-AppFunctions is checked with, so it must hold here.
+    for name, why in provider_check.check_stub():
+        name = "provider-protocol/" + name
+        if not args.filter or args.filter in name:
+            outcome[name] = ("pass", None) if why is None else ("fail", why)
+
     baseline = set()
     if os.path.exists(BASELINE):
         baseline = {l.strip() for l in open(BASELINE) if l.strip() and not l.startswith("#")}
@@ -513,7 +558,7 @@ def main():
     regressions = sorted(failed - baseline)
     fixed = sorted(n for n in baseline & set(outcome) if outcome[n][0] == "pass")
 
-    print(f"\nconformance: {len(cases)} cases in {time.time() - started:.0f} s")
+    print(f"\nconformance: {len(outcome)} cases in {time.time() - started:.0f} s")
     suites = {}
     for name, (status, _) in outcome.items():
         suites.setdefault(name.split("/")[0], {"pass": 0, "fail": 0, "skip": 0})[status] += 1

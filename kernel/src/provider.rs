@@ -1,0 +1,180 @@
+//! External providers: AppFunctions that run outside gen.
+//!
+//! An external provider holds Functions that gen did not generate, such as
+//! the AppFunctions of existing Android apps running in an isolated guest.
+//! gen talks to it over its own link, the second virtio-console, with the
+//! `gen-provider/1` protocol: one JSON line each way, one request at a time,
+//! each reply carrying the request's `id`.
+//!
+//!   gen:      {"type": "hello", "protocol": "gen-provider/1"}
+//!   provider: {"type": "hello", "protocol": "gen-provider/1", "provider": name}
+//!   gen:      {"type": "list"}
+//!   provider: {"type": "list", "packages": [{"packageName": ..., "document": ...}]}
+//!   gen:      {"type": "execute", "request": ExecuteAppFunctionRequest}
+//!   provider: {"type": "execute", "response": ExecuteAppFunctionResponse
+//!                                            or {"errorCode", "errorMessage"}}
+//!   provider: {"type": "error", "error": text}  (the request itself failed)
+//!
+//! A `document` is AppFunctions metadata in the JSON form of
+//! `app_functions_v2.xml` (see `appfunctions`). The full definition, and why
+//! the provider sits outside gen, is in `docs/providers.md`.
+//!
+//! The provider is optional. Without the link, or if it does not answer the
+//! hello, gen runs exactly as before.
+
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use serde_json::{json, Value};
+
+use crate::appfunctions::{self, code, Document, RETURN_VALUE};
+use crate::console::Console;
+use crate::function::{Error, Function, Implementation, Param, Registry};
+use crate::model::HostLink;
+use crate::timer::TICK_HZ;
+
+pub const PROTOCOL: &str = "gen-provider/1";
+
+/// How long a provider may take to answer each kind of request.
+const HELLO_TICKS: u64 = 2 * TICK_HZ;
+const LIST_TICKS: u64 = 10 * TICK_HZ;
+const EXECUTE_TICKS: u64 = 30 * TICK_HZ;
+
+struct Provider {
+    name: String,
+    link: Rc<RefCell<HostLink>>,
+}
+
+static mut PROVIDER: Option<Provider> = None;
+
+fn provider() -> Option<&'static mut Provider> {
+    // SAFETY: only the boot core runs kernel code, never re-entrantly.
+    unsafe { (*(&raw mut PROVIDER)).as_mut() }
+}
+
+/// Connect to the provider on the second console, if there is one, and
+/// register its Functions. Returns how many were registered.
+pub fn attach(registry: &mut Registry) -> usize {
+    let Some(console) = Console::init_nth(1) else {
+        return 0;
+    };
+    let link = HostLink::new(console);
+    let hello = link.borrow_mut().request_within(json!({ "type": "hello", "protocol": PROTOCOL }), Some(HELLO_TICKS));
+    let name = match hello {
+        Ok(reply) if reply["protocol"] == PROTOCOL => String::from(reply["provider"].as_str().unwrap_or("unnamed")),
+        Ok(reply) => {
+            crate::println!("gen: provider speaks {}, not {PROTOCOL}; ignoring it", reply["protocol"]);
+            return 0;
+        }
+        Err(e) => {
+            crate::println!("gen: provider link present but no provider: {e}");
+            return 0;
+        }
+    };
+    let packages = match link.borrow_mut().request_within(json!({ "type": "list" }), Some(LIST_TICKS)) {
+        Ok(reply) => reply["packages"].as_array().cloned().unwrap_or_default(),
+        Err(e) => {
+            crate::println!("gen: provider {name}: list failed: {e}");
+            return 0;
+        }
+    };
+    let mut count = 0;
+    for entry in &packages {
+        let package = entry["packageName"].as_str().unwrap_or("");
+        match functions(package, &entry["document"], registry) {
+            Ok(functions) => {
+                for f in functions {
+                    registry.register(f);
+                    count += 1;
+                }
+            }
+            Err(e) => crate::println!("gen: provider {name}: skipping package {package}: {e}"),
+        }
+    }
+    crate::println!("gen: provider {name}: {count} AppFunctions from {} packages", packages.len());
+    // SAFETY: as in `provider`; set once at boot.
+    unsafe { *(&raw mut PROVIDER) = Some(Provider { name, link }) };
+    count
+}
+
+/// The Functions a package declares, checked like any AppFunctions
+/// metadata. A Function whose id gen already has is left out: what gen
+/// already holds is never replaced from outside.
+fn functions(package: &str, document: &Value, registry: &Registry) -> Result<Vec<Function>, String> {
+    if package.is_empty() || package == appfunctions::PACKAGE {
+        return Err(String::from("not a package name an app may use"));
+    }
+    let doc = Document::from_json(document)?;
+    Ok(doc
+        .appfunction
+        .iter()
+        .filter(|f| registry.get(&f.id).is_none())
+        .map(|f| Function {
+            id: f.id.clone(),
+            instructions: f.description.clone().unwrap_or_default(),
+            params: f
+                .parameters
+                .iter()
+                .map(|p| Param {
+                    // Names live as long as the kernel; the heap never frees.
+                    name: p.name.clone().leak(),
+                    ty: appfunctions::gen_type(&p.data_type_metadata.kind),
+                    required: p.is_required == "true",
+                })
+                .collect(),
+            returns: appfunctions::gen_type(&f.response.value_type.kind),
+            enabled: f.enabled_by_default.as_deref() != Some("false"),
+            implementation: Implementation::External { package: String::from(package) },
+            uses: 0,
+            last_used: 0,
+        })
+        .collect())
+}
+
+/// Execute `id` in `package` on the provider. `args` is a JSON object.
+pub fn call(package: &str, id: &str, args: &str) -> Result<String, Error> {
+    let provider = provider().ok_or(Error::NotFound)?;
+    let parameters: Value =
+        serde_json::from_str(args).map_err(|_| Error::InvalidArgument("arguments are not a JSON object"))?;
+    if !parameters.is_object() {
+        return Err(Error::InvalidArgument("arguments are not a JSON object"));
+    }
+    let request = json!({
+        "type": "execute",
+        "request": { "targetPackageName": package, "functionIdentifier": id, "parameters": parameters },
+    });
+    let reply = provider
+        .link
+        .borrow_mut()
+        .request_within(request, Some(EXECUTE_TICKS))
+        .map_err(|e| unknown(&provider.name, &e))?;
+    response(&reply["response"]).map_err(|e| match e {
+        Ok(error) => error,
+        Err(why) => unknown(&provider.name, &why),
+    })
+}
+
+/// Read an `ExecuteAppFunctionResponse` or an `AppFunctionException`.
+/// The inner `Err` is a reply that is neither.
+fn response(response: &Value) -> Result<String, Result<Error, String>> {
+    let Some(fields) = response.as_object() else {
+        return Err(Err(String::from("the reply has no response object")));
+    };
+    if let Some(value) = fields.get(RETURN_VALUE).filter(|_| fields.len() == 1) {
+        return Ok(value.to_string());
+    }
+    match (fields.get("errorCode").and_then(Value::as_u64), fields.get("errorMessage")) {
+        (Some(code), message) => Err(Ok(Error::App {
+            code: u32::try_from(code).unwrap_or(code::APP_UNKNOWN_ERROR),
+            message: String::from(message.and_then(Value::as_str).unwrap_or("")),
+        })),
+        _ => Err(Err(String::from("the response is neither a result nor an error"))),
+    }
+}
+
+/// A failure of the provider itself, not of the app.
+fn unknown(name: &str, why: &str) -> Error {
+    Error::App { code: code::APP_UNKNOWN_ERROR, message: alloc::format!("provider {name}: {why}") }
+}

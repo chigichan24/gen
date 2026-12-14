@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""A stand-in external provider that speaks gen-provider/1.
+
+It plays one small Android app, `com.example.notes`, with three
+AppFunctions, and answers the way the platform would: results under
+`androidAppfunctionsReturnValue`, failures as AppFunctionException codes.
+It exists so gen's side of the protocol can be tested without an Android
+guest. The real provider, which calls AppFunctions of installed APKs, lives
+in https://github.com/chigichan24/gen-AppFunctions. See docs/providers.md.
+
+  tools/provider_stub.py --socket /tmp/provider.sock
+
+then give QEMU a second console connected to that socket (tools/qemu.py
+--provider /tmp/provider.sock). The stub listens and serves one connection
+after another, so it outlives reboots.
+"""
+
+import argparse
+import json
+import os
+import socket
+import threading
+
+PROTOCOL = "gen-provider/1"
+RETURN_VALUE = "androidAppfunctionsReturnValue"
+
+# AppFunctionException codes (androidx AppFunctionException).
+INVALID_ARGUMENT = 1001
+FUNCTION_NOT_FOUND = 1003
+RESOURCE_NOT_FOUND = 1500
+
+PACKAGE = "com.example.notes"
+CREATE = "com.example.notes.NoteFunctions#createNote"
+LIST = "com.example.notes.NoteFunctions#listNotes"
+DELETE = "com.example.notes.NoteFunctions#deleteNote"
+ARCHIVE = "com.example.notes.NoteFunctions#archiveNotes"
+
+
+def scalar(code):
+    return {"id": "unused", "type": code, "isNullable": "false"}
+
+
+def note_type():
+    return {
+        "id": "unused", "type": "3", "isNullable": "false",
+        "objectQualifiedName": "com.example.notes.Note",
+        "properties": [
+            {"id": "unused", "name": "id", "dataTypeMetadata": scalar("7")},
+            {"id": "unused", "name": "title", "dataTypeMetadata": scalar("8")},
+        ],
+        "required": ["id", "title"],
+    }
+
+
+def param(name, code, required=True):
+    return {"id": "unused", "name": name, "isRequired": "true" if required else "false",
+            "dataTypeMetadata": scalar(code)}
+
+
+# The app's metadata, in the JSON form of app_functions_v2.xml.
+DOCUMENT = {"appfunction": [
+    {"id": CREATE, "functionId": CREATE, "enabledByDefault": "true",
+     "description": "Create a note with a title. Returns the note.",
+     "parameters": [param("title", "8")],
+     "response": {"id": "unused", "valueType": note_type()}},
+    {"id": LIST, "functionId": LIST, "enabledByDefault": "true",
+     "description": "List every note, oldest first.",
+     "response": {"id": "unused", "valueType": {
+         "id": "unused", "type": "10", "isNullable": "false", "itemType": note_type()}}},
+    {"id": DELETE, "functionId": DELETE, "enabledByDefault": "true",
+     "description": "Delete the note with this id.",
+     "parameters": [param("id", "7")],
+     "response": {"id": "unused", "valueType": scalar("0")}},
+    {"id": ARCHIVE, "functionId": ARCHIVE, "enabledByDefault": "false",
+     "description": "Archive every note (disabled by the app).",
+     "response": {"id": "unused", "valueType": scalar("0")}},
+]}
+
+
+class NotesApp:
+    """The app's state lives as long as the stub, across gen's reboots."""
+
+    def __init__(self):
+        self.notes = []
+        self.next_id = 1
+
+    def packages(self):
+        return [{"packageName": PACKAGE, "document": DOCUMENT}]
+
+    def execute(self, request):
+        package = request.get("targetPackageName")
+        function = request.get("functionIdentifier")
+        params = request.get("parameters")
+        if package != PACKAGE or function not in (CREATE, LIST, DELETE, ARCHIVE):
+            return error(FUNCTION_NOT_FOUND, f"{package} has no {function}")
+        if not isinstance(params, dict):
+            return error(INVALID_ARGUMENT, "parameters must be an object")
+        if function == ARCHIVE:
+            return error(1002, "archiveNotes is disabled")
+        if function == CREATE:
+            title = params.get("title")
+            if not isinstance(title, str) or set(params) != {"title"}:
+                return error(INVALID_ARGUMENT, "createNote takes one string, title")
+            note = {"id": self.next_id, "title": title}
+            self.next_id += 1
+            self.notes.append(note)
+            return {RETURN_VALUE: note}
+        if function == LIST:
+            if params:
+                return error(INVALID_ARGUMENT, "listNotes takes no parameters")
+            return {RETURN_VALUE: list(self.notes)}
+        note_id = params.get("id")
+        if not isinstance(note_id, int) or isinstance(note_id, bool) or set(params) != {"id"}:
+            return error(INVALID_ARGUMENT, "deleteNote takes one integer, id")
+        before = len(self.notes)
+        self.notes = [n for n in self.notes if n["id"] != note_id]
+        if len(self.notes) == before:
+            return error(RESOURCE_NOT_FOUND, f"no note {note_id}")
+        return {RETURN_VALUE: None}
+
+
+def error(code, message):
+    return {"errorCode": code, "errorMessage": message}
+
+
+def answer(app, req):
+    kind = req.get("type")
+    if kind == "hello":
+        return {"type": "hello", "protocol": PROTOCOL, "provider": "stub"}
+    if kind == "list":
+        return {"type": "list", "packages": app.packages()}
+    if kind == "execute":
+        return {"type": "execute", "response": app.execute(req.get("request") or {})}
+    return {"type": "error", "error": f"unknown request type {kind!r}"}
+
+
+def serve_connection(conn, app):
+    f = conn.makefile("rwb")
+    for line in f:
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # not a request; gen never sends these
+        reply = answer(app, req)
+        reply["id"] = req.get("id")
+        f.write((json.dumps(reply) + "\n").encode())
+        f.flush()
+
+
+def listen(path, app=None):
+    """Listen on `path` and serve connections in a background thread."""
+    app = app or NotesApp()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(1)
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return  # closed
+            with conn:
+                try:
+                    serve_connection(conn, app)
+                except OSError:
+                    pass
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--socket", required=True, help="Unix socket to listen on")
+    args = ap.parse_args()
+    if os.path.exists(args.socket):
+        os.unlink(args.socket)
+    listen(args.socket)
+    print(f"provider_stub: {PACKAGE} on {args.socket}", flush=True)
+    threading.Event().wait()
+
+
+if __name__ == "__main__":
+    main()

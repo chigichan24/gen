@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::function::{self, Registry, Type};
+use crate::function::{self, Implementation, Registry, Type};
 
 /// `ExecuteAppFunctionResponse.PROPERTY_RETURN_VALUE`.
 pub const RETURN_VALUE: &str = "androidAppfunctionsReturnValue";
@@ -284,6 +284,18 @@ fn type_code(t: Type) -> &'static str {
     }
 }
 
+/// The closest gen type for a type code (`AppFunctionDataTypeMetadata`).
+/// gen's types are coarse: whole numbers are Int, and anything that is not
+/// a scalar it knows is passed through as an Object.
+pub fn gen_type(code: &str) -> Type {
+    match code {
+        ty::BOOLEAN => Type::Bool,
+        ty::INT | "6" => Type::Int,
+        ty::STRING => Type::String,
+        _ => Type::Object,
+    }
+}
+
 /// gen's index of AppFunctions metadata, like the platform's AppSearch
 /// index. It holds declarations imported from Android; gen's own Functions
 /// are described from the registry when asked.
@@ -311,9 +323,11 @@ impl Index {
 }
 
 /// Describe the registry's Functions as an AppFunctions document.
+/// Functions of external providers are not gen's, so they are left out.
 pub fn export(registry: &Registry) -> Document {
     let appfunction = registry
         .iter()
+        .filter(|f| !matches!(f.implementation, Implementation::External { .. }))
         .map(|f| AppFunction {
             id: f.id.clone(),
             function_id: f.id.clone(),
@@ -355,7 +369,13 @@ pub fn export(registry: &Registry) -> Document {
 pub fn execute(index: &Index, registry: &mut Registry, request: &Value) -> Value {
     let package = request["targetPackageName"].as_str().unwrap_or("");
     let id = request["functionIdentifier"].as_str().unwrap_or("");
-    if package != PACKAGE {
+    // gen's own Functions belong to the package `gen`; an external
+    // provider's belong to their app's package (docs/providers.md).
+    let owner = registry.get(id).map(|f| match &f.implementation {
+        Implementation::External { package } => package.as_str(),
+        _ => PACKAGE,
+    });
+    if owner.unwrap_or(PACKAGE) != package {
         return exception(code::FUNCTION_NOT_FOUND, &format!("no package {package}"));
     }
     if let Some(declared) = index.get(id) {
@@ -376,6 +396,7 @@ pub fn execute(index: &Index, registry: &mut Registry, request: &Value) -> Value
         Err(function::Error::Disabled) => exception(code::DISABLED, &format!("{id} is disabled")),
         Err(function::Error::InvalidArgument(why)) => exception(code::INVALID_ARGUMENT, why),
         Err(function::Error::Cell(why)) => exception(code::APP_UNKNOWN_ERROR, &why),
+        Err(function::Error::App { code, message }) => exception(code, &message),
     }
 }
 

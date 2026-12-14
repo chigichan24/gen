@@ -1,0 +1,147 @@
+# External providers (docs/providers.md), checked against the stub provider
+# in tools/provider_stub.py. The stub plays one app, com.example.notes. Its
+# state outlives gen's reboots, as a real app's would, so no case assumes
+# what other cases did.
+#
+# Same format as appfunctions_execute.yaml. `{$none: x}` matches a list in
+# which no item matches x.
+
+- name: provider_functions_registered
+  description: Every AppFunction the provider lists becomes a Function, with its package, parameters and enabled flag.
+  ops:
+    - op: provider.functions
+  expect:
+    - - id: "com.example.notes.NoteFunctions#createNote"
+        package: com.example.notes
+        enabled: true
+        params: [{name: title, type: String, required: true}]
+        returns: Object
+      - id: "com.example.notes.NoteFunctions#listNotes"
+        returns: Object
+      - id: "com.example.notes.NoteFunctions#deleteNote"
+        params: [{name: id, type: Int, required: true}]
+      - id: "com.example.notes.NoteFunctions#archiveNotes"
+        enabled: false
+
+- name: provider_execute_returns_value
+  description: Executing an app's AppFunction through gen returns the app's result under androidAppfunctionsReturnValue.
+  ops:
+    - op: appfunctions.execute
+      request:
+        targetPackageName: com.example.notes
+        functionIdentifier: "com.example.notes.NoteFunctions#createNote"
+        parameters: {title: groceries}
+    - op: appfunctions.execute
+      request:
+        targetPackageName: com.example.notes
+        functionIdentifier: "com.example.notes.NoteFunctions#listNotes"
+        parameters: {}
+  expect:
+    - response: {androidAppfunctionsReturnValue: {id: {$type: integer}, title: groceries}}
+    - response: {androidAppfunctionsReturnValue: [{title: groceries}]}
+
+- name: provider_call_by_id
+  description: The Generator and Cells call an app's Function by id alone, like any other Function.
+  ops:
+    - op: function.call
+      id: "com.example.notes.NoteFunctions#createNote"
+      args: {title: from a Cell}
+  expect:
+    - result: {title: from a Cell}
+
+- name: provider_app_error_code_passes_through
+  description: An AppFunctionException code from the app reaches the caller unchanged (ERROR_RESOURCE_NOT_FOUND, 1500).
+  ops:
+    - op: appfunctions.execute
+      request:
+        targetPackageName: com.example.notes
+        functionIdentifier: "com.example.notes.NoteFunctions#deleteNote"
+        parameters: {id: 999999}
+  expect:
+    - response: {errorCode: 1500, errorMessage: {$present: true}}
+
+- name: provider_invalid_argument
+  description: The app's own argument check is the one that counts (ERROR_INVALID_ARGUMENT, 1001).
+  ops:
+    - op: appfunctions.execute
+      request:
+        targetPackageName: com.example.notes
+        functionIdentifier: "com.example.notes.NoteFunctions#createNote"
+        parameters: {title: 7}
+  expect:
+    - response: {errorCode: 1001}
+
+- name: provider_disabled
+  description: A Function the app declares with enabledByDefault=false is ERROR_DISABLED (1002), without asking the app.
+  ops:
+    - op: appfunctions.execute
+      request:
+        targetPackageName: com.example.notes
+        functionIdentifier: "com.example.notes.NoteFunctions#archiveNotes"
+        parameters: {}
+  expect:
+    - response: {errorCode: 1002}
+
+- name: provider_wrong_package
+  description: An app's Function is not reachable under another package, not even gen's.
+  ops:
+    - op: appfunctions.execute
+      request:
+        targetPackageName: gen
+        functionIdentifier: "com.example.notes.NoteFunctions#listNotes"
+        parameters: {}
+    - op: appfunctions.execute
+      request:
+        targetPackageName: com.example.other
+        functionIdentifier: "com.example.notes.NoteFunctions#listNotes"
+        parameters: {}
+  expect:
+    - response: {errorCode: 1003}
+    - response: {errorCode: 1003}
+
+- name: provider_functions_not_exported_as_gen
+  description: gen describes only its own Functions; an app's stay the app's.
+  ops:
+    - op: appfunctions.export
+  expect:
+    - document:
+        appfunction: {$none: {id: "com.example.notes.NoteFunctions#createNote"}}
+
+- name: provider_cannot_replace_gen_function
+  description: gen keeps its own Functions; clock#now still answers as a gen Function.
+  ops:
+    - op: appfunctions.execute
+      request: {targetPackageName: gen, functionIdentifier: "clock#now", parameters: {}}
+  expect:
+    - response: {androidAppfunctionsReturnValue: {uptimeMs: {$type: integer}}}
+
+# gen must work alone. These boot without the stub: with no provider link
+# at all, and with a link on which nothing ever answers.
+
+- name: alone_without_provider_link
+  description: With no provider link, gen boots, has no external Functions, and its own Functions work.
+  provider: none
+  ops:
+    - op: provider.functions
+    - op: appfunctions.execute
+      request:
+        targetPackageName: com.example.notes
+        functionIdentifier: "com.example.notes.NoteFunctions#listNotes"
+        parameters: {}
+    - op: appfunctions.execute
+      request: {targetPackageName: gen, functionIdentifier: "clock#now", parameters: {}}
+  expect:
+    - {$none: {id: {$present: true}}}
+    - response: {errorCode: 1003}
+    - response: {androidAppfunctionsReturnValue: {uptimeMs: {$type: integer}}}
+
+- name: alone_with_silent_provider
+  description: A provider link on which nothing answers the hello is ignored after a timeout; gen goes on alone.
+  provider: silent
+  ops:
+    - op: provider.functions
+    - op: appfunctions.execute
+      request: {targetPackageName: gen, functionIdentifier: "clock#now", parameters: {}}
+  expect:
+    - {$none: {id: {$present: true}}}
+    - response: {androidAppfunctionsReturnValue: {uptimeMs: {$type: integer}}}

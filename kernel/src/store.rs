@@ -139,7 +139,8 @@ impl Store {
                     "uses": f.uses,
                     "lastUsed": f.last_used,
                 })),
-                Implementation::Device(_) => None,
+                // Re-listed from the provider on every boot.
+                Implementation::Device(_) | Implementation::External { .. } => None,
             })
             .collect();
         let doc = json!({

@@ -46,9 +46,19 @@ pub struct Device {
 impl Device {
     /// Find the first transport holding a device of type `id`.
     pub fn find(id: u32) -> Option<Device> {
-        (0..SLOTS).map(|i| Device { base: BASE + i * STRIDE }).find(|d| {
-            d.read(MAGIC) == 0x7472_6976 && d.read(VERSION) == 2 && d.read(DEVICE_ID) == id
-        })
+        Self::find_nth(id, 0)
+    }
+
+    /// Find the `n`th device of type `id`, counting from 0 in the order the
+    /// devices were given to QEMU. QEMU plugs the first `-device` into the
+    /// highest transport and works down, so transports are scanned from the
+    /// top.
+    pub fn find_nth(id: u32, n: usize) -> Option<Device> {
+        (0..SLOTS)
+            .rev()
+            .map(|i| Device { base: BASE + i * STRIDE })
+            .filter(|d| d.read(MAGIC) == 0x7472_6976 && d.read(VERSION) == 2 && d.read(DEVICE_ID) == id)
+            .nth(n)
     }
 
     pub fn read(&self, offset: usize) -> u32 {

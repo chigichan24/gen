@@ -10,6 +10,10 @@ Examples:
   tools/qemu.py --model fake --disk tmp/gen.img   # keep the Store across runs
   tools/qemu.py --model manual --control tmp/ctl  # you are the model; drive
                                                   # QEMU by appending to tmp/ctl
+  tools/qemu.py --model fake --provider stub      # with the stub external
+                                                  # provider (docs/providers.md)
+  tools/qemu.py --model fake --provider /tmp/p.sock  # with a provider that
+                                                  # listens on that socket
 
 Control file commands, one per line, run as they are appended:
   type TEXT | tap X,Y | screenshot PATH | sleep SECONDS | quit
@@ -29,6 +33,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import model_bridge  # noqa: E402
+import provider_stub  # noqa: E402
 
 WIDTH, HEIGHT = 360, 720
 DISK_SIZE = 4 * 1024 * 1024
@@ -133,7 +138,11 @@ def main():
                     help="file of commands to follow until 'quit' (see above)")
     ap.add_argument("--disk",
                     help="raw disk image for the Store (created if missing)")
+    ap.add_argument("--provider",
+                    help="external provider: 'stub', or the Unix socket a provider listens on")
     args = ap.parse_args()
+    if args.provider and not args.model:
+        ap.error("--provider needs --model: the provider link is the second console")
 
     tmp = tempfile.mkdtemp()
     sock = os.path.join(tmp, "qmp.sock")
@@ -162,9 +171,20 @@ def main():
     ]
     if args.model:
         cmd += [
-            "-device", "virtio-serial-device",
+            "-device", "virtio-serial-device,id=modelbus",
             "-chardev", f"socket,id=model,path={model_sock}",
-            "-device", "virtconsole,chardev=model",
+            "-device", "virtconsole,chardev=model,bus=modelbus.0",
+        ]
+    if args.provider:
+        provider_sock = args.provider
+        if args.provider == "stub":
+            provider_sock = os.path.join(tmp, "provider.sock")
+            provider_stub.listen(provider_sock)
+        # The second console; bus= keeps it off the model's device.
+        cmd += [
+            "-device", "virtio-serial-device,id=providerbus",
+            "-chardev", f"socket,id=provider,path={provider_sock}",
+            "-device", "virtconsole,chardev=provider,bus=providerbus.0",
         ]
     if args.disk:
         if not os.path.exists(args.disk):

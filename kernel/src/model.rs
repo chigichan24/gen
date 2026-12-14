@@ -104,13 +104,30 @@ impl HostLink {
         Rc::new(RefCell::new(HostLink { console, next_id: 1 }))
     }
 
-    pub fn request(&mut self, mut request: Value) -> Result<Value, String> {
+    pub fn request(&mut self, request: Value) -> Result<Value, String> {
+        self.request_within(request, None)
+    }
+
+    /// Like `request`, but give up after `ticks` timer ticks without a
+    /// reply (`timer::TICK_HZ` per second).
+    pub fn request_within(&mut self, mut request: Value, ticks: Option<u64>) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         request["id"] = json!(id);
         self.console.send_line(&request.to_string());
+        let deadline = ticks.map(|t| crate::timer::ticks() + t);
         loop {
-            let line = self.console.read_line();
+            let line = match self.console.try_line() {
+                Some(line) => line,
+                None if deadline.is_some_and(|d| crate::timer::ticks() >= d) => {
+                    return Err(String::from("no reply in time"));
+                }
+                None => {
+                    // SAFETY: sleeps until the next interrupt.
+                    unsafe { core::arch::asm!("wfi") };
+                    continue;
+                }
+            };
             let reply: Value = serde_json::from_str(&line).map_err(|e| alloc::format!("bad reply: {e}"))?;
             if reply["id"].as_u64() != Some(id) {
                 continue; // a late answer to an older request

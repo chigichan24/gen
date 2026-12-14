@@ -20,7 +20,7 @@ use crate::a2ui::Renderer;
 use crate::a2ui_process::{Catalog, Validation};
 use crate::appfunctions::{self, Document};
 use crate::console::Console;
-use crate::function::registry;
+use crate::function::{registry, Implementation};
 use crate::model::HostLink;
 
 /// The heap never frees, so stop and let the host reboot us before it fills.
@@ -105,6 +105,29 @@ fn run_op(op: &Value, renderer: &mut Renderer) -> Value {
         "appfunctions.execute" => {
             json!({ "response": appfunctions::execute(appfunctions::index(), registry(), &op["request"]) })
         }
+        // What gen registered from the external provider.
+        "provider.functions" => Value::Array(
+            registry()
+                .iter()
+                .filter_map(|f| match &f.implementation {
+                    Implementation::External { package } => Some(json!({
+                        "id": f.id,
+                        "package": package,
+                        "enabled": f.enabled,
+                        "params": f.params.iter().map(|p| json!({
+                            "name": p.name, "type": alloc::format!("{:?}", p.ty), "required": p.required,
+                        })).collect::<Vec<_>>(),
+                        "returns": alloc::format!("{:?}", f.returns),
+                    })),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        // Call a Function the way the Generator does, by id alone.
+        "function.call" => match registry().call(op["id"].as_str().unwrap_or(""), &op["args"].to_string()) {
+            Ok(result) => json!({ "result": serde_json::from_str::<Value>(&result).unwrap_or(Value::String(result)) }),
+            Err(e) => json!({ "error": alloc::format!("{e:?}") }),
+        },
         other => json!({ "error": String::from("unsupported op ") + other }),
     }
 }

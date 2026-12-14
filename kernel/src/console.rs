@@ -1,10 +1,10 @@
-//! virtio-console: a byte pipe to the host, used for the model backend.
+//! virtio-console: a byte pipe to the host, used for the model backend and
+//! for an external provider.
 //! Messages are lines of JSON.
 
 use alloc::alloc::{alloc_zeroed, Layout};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::arch::asm;
 
 use crate::virtio::{Buf, Device, Queue};
 
@@ -21,8 +21,15 @@ pub struct Console {
 }
 
 impl Console {
+    /// The first console: the host link (model backend, toolchain).
     pub fn init() -> Option<Console> {
-        let device = Device::find(DEVICE_CONSOLE)?;
+        Self::init_nth(0)
+    }
+
+    /// The `n`th console in QEMU command-line order. The second one, if
+    /// present, is the external provider link (docs/providers.md).
+    pub fn init_nth(n: usize) -> Option<Console> {
+        let device = Device::find_nth(DEVICE_CONSOLE, n)?;
         device.begin_init();
         let mut rx = device.queue(0, RX_COUNT);
         let tx = device.queue(1, 4);
@@ -57,16 +64,5 @@ impl Console {
         let end = self.pending.iter().position(|&b| b == b'\n')?;
         let line: Vec<u8> = self.pending.drain(..=end).collect();
         Some(String::from_utf8_lossy(&line[..line.len() - 1]).into_owned())
-    }
-
-    /// Wait for the next line, sleeping between timer ticks.
-    pub fn read_line(&mut self) -> String {
-        loop {
-            if let Some(line) = self.try_line() {
-                return line;
-            }
-            // SAFETY: sleeps until the next interrupt.
-            unsafe { asm!("wfi") };
-        }
     }
 }
