@@ -26,6 +26,8 @@ mod font;
 mod function;
 mod generator;
 mod gfx;
+mod guest;
+mod fdt;
 mod gic;
 mod gpu;
 mod heap;
@@ -44,6 +46,7 @@ mod stage2;
 mod store;
 mod timer;
 mod uart;
+mod vgic;
 mod virtio;
 mod vm;
 
@@ -203,6 +206,8 @@ extern "C" fn kmain(device_tree: usize) -> ! {
         hyp::init();
         println!("gen: hypervisor at EL2, guest RAM {:#x}..{:#x}", isolation::GUEST_RAM_START, isolation::GUEST_RAM_END);
         vm::self_test();
+        gic::enable(vm::TIMER_IRQ);
+        boot_guest();
     }
 
     device_functions::register_all(function::registry());
@@ -270,6 +275,34 @@ extern "C" fn kmain(device_tree: usize) -> ! {
         unsafe { asm!("wfi") };
     }
 }
+
+/// Boot the guest in the bundle QEMU loaded, if any, and let it run until
+/// it powers off (milestone 2 of docs/hypervisor.md: the guest runs to the
+/// end before gen continues).
+fn boot_guest() {
+    let bundle = match guest::find() {
+        Ok(Some(b)) => b,
+        Ok(None) => return,
+        Err(e) => {
+            println!("gen: {e}");
+            return;
+        }
+    };
+    println!("gen: booting the guest bundle: {}", bundle.cmdline);
+    let mut vm = match guest::boot(&bundle) {
+        Ok(vm) => vm,
+        Err(e) => {
+            println!("gen: cannot boot the guest: {e}");
+            return;
+        }
+    };
+    vm.echo = Some("guest: ");
+    let stop = vm.run(GUEST_BOOT_TICKS);
+    println!("gen: guest stopped: {stop:?}");
+}
+
+/// How long a guest may run at boot: 120 s of gen's ticks.
+const GUEST_BOOT_TICKS: u64 = 120 * timer::TICK_HZ;
 
 /// Run Cells that break the rules and check that each one is stopped the
 /// way docs/verification.md says. Kani proves the rules; this checks that

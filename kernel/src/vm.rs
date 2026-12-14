@@ -2,8 +2,9 @@
 //!
 //! gen is the guest's whole platform. The guest's RAM is the guest region
 //! (`stage2.rs`); every device it sees is emulated here, at EL1, by
-//! ordinary gen code: a PL011 UART for its console and PSCI for power. Any
-//! other access outside its RAM stops the guest. The guest never keeps the
+//! ordinary gen code: a PL011 UART for its console, a GICv2 distributor
+//! (`vgic.rs`), the virtual timer and PSCI for power. Any other access
+//! outside its RAM stops the guest. The guest never keeps the
 //! CPU: every physical interrupt (gen's timer tick included) exits to gen,
 //! and `run` returns when the guest's time budget is used up.
 
@@ -15,19 +16,17 @@ use core::arch::asm;
 
 use crate::hyp::{self, sys, Context, Exit};
 use crate::stage2::{self, GUEST_IPA_BASE};
+use crate::vgic::{self, Distributor};
 
 /// The guest's view of its devices, as on QEMU `virt`.
 pub const UART_IPA: u64 = 0x0900_0000;
+pub const UART_IRQ: u32 = 33; // SPI 1
+/// The virtual timer's interrupt (PPI 11), the guest's and gen's alike.
+pub const TIMER_IRQ: u32 = 27;
 const PAGE: u64 = 0x1000;
 
 /// The VMID the one guest runs with (gen itself is VMID 0).
 const VMID: u64 = 1;
-
-#[repr(C, align(4096))]
-struct Tables {
-    l1: [u64; 512],
-    l2: [u64; 512],
-}
 
 /// Why a guest stopped running.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +44,10 @@ pub enum Stop {
 
 pub struct Vm {
     ctx: Box<Context>,
-    _tables: Box<Tables>,
+    _tables: Box<stage2::Tables>,
+    /// The guest's interrupt controller: GICv2 hosts only, for now.
+    gic: Option<Distributor>,
+    uart_imsc: u64,
     stopped: Option<Stop>,
     line: Vec<u8>,
     /// Every console line the guest wrote, oldest first.
@@ -59,12 +61,14 @@ impl Vm {
     /// interrupts masked, with `x0` in x0 (Linux: the device tree's IPA).
     pub fn new(entry: u64, x0: u64) -> Vm {
         assert!(hyp::available());
-        let mut tables = Box::new(Tables { l1: [0; 512], l2: [0; 512] });
-        let l2_pa = &raw const tables.l2 as u64; // gen's memory is identity mapped
-        stage2::build(&mut tables.l1, &mut tables.l2, l2_pa);
+        let mut tables =
+            Box::new(stage2::Tables { l1: [0; 512], l2: [0; 512], l2_dev: [0; 512], l3_dev: [0; 512] });
+        let base = &raw const *tables as u64; // gen's memory is identity mapped
+        let v2 = crate::gic::version() == 2;
+        stage2::build(&mut tables, base, v2);
         // The walker reads the tables from memory, not from gen's cache.
-        clean_to_poc(&raw const *tables as u64, core::mem::size_of::<Tables>() as u64);
-        let vttbr = (&raw const tables.l1 as u64) | (VMID << 48);
+        clean_to_poc(base, core::mem::size_of::<stage2::Tables>() as u64);
+        let vttbr = base | (VMID << 48);
         hyp::flush(vttbr);
 
         let mut ctx = Box::new(Context::zeroed());
@@ -75,7 +79,16 @@ impl Vm {
         ctx.hcr = hyp::GUEST_HCR;
         ctx.vttbr = vttbr;
         ctx.cnthctl = hyp::GUEST_CNTHCTL;
-        Vm { ctx, _tables: tables, stopped: None, line: Vec::new(), console: Vec::new(), echo: None }
+        Vm {
+            ctx,
+            _tables: tables,
+            gic: if v2 { Some(Distributor::new()) } else { None },
+            uart_imsc: 0,
+            stopped: None,
+            line: Vec::new(),
+            console: Vec::new(),
+            echo: None,
+        }
     }
 
     /// Copy `bytes` into the guest's RAM at `ipa`.
@@ -91,6 +104,14 @@ impl Vm {
         unsafe { asm!("ic iallu", "dsb ish", "isb") };
     }
 
+    /// Make `[ipa, ipa + len)` safe to execute after gen wrote it.
+    pub fn sync_instructions(&mut self, ipa: u64, len: u64) {
+        let pa = stage2::translate(ipa, len).expect("outside guest RAM");
+        clean_to_poc(pa, len);
+        // SAFETY: cache maintenance only.
+        unsafe { asm!("ic iallu", "dsb ish", "isb") };
+    }
+
     /// Run the guest for at most `ticks` of gen's timer. Returns why it
     /// stopped; `Stop::OutOfTime` means it may run again.
     pub fn run(&mut self, ticks: u64) -> Stop {
@@ -102,6 +123,7 @@ impl Vm {
             if crate::timer::ticks() - start >= ticks {
                 return Stop::OutOfTime;
             }
+            self.raise_interrupts();
             let exit = hyp::run(&mut self.ctx);
             // A physical interrupt is still pending here, and gen takes it
             // now that it runs with interrupts unmasked again.
@@ -117,6 +139,44 @@ impl Vm {
                 }
                 return stop;
             }
+        }
+    }
+
+    /// Raise in the guest the interrupts its devices assert: the virtual
+    /// timer once it has expired, and the UART while it signals.
+    fn raise_interrupts(&mut self) {
+        let ctl = self.ctx.sys[sys::CNTV_CTL];
+        let uart = self.uart_mis() != 0;
+        let Some(gic) = self.gic.as_mut() else { return };
+        if ctl & 0b11 == 0b01 && self.ctx.sys[sys::CNTV_CVAL] <= counter() {
+            // Masked until the guest programs it again, so it fires once,
+            // as the hardware would deliver one level interrupt.
+            self.ctx.sys[sys::CNTV_CTL] |= 0b10;
+            gic.raise(TIMER_IRQ);
+        }
+        if uart {
+            gic.raise(UART_IRQ);
+        }
+    }
+
+    /// The guest executed WFI: sleep until something it waits for can
+    /// happen, which is an interrupt of gen's or its own timer expiring.
+    fn wait(&mut self) {
+        self.raise_interrupts();
+        if self.gic.as_ref().is_some_and(|g| g.any_pending()) {
+            return;
+        }
+        let ctl = self.ctx.sys[sys::CNTV_CTL];
+        let armed = ctl & 0b11 == 0b01 && self.gic.as_ref().is_some_and(|g| g.wants(TIMER_IRQ));
+        // SAFETY: gen's own virtual timer, which it uses only here; the
+        // hypervisor saves it as part of gen's state around a guest.
+        unsafe {
+            if armed {
+                asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+                     in(reg) self.ctx.sys[sys::CNTV_CVAL], in(reg) 1u64);
+            }
+            asm!("wfi");
+            asm!("msr cntv_ctl_el0, xzr", "isb");
         }
     }
 
@@ -140,8 +200,7 @@ impl Vm {
                 // interrupt.
                 self.ctx.pc += 4;
                 if esr & 1 == 0 {
-                    // SAFETY: sleeps until the next interrupt.
-                    unsafe { asm!("wfi") };
+                    self.wait();
                 }
                 None
             }
@@ -172,7 +231,9 @@ impl Vm {
         let ipa = ((self.ctx.hpfar >> 4) << 12) | (self.ctx.far & 0xfff);
         let isv = esr & (1 << 24) != 0;
         let write = esr & (1 << 6) != 0;
-        if !(UART_IPA..UART_IPA + PAGE).contains(&ipa) {
+        let uart = (UART_IPA..UART_IPA + PAGE).contains(&ipa);
+        let gicd = self.gic.is_some() && (vgic::GICD_IPA..vgic::GICD_IPA + vgic::GICD_SIZE).contains(&ipa);
+        if !uart && !gicd {
             return Some(Stop::Fault(format!(
                 "{} {ipa:#x}, which is neither its RAM nor a device, at {:#x}",
                 if write { "wrote" } else { "read" },
@@ -186,10 +247,18 @@ impl Vm {
         let rt = (esr >> 16) & 0x1f;
         if write {
             let value = self.reg(rt) & mask(size);
-            self.uart_write(ipa - UART_IPA, value);
+            if uart {
+                self.uart_write(ipa - UART_IPA, value);
+            } else {
+                self.gic.as_mut().unwrap().write(ipa - vgic::GICD_IPA, size, value);
+            }
         } else {
-            let value = self.uart_read(ipa - UART_IPA) & mask(size);
-            self.set_reg(rt, value);
+            let value = if uart {
+                self.uart_read(ipa - UART_IPA)
+            } else {
+                self.gic.as_ref().unwrap().read(ipa - vgic::GICD_IPA, size)
+            };
+            self.set_reg(rt, value & mask(size));
         }
         self.ctx.pc += 4;
         None
@@ -221,9 +290,20 @@ impl Vm {
         stop
     }
 
+    /// The UART's raw interrupt status: its transmit FIFO is always empty,
+    /// so the transmit interrupt (TXRIS) is always asserted.
+    const UART_RIS: u64 = 1 << 5;
+
+    fn uart_mis(&self) -> u64 {
+        Self::UART_RIS & self.uart_imsc
+    }
+
     fn uart_read(&self, offset: u64) -> u64 {
         match offset {
             0x018 => 0x90, // FR: transmit FIFO empty, receive FIFO empty
+            0x038 => self.uart_imsc,
+            0x03c => Self::UART_RIS,
+            0x040 => self.uart_mis(),
             // Peripheral and PrimeCell ids of a PL011, which Linux checks.
             0xfe0 => 0x11,
             0xfe4 => 0x10,
@@ -238,8 +318,11 @@ impl Vm {
     }
 
     fn uart_write(&mut self, offset: u64, value: u64) {
+        if offset == 0x038 {
+            self.uart_imsc = value & 0x7ff;
+        }
         if offset != 0 {
-            return; // control registers: nothing to configure
+            return; // other control registers: nothing to configure
         }
         match value as u8 {
             b'\n' => self.flush_line(),
@@ -263,6 +346,22 @@ impl Vm {
         }
         self.console.push(line);
     }
+}
+
+/// The virtual counter, which a guest sees too (CNTVOFF_EL2 is 0).
+fn counter() -> u64 {
+    let v: u64;
+    // SAFETY: reading the counter has no side effects.
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) v) };
+    v
+}
+
+/// gen's own virtual timer fired while it waited for a guest's (`wait`).
+/// It is turned off again there; masking it here stops it firing again
+/// before that.
+pub fn on_timer_irq() {
+    // SAFETY: gen's own virtual timer; see `Vm::wait`.
+    unsafe { asm!("msr cntv_ctl_el0, {}", "isb", in(reg) 0b10u64) };
 }
 
 fn mask(size: u64) -> u64 {
@@ -338,10 +437,11 @@ guest_escape_start:
 .balign 4
 guest_escape_end:
 
-// Reads gen's interrupt controller. gen does not give it one.
+// Reads the GIC's hypervisor control interface, where gen keeps the
+// guest's list registers. Only gen may touch it.
 .global guest_gic_start, guest_gic_end
 guest_gic_start:
-    movz    x1, #0x0800, lsl #16
+    movz    x1, #0x0803, lsl #16
     ldr     w0, [x1]
     b       .
 .balign 4
@@ -372,7 +472,7 @@ pub fn self_test() {
     );
     let gic = run_test("gic", guest_bytes!(guest_gic_start, guest_gic_end));
     assert!(
-        matches!(&gic.0, Stop::Fault(why) if why.starts_with("read 0x8000000,")),
+        matches!(&gic.0, Stop::Fault(why) if why.starts_with("read 0x8030000,")),
         "hypervisor self-test: gic: {:?}",
         gic.0
     );

@@ -31,6 +31,59 @@ there is no hypervisor and nothing here runs.
   budget.
 - **`stage2.rs`** builds the guest's stage-2 tables. It is pure code with
   Kani harnesses, like `isolation.rs`.
+- **`guest.rs`** boots a Linux guest from a guest bundle, writing a device
+  tree (`fdt.rs`) that describes exactly the machine `vm.rs` emulates.
+
+## The guest's machine
+
+| Device | Guest address | How |
+| --- | --- | --- |
+| RAM, 256 MiB | `0x4000_0000` | stage 2 onto guest RAM |
+| CPU | one, PSCI 1.0 over HVC | `vm.rs` answers PSCI; `SYSTEM_OFF` and `CPU_OFF` stop the guest |
+| Timer | the virtual timer, PPI 11 (INTID 27) | the guest programs it directly; gen raises its interrupt once it expires, and waits for it when the guest idles (WFI) |
+| GIC distributor | `0x0800_0000` | emulated in `vgic.rs` from trapped accesses |
+| GIC CPU interface | `0x0801_0000` | the hardware's virtual CPU interface (GICV), mapped by stage 2; gen injects through the list registers (GICH) |
+| UART (PL011) | `0x0900_0000`, SPI 1 | emulated; each line goes to gen's console as `guest: ...` |
+
+The distributor and CPU interface are GICv2, so a Linux guest needs a GICv2
+host for now (QEMU `--gic 2`, the default). The GICv3 path (ICH system
+registers switched at EL2) comes with the Android guest, which targets
+phones with a GICv3. The tiny self-test guests run on either.
+
+## Guest bundles
+
+A guest is one file: an arm64 Linux `Image`, an optional initrd and a
+command line, with a small header (format in `kernel/src/guest.rs`). QEMU
+loads it into guest RAM (`tools/qemu.py --guest FILE`); gen checks the
+header, lays the kernel, initrd and device tree out as Linux's arm64 boot
+protocol asks, and starts it. Bundles are built in
+[gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions)
+(`guest/build.sh`), which also checks one boots under gen
+(`tests/guest_boot.py`):
+
+```sh
+# in gen-AppFunctions (Ubuntu 24.04; see guest/build.sh for packages)
+guest/build.sh
+tests/guest_boot.py --gen ../gen --bundle guest/out/guest.bundle
+
+# or by hand, in gen
+tools/qemu.py --guest ../gen-AppFunctions/guest/out/guest.bundle --seconds 30
+```
+
+```
+gen: booting the guest bundle: console=ttyAMA0 earlycon=pl011,0x9000000
+guest: [    0.000000] Booting Linux on physical CPU 0x0000000000 [0x410fd083]
+guest: [    0.000000] Machine model: gen guest
+...
+guest: gen-guest: kernel 6.8.12 on aarch64, 1 CPU
+guest: gen-guest: uptime after sleep 1: 1.51 s
+guest: [    1.680621] reboot: Power down
+gen: guest stopped: PowerOff
+```
+
+For now gen runs the guest to the end at boot, before its own shell. From
+M3 the guest runs alongside gen: while gen waits for the provider link, and
+when it is idle.
 
 gen enters at EL2 when the hardware does (most phones; QEMU with
 `virtualization=on`). `hyp_boot` installs the EL2 vectors, turns on an
@@ -53,11 +106,12 @@ gen.
 
 | Claim | How |
 | --- | --- |
-| A guest reaches only guest RAM, whatever address it uses: never gen's kernel, a Cell's window, or a device | Kani: `stage2::proofs::guest_reaches_only_its_ram` |
-| All of guest RAM is mapped, nothing else | Kani: `guest_ram_is_exactly_mapped` |
+| A guest reaches only guest RAM, whatever address it uses, and with GICv2 the two pages of the virtual CPU interface as non-executable device memory: never gen's kernel, a Cell's window, or another device | Kani: `stage2::proofs::guest_reaches_only_its_ram` |
+| All of guest RAM is mapped, and outside it only those two pages | Kani: `guest_ram_is_exactly_mapped` |
 | `stage2::translate`, which gen uses to read what a guest hands it, accepts exactly ranges inside guest RAM and agrees with the MMU | Kani: `translate_matches_walk` |
 | gen never executes guest RAM, and Cells cannot touch it | Kani: `isolation::proofs::guest_ram_is_kernel_data`, `cell_reaches_only_the_user_window` |
-| The hardware, as configured, does this: a guest runs and powers off through PSCI; reading past its RAM or touching gen's interrupt controller stops it; a guest that never stops is preempted | Boot self-test `vm::self_test`, which panics on any surprise. `tools/conformance.py` boots at EL2, so every CI run checks it |
+| The hardware, as configured, does this: a guest runs and powers off through PSCI; reading past its RAM or touching gen's interrupt controller stops it; reading the GIC's hypervisor control interface stops it; a guest that never stops is preempted | Boot self-test `vm::self_test`, which panics on any surprise. `tools/conformance.py` boots at EL2, and `tools/boot_check.py` at EL2 with GICv2 and GICv3 |
+| A real Linux kernel boots on the machine gen describes, takes timer interrupts, sleeps for the right time and powers off | `tests/guest_boot.py` in gen-AppFunctions |
 
 The EL2 assembly itself is not proved. It is kept small and data-free for
 that reason: it copies registers and nothing else.
@@ -67,8 +121,8 @@ that reason: it copies registers and nothing else.
 | | Goal | Status |
 | --- | --- | --- |
 | M1 | EL2 entry, world switch, stage 2, tiny guests | **Done** |
-| M2 | A minimal Linux guest boots to a shell: virtual GICv3, virtual timer, emulated PL011, device tree generated by gen | Next |
-| M3 | The provider link becomes a virtio-console between gen and the guest; `gen-provider/1` answered from inside the guest | |
+| M2 | A minimal Linux guest boots: virtual GIC, virtual timer, emulated PL011, device tree generated by gen | **Done** (GICv2) |
+| M3 | Next. The provider link becomes a virtio-console between gen and the guest; `gen-provider/1` answered from inside the guest | |
 | M4 | An Android guest (Microdroid/Cuttlefish-like, virtio devices only) with the bridge service of stage 2 inside it | |
 
 The guest images and their build live in

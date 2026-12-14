@@ -11,6 +11,8 @@ Examples:
   tools/qemu.py --model manual --control tmp/ctl  # you are the model; drive
                                                   # QEMU by appending to tmp/ctl
   tools/qemu.py --gic 3                          # with a GICv3, like a phone SoC
+  tools/qemu.py --guest guest.bundle --seconds 30 # boot a guest under gen's
+                                                  # hypervisor (docs/hypervisor.md)
   tools/qemu.py --model fake --provider stub      # with the stub external
                                                   # provider (docs/providers.md)
   tools/qemu.py --model fake --provider /tmp/p.sock  # with a provider that
@@ -143,9 +145,13 @@ def main():
                     help="interrupt controller version (QEMU virt gic-version)")
     ap.add_argument("--el2", action="store_true",
                     help="start the kernel at EL2, as a phone's bootloader does on pKVM devices")
+    ap.add_argument("--guest",
+                    help="a guest bundle for gen's hypervisor (implies --el2; built in gen-AppFunctions)")
     ap.add_argument("--provider",
                     help="external provider: 'stub', or the Unix socket a provider listens on")
     args = ap.parse_args()
+    if args.guest:
+        args.el2 = True
     if args.provider and not args.model:
         ap.error("--provider needs --model: the provider link is the second console")
 
@@ -173,6 +179,9 @@ def main():
         "-global", "virtio-mmio.force-legacy=false",
         "-device", f"virtio-gpu-device,xres={WIDTH},yres={HEIGHT}",
         "-device", "virtio-tablet-device",
+        # gen looks for a guest bundle 192 MiB into guest RAM
+        # (kernel/src/guest.rs: BUNDLE_IPA, at physical 0x5400_0000).
+        *(["-device", f"loader,file={args.guest},addr=0x54000000,force-raw=on"] if args.guest else []),
         "-qmp", f"unix:{sock},server=on,wait=off",
         "-kernel", args.kernel,
     ]

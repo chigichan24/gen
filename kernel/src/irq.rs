@@ -12,6 +12,7 @@ pub fn handle() {
         }
         match id {
             timer::IRQ => timer::on_tick(),
+            crate::vm::TIMER_IRQ => crate::vm::on_timer_irq(),
             other => crate::println!("gen: unexpected interrupt {other}"),
         }
         gic::end_of_interrupt(id);
