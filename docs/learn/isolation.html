@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4. Keeping generated code in a box — Learn gen</title>
+<meta name="description" content="How gen fences in code a model just wrote: privilege levels, one memory window, three system calls, and permissions only the user can give.">
+<link rel="stylesheet" href="../demo/style.css">
+</head>
+<body class="learn">
+<header class="topbar"><div class="wrap">
+  <a class="home" href="../">gen</a>
+  <nav>
+    <a href="./">Learn</a>
+    <a href="idea.html">1 The idea</a>
+    <a href="a2ui.html">2 Screens</a>
+    <a href="appfunctions.html">3 Capabilities</a>
+    <a href="isolation.html" class="on">4 Isolation</a>
+    <a href="proofs.html">5 Proofs</a>
+  </nav>
+</div></header>
+
+<main class="wrap prose">
+<div class="chapter-head">
+  <h1>4. Keeping generated code in a box</h1>
+  <p class="lede">A Cell is machine code a model wrote a moment ago. gen does not have to
+    trust it, because the hardware decides what it can touch, and the user decides what it
+    may use.</p>
+</div>
+
+<section>
+  <h2>Three walls</h2>
+  <p>gen runs Cells as native code, not in an interpreter, so the safety has to come from
+    the CPU and the kernel. There are three walls, each enforced by the hardware or by a
+    check every call goes through.</p>
+
+  <h3>1. A lower privilege level</h3>
+  <p>A Cell runs at EL0, the unprivileged level. Instructions that change how the machine
+    is configured simply fault there. When a Cell breaks a rule, the CPU stops it and jumps
+    into the kernel with an <em>exception class</em> saying why, and the kernel reports that
+    back to the Generator as a fault.</p>
+
+  <h3>2. One window of memory</h3>
+  <p>Every address a program uses is translated by the CPU's memory management unit (MMU),
+    through <em>page tables</em> the kernel writes. Each entry says where an address leads and
+    who may read, write or execute it. gen's tables give a Cell exactly one 2 MiB window, and
+    nothing else:</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 190" role="img" aria-label="Physical memory: devices and kernel RAM are off limits to Cells; only the 2 MiB user window is reachable">
+      <text x="10" y="20" class="small">What exists (simplified, QEMU virt)</text>
+      <rect class="bad" x="10" y="32" width="170" height="52" rx="5"/><text x="95" y="54" text-anchor="middle">Devices (MMIO)</text><text x="95" y="72" text-anchor="middle" class="small">screen, disk, timer…</text>
+      <rect class="bad" x="184" y="32" width="300" height="52" rx="5"/><text x="334" y="54" text-anchor="middle">Kernel code and data</text><text x="334" y="72" text-anchor="middle" class="mono">0x40000000…</text>
+      <rect class="good" x="488" y="32" width="110" height="52" rx="5"/><text x="543" y="54" text-anchor="middle" class="head">user window</text><text x="543" y="72" text-anchor="middle" class="small">2 MiB</text>
+      <rect class="bad" x="602" y="32" width="248" height="52" rx="5"/><text x="726" y="54" text-anchor="middle">Rest of RAM, guest VM RAM</text><text x="726" y="72" text-anchor="middle" class="mono">0x48000000…</text>
+      <path class="line" d="M488,92 L240,118 M598,92 L850,118" />
+      <text x="10" y="112" class="small">Inside the window</text>
+      <rect class="gen" x="240" y="122" width="300" height="46" rx="4"/><text x="390" y="142" text-anchor="middle" class="head">code</text><text x="390" y="158" text-anchor="middle" class="mono">0x47e00000 · 1 MiB</text>
+      <rect class="gen" x="542" y="122" width="38" height="46" rx="4"/><text x="561" y="150" text-anchor="middle" class="small">args</text>
+      <rect class="gen" x="582" y="122" width="44" height="46" rx="4"/><text x="604" y="150" text-anchor="middle" class="small">result</text>
+      <rect class="gen" x="628" y="122" width="222" height="46" rx="4"/><text x="739" y="142" text-anchor="middle" class="head">stack ↓</text><text x="739" y="158" text-anchor="middle" class="mono">to 0x48000000</text>
+      <text x="10" y="184" class="small">Red: a Cell touching it is stopped by the CPU (data abort). Green: the only memory a Cell can read, write or execute.</text>
+    </svg>
+  </figure>
+  <p>The demo's <em>snoop</em> Cell tries to read the kernel at <code>0x40080000</code>; the
+    MMU refuses, and the CPU reports a data abort (class <code>0x24</code>). You can run it on
+    the <a href="../#how">home page</a>.</p>
+
+  <h3>3. Three system calls</h3>
+  <p>A Cell cannot open a file or draw on the screen. It can ask the kernel for three things,
+    with the <code>svc</code> instruction: <code>exit</code> with a result, <code>log</code> a
+    line, and <code>call</code> another Function by id. <code>call</code> works only for
+    Functions listed in the Cell's <em>grants</em>, and the kernel checks every buffer a Cell
+    hands it lies entirely inside the window before copying anything.</p>
+</section>
+
+<section>
+  <h2>Small leaks, closed</h2>
+  <p>Walls are not enough if something left behind is still readable, or if a Cell can just
+    keep the CPU. gen closes three such gaps:</p>
+  <table>
+    <thead><tr><th>Gap</th><th>What gen does</th></tr></thead>
+    <tbody>
+      <tr><td>A Cell loops forever</td><td>The timer interrupts it; after 2 seconds of CPU it is stopped and the Generator hears "ran too long", like any fault.</td></tr>
+      <tr><td>Registers the kernel left behind</td><td>Floating-point and SIMD registers are switched off at EL0, so a Cell touching them traps instead of reading the kernel's values.</td></tr>
+      <tr><td>What the previous Cell left in the window</td><td>Every Cell starts with a clean window: the kernel zeroes all 2 MiB before placing the new code and arguments. Before this, a test Cell found 262,137 words left by the one before it; now it finds none.</td></tr>
+    </tbody>
+  </table>
+  <p>The clean window comes from GrapheneOS, a hardened Android whose memory allocator
+    zeroes memory when it is freed, so data does not outlive its owner.</p>
+  <p><strong>Checked at every boot.</strong> The rules are proved (chapter 5), and the kernel
+    also checks that the real CPU, as configured, enforces them: at boot it runs Cells that
+    break each rule (<em>snoop</em>, <em>fpu</em>, <em>spin</em>, and <em>stash</em> followed
+    by <em>scan</em>) and refuses to start unless each is stopped the documented way.</p>
+</section>
+
+<section>
+  <h2>Permissions you hold</h2>
+  <p>Walls answer "what <em>can</em> this code reach". There is a second question: "what
+    <em>may</em> it use". A Cell's grants are only its own wish list, written by the model.
+    Once gen can call real apps (chapter 3), the model alone should not decide that your
+    notes app gets used. So every Function call, from the Generator, from a Cell, or from
+    an outside AppFunctions caller, passes two checks:</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 170" role="img" aria-label="A call passes the Cell's grants and then the user's permission for the package before it runs">
+      <defs><marker id="c1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#6b6b6b"/></marker></defs>
+      <rect class="box" x="10" y="40" width="150" height="56" rx="6"/><text x="85" y="64" text-anchor="middle" class="head">A call</text><text x="85" y="82" text-anchor="middle" class="small">by id, from anyone</text>
+      <rect class="gen" x="210" y="40" width="190" height="56" rx="6"/><text x="305" y="64" text-anchor="middle" class="head">Grants</text><text x="305" y="82" text-anchor="middle" class="small">may this Cell ask for it?</text>
+      <rect class="gen" x="450" y="40" width="200" height="56" rx="6"/><text x="550" y="64" text-anchor="middle" class="head">Your permission</text><text x="550" y="82" text-anchor="middle" class="small">per package, held by you</text>
+      <rect class="good" x="700" y="40" width="150" height="56" rx="6"/><text x="775" y="73" text-anchor="middle" class="head">Runs</text>
+      <path class="line" d="M160,68 H206" marker-end="url(#c1)"/>
+      <path class="line" d="M400,68 H446" marker-end="url(#c1)"/>
+      <path class="line" d="M650,68 H696" marker-end="url(#c1)"/>
+      <path class="line" d="M305,96 V128" marker-end="url(#c1)"/><text x="305" y="146" text-anchor="middle" class="mono">ERR_DENIED</text>
+      <path class="line" d="M550,96 V128" marker-end="url(#c1)"/><text x="550" y="146" text-anchor="middle" class="mono">DENIED, or ask you</text>
+      <text x="430" y="20" text-anchor="middle" class="small">both must say yes; a grant never exceeds your permission</text>
+    </svg>
+  </figure>
+  <div class="two">
+    <div>
+      <ul>
+        <li><strong>Defaults.</strong> gen's own packages run unless you revoke them. An app's
+          package runs only after you say yes.</li>
+        <li><strong>Asking.</strong> The first time an app is needed, gen shows a prompt:
+          <em>Allow</em>, <em>Only this time</em>, or <em>Don't allow</em>. "Only this time"
+          ends when the request is answered.</li>
+        <li><strong>Only you grant.</strong> Anyone, the model included, may revoke a
+          permission; nobody but you can give one. A revocation takes effect on the very next
+          call, and survives a reboot.</li>
+        <li><strong>Say "denied".</strong> GrapheneOS shows a blocked network as "no network"
+          so old apps do not crash. gen's callers are written for gen, so they get an honest
+          <code>DENIED</code> and can tell you why.</li>
+      </ul>
+    </div>
+    <figure class="shots" style="margin:0"><figure style="flex-basis:220px">
+      <img src="../images/permission-prompt.png" alt="gen's permission prompt: Allow this app? com.example.notes wants createNote, with Allow, Only this time and Don't allow buttons (shown in Japanese)" loading="lazy">
+      <figcaption>The prompt, drawn by gen itself, never by the model.</figcaption>
+    </figure></figure>
+  </div>
+</section>
+
+<section>
+  <h2>A prompt the model cannot fake</h2>
+  <p>A permission is only as good as the tap that grants it. In gen the model draws nearly
+    every screen, so it could draw a fake "Allow" button and then claim you tapped it. The
+    defence is the one from chapter 2: surfaces whose id starts with <code>gen.</code> belong
+    to the OS. The Generator rejects any model message that mentions one, even inside a list
+    or a delete, and a permission answer (or a contract acceptance, chapter 5) counts only
+    when it comes from a tap on gen's own surface, on one of its buttons, about the package it
+    asked about. These system screens are never saved, so nothing they wait for can come back
+    after a reboot.</p>
+</section>
+
+<nav class="pager">
+  <a href="appfunctions.html"><span>Previous</span>← 3. Capabilities: AppFunctions</a>
+  <a href="proofs.html"><span>Next</span>5. Proofs: Kani, Lean and contracts →</a>
+</nav>
+</main>
+
+<footer class="wrap">
+  <p>More in the repository: <a href="https://github.com/chigichan24/gen/blob/main/docs/verification.md">verification</a> (section 1),
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/prior-art.md#grapheneos">prior art: GrapheneOS</a>.</p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Learn how gen works</title>
+<meta name="description" content="A guided tour of gen, an operating system that generates what you need: the idea, A2UI screens, Android AppFunctions, isolation and permissions, and the proofs behind them.">
+<link rel="stylesheet" href="../demo/style.css">
+</head>
+<body class="learn">
+<header class="topbar"><div class="wrap">
+  <a class="home" href="../">gen</a>
+  <nav>
+    <a href="./" class="on">Learn</a>
+    <a href="idea.html">1 The idea</a>
+    <a href="a2ui.html">2 Screens</a>
+    <a href="appfunctions.html">3 Capabilities</a>
+    <a href="isolation.html">4 Isolation</a>
+    <a href="proofs.html">5 Proofs</a>
+  </nav>
+</div></header>
+
+<main class="wrap prose">
+<div class="chapter-head">
+  <h1>Learn how gen works</h1>
+  <p class="lede">A guided tour for readers who know some computer science but have never
+    written an operating system or an Android app. Each chapter explains the classic idea
+    first, then what gen does with it.</p>
+</div>
+
+<section>
+  <p>gen is an experimental mobile operating system. It ships with almost nothing: no
+    apps, no app store. When you ask for something, a language model generates the screen
+    and the code that moment needs. That raises three questions, and the chapters answer
+    them in order:</p>
+  <ul>
+    <li><strong>How can a system start empty and still be useful?</strong> By treating a
+      missing capability the way a classic kernel treats a missing page of memory.</li>
+    <li><strong>How do generated screens and capabilities fit with the rest of the world?</strong>
+      Through two existing standards: A2UI for screens and Android AppFunctions for
+      capabilities. That also lets gen call the real apps you already use.</li>
+    <li><strong>Why would anyone run code a model wrote a second ago?</strong> Because the
+      hardware fences it in, the user holds the permissions, and for some code there is a
+      machine-checked proof that it does what was asked.</li>
+  </ul>
+
+  <ol class="chapters">
+    <li><a href="idea.html"><h3>1. An OS that starts empty</h3></a>
+      <p>What a kernel does, and gen's twist: the <em>function fault</em>. Cells, the
+        Generator and the Store.</p></li>
+    <li><a href="a2ui.html"><h3>2. Screens as data: A2UI</h3></a>
+      <p>Why gen never lets generated code draw pixels, and how a JSON description becomes
+        a screen you can tap.</p></li>
+    <li><a href="appfunctions.html"><h3>3. Capabilities: AppFunctions</h3></a>
+      <p>What AppFunctions are on Android, how gen uses the same shape for everything it
+        can do, and how it reaches real apps inside an Android virtual machine.</p></li>
+    <li><a href="isolation.html"><h3>4. Keeping generated code in a box</h3></a>
+      <p>Privilege levels, page tables and system calls, then the permissions the user
+        holds and the screens only gen can draw.</p></li>
+    <li><a href="proofs.html"><h3>5. Proofs: Kani, Lean and contracts</h3></a>
+      <p>Proving the isolation rules for every input, making a model hand in a Lean proof
+        with its code, and letting you confirm what "correct" means in one tap.</p></li>
+  </ol>
+
+  <p>You can read the chapters in any order, but each one uses words from the ones
+    before it. If you would rather poke at things first, the <a href="../#demo">live demo</a>
+    runs the kernel's own code in your browser.</p>
+
+  <div class="aside">
+    <h4>A note on accuracy</h4>
+    <p>These pages summarize the design documents in the repository
+      (<a href="https://github.com/chigichan24/gen/tree/main/docs"><code>docs/</code></a>),
+      which have the full details, the exact commands and what is still open. Where a page
+      says something is proved or checked, the repository has the proof or the test.</p>
+  </div>
+</section>
+
+<nav class="pager">
+  <a href="../"><span>Back</span>Home and demo</a>
+  <a href="idea.html"><span>Start</span>1. An OS that starts empty →</a>
+</nav>
+</main>
+
+<footer class="wrap">
+  <p>gen is open source under the Apache License 2.0. These pages are built from
+    <a href="https://github.com/chigichan24/gen/tree/main/site"><code>site/</code></a>.</p>
+</footer>
+</body>
+</html>

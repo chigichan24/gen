@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1. An OS that starts empty — Learn gen</title>
+<meta name="description" content="What a kernel does, and gen's twist: a missing capability faults like a missing page, and a model fills it in.">
+<link rel="stylesheet" href="../demo/style.css">
+</head>
+<body class="learn">
+<header class="topbar"><div class="wrap">
+  <a class="home" href="../">gen</a>
+  <nav>
+    <a href="./">Learn</a>
+    <a href="idea.html" class="on">1 The idea</a>
+    <a href="a2ui.html">2 Screens</a>
+    <a href="appfunctions.html">3 Capabilities</a>
+    <a href="isolation.html">4 Isolation</a>
+    <a href="proofs.html">5 Proofs</a>
+  </nav>
+</div></header>
+
+<main class="wrap prose">
+<div class="chapter-head">
+  <h1>1. An OS that starts empty</h1>
+  <p class="lede">A phone usually arrives full of apps someone else chose. gen arrives with
+    almost nothing and builds what you ask for, at the moment you ask.</p>
+</div>
+
+<section>
+  <h2>What an operating system kernel does</h2>
+  <p>A kernel is the one program on a device that is allowed to touch everything: the
+    memory, the screen, the storage. Every other program runs with fewer rights. Three
+    ideas from any OS course are all you need for the rest of this tour:</p>
+  <ul>
+    <li><strong>Privilege levels.</strong> The CPU itself knows whether it is running the
+      kernel or an ordinary program, and refuses some instructions and some memory to the
+      latter. On Arm CPUs, like the ones in phones, the levels are called EL0 (programs),
+      EL1 (the kernel) and EL2 (a hypervisor, which runs whole virtual machines).</li>
+    <li><strong>System calls.</strong> An ordinary program cannot open a file by itself. It
+      asks the kernel with a special instruction (<code>svc</code> on Arm), and the kernel
+      decides whether to do it. The set of system calls is everything a program can ask for.</li>
+    <li><strong>Page faults.</strong> Memory is handed out in pages. When a program touches
+      a page that is not there yet, the CPU stops it and jumps into the kernel, which loads
+      the page and lets the program continue as if nothing had happened. A missing thing
+      becomes a present thing on demand.</li>
+  </ul>
+  <p>gen borrows that last trick and applies it to <em>capabilities</em> instead of memory.</p>
+</section>
+
+<section>
+  <h2>Ship little, grow on demand</h2>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 280" role="img" aria-label="A typical phone ships many apps above its system; gen ships a small core and generates capabilities when asked">
+      <text x="20" y="22" class="head">A typical phone</text>
+      <g>
+        <rect class="box" x="20" y="36" width="70" height="38" rx="5"/><text x="55" y="60" text-anchor="middle">Mail</text>
+        <rect class="box" x="96" y="36" width="70" height="38" rx="5"/><text x="131" y="60" text-anchor="middle">Maps</text>
+        <rect class="box" x="172" y="36" width="70" height="38" rx="5"/><text x="207" y="60" text-anchor="middle">Camera</text>
+        <rect class="box" x="248" y="36" width="70" height="38" rx="5"/><text x="283" y="60" text-anchor="middle">Store</text>
+        <rect class="box" x="324" y="36" width="70" height="38" rx="5"/><text x="359" y="60" text-anchor="middle">…80 more</text>
+      </g>
+      <rect class="box" x="20" y="84" width="374" height="40" rx="5"/><text x="207" y="109" text-anchor="middle">Frameworks and system services</text>
+      <rect class="dark" x="20" y="134" width="374" height="40" rx="5"/><text class="on-dark" x="207" y="159" text-anchor="middle">Kernel</text>
+      <text x="20" y="200" class="small">Everything is installed in advance, whether you need it or not.</text>
+
+      <text x="466" y="22" class="head">gen</text>
+      <rect x="466" y="36" width="374" height="88" rx="5" fill="none" stroke="#b9b9b4" stroke-dasharray="5 4"/>
+      <text x="653" y="54" text-anchor="middle" class="small">empty until you ask</text>
+      <rect class="warm" x="480" y="64" width="96" height="30" rx="5"/><text x="528" y="84" text-anchor="middle" class="mono">dice#roll</text>
+      <rect class="warm" x="584" y="64" width="110" height="30" rx="5"/><text x="639" y="84" text-anchor="middle" class="mono">money#split</text>
+      <rect class="warm" x="702" y="64" width="124" height="30" rx="5"/><text x="764" y="84" text-anchor="middle">a screen (A2UI)</text>
+      <text x="653" y="114" text-anchor="middle" class="small">generated when first needed, kept while useful, evicted when not</text>
+      <rect class="gen" x="466" y="134" width="374" height="40" rx="5"/><text x="653" y="159" text-anchor="middle">Renderer · Function registry · Generator · Store</text>
+      <rect class="dark" x="466" y="184" width="374" height="40" rx="5"/><text class="on-dark" x="653" y="209" text-anchor="middle">Kernel (Rust, AArch64)</text>
+      <text x="466" y="250" class="small">The core is all that ships. A model fills in the rest.</text>
+    </svg>
+    <figcaption>gen's thesis: if everything beyond a small core is built only when needed, the
+      system stays minimal by construction, and over time it holds what its user needed.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>Seven words</h2>
+  <p>gen has no apps and no windows. It has seven concepts, each mapping to something a
+    classic OS already has:</p>
+  <table>
+    <thead><tr><th>gen</th><th>What it is</th><th>Classic analogue</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Intent</strong></td><td>What you want right now: typed text, or a tap on a button</td><td>An interrupt or event</td></tr>
+      <tr><td><strong>Surface</strong></td><td>The only unit of display, described in A2UI (chapter 2)</td><td>A window</td></tr>
+      <tr><td><strong>Function</strong></td><td>The only unit of capability, shaped like an Android AppFunction (chapter 3), with an id such as <code>clock#now</code></td><td>A system call</td></tr>
+      <tr><td><strong>Catalog</strong></td><td>What a generator may use: the allowed components and Functions</td><td>The system-call table</td></tr>
+      <tr><td><strong>Cell</strong></td><td>A small generated program that implements a Function, run in isolation (chapter 4)</td><td>A process</td></tr>
+      <tr><td><strong>Generator</strong></td><td>The agent inside the OS that turns an Intent into screens, calls and new Cells</td><td>The page-fault handler</td></tr>
+      <tr><td><strong>Store</strong></td><td>What is kept on disk: Cells, the screen, the conversation</td><td>The file system</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2>The loop</h2>
+  <p>Every change starts with an Intent. The Generator sends the conversation, the screen
+    size and the list of Functions to a language model. The model answers with JSON lines:
+    either a screen to draw, or a Function to call. A call's result goes back to the model,
+    which then draws the screen.</p>
+  <figure class="diagram">
+    <svg viewBox="0 -12 860 236" role="img" aria-label="Intent goes to the Generator, which asks the model; the model replies with a screen or a Function call">
+      <defs>
+        <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b6b6b"/></marker>
+        <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2f6feb"/></marker>
+      </defs>
+      <rect class="box" x="10" y="80" width="120" height="50" rx="6"/><text x="70" y="102" text-anchor="middle" class="head">Intent</text><text x="70" y="119" text-anchor="middle" class="small">text or a tap</text>
+      <rect class="gen" x="190" y="80" width="140" height="50" rx="6"/><text x="260" y="102" text-anchor="middle" class="head">Generator</text><text x="260" y="119" text-anchor="middle" class="small">builds the request</text>
+      <rect class="warm" x="400" y="80" width="140" height="50" rx="6"/><text x="470" y="102" text-anchor="middle" class="head">Model</text><text x="470" y="119" text-anchor="middle" class="small">behind one interface</text>
+      <rect class="gen" x="640" y="14" width="200" height="50" rx="6"/><text x="740" y="36" text-anchor="middle" class="head">A2UI renderer</text><text x="740" y="53" text-anchor="middle" class="small">draws the screen</text>
+      <rect class="gen" x="640" y="146" width="200" height="50" rx="6"/><text x="740" y="168" text-anchor="middle" class="head">Function registry</text><text x="740" y="185" text-anchor="middle" class="small">runs the call</text>
+      <path class="line" d="M130,105 H186" marker-end="url(#arr)"/>
+      <path class="line" d="M330,105 H396" marker-end="url(#arr)"/>
+      <path class="line" d="M540,95 C590,95 590,39 636,39" marker-end="url(#arr)"/>
+      <text x="598" y="86" class="mono">createSurface</text>
+      <path class="line" d="M540,115 C590,115 590,171 636,171" marker-end="url(#arr)"/>
+      <text x="598" y="130" class="mono">callFunction</text>
+      <path class="line accent dash" d="M640,190 C520,205 380,200 300,134" marker-end="url(#arrb)"/>
+      <text x="470" y="218" class="small" text-anchor="middle">result goes back to the model</text>
+      <path class="line accent dash" d="M740,14 C740,0 80,0 70,76" marker-end="url(#arrb)"/>
+      <text x="420" y="32" class="small" text-anchor="middle">a tap on a Button is the next Intent</text>
+    </svg>
+  </figure>
+  <p>The model sits behind one small interface, the <em>model backend</em>. It can be a
+    remote model today and an on-device one later; nothing else changes. The kernel never
+    sees the model at all.</p>
+</section>
+
+<section>
+  <h2>The function fault</h2>
+  <p>Here is the trick. When the model calls a Function that does not exist, the call
+    <em>faults</em>, just like a program touching a missing page:</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 200" role="img" aria-label="A call to a missing Function faults; the model writes a Cell; the kernel test-runs it; on success the Function is registered and the call retried">
+      <defs>
+        <marker id="arr2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#6b6b6b"/></marker>
+        <marker id="arr2r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#c62828"/></marker>
+      </defs>
+      <rect class="box" x="6" y="60" width="128" height="58" rx="6"/><text x="70" y="84" text-anchor="middle" class="mono">dice#roll</text><text x="70" y="102" text-anchor="middle" class="small">the model calls it</text>
+      <rect class="warm" x="176" y="60" width="128" height="58" rx="6"/><text x="240" y="84" text-anchor="middle" class="head">Fault</text><text x="240" y="102" text-anchor="middle" class="small">not in the registry</text>
+      <rect class="warm" x="346" y="60" width="128" height="58" rx="6"/><text x="410" y="84" text-anchor="middle" class="head">Write a Cell</text><text x="410" y="102" text-anchor="middle" class="small">model writes assembly</text>
+      <rect class="gen" x="516" y="60" width="150" height="58" rx="6"/><text x="591" y="84" text-anchor="middle" class="head">Test run at EL0</text><text x="591" y="102" text-anchor="middle" class="small">with the call's arguments</text>
+      <rect class="good" x="708" y="60" width="146" height="58" rx="6"/><text x="781" y="84" text-anchor="middle" class="head">Register, retry</text><text x="781" y="102" text-anchor="middle" class="small">no fault next time</text>
+      <path class="line" d="M134,89 H172" marker-end="url(#arr2)"/>
+      <path class="line" d="M304,89 H342" marker-end="url(#arr2)"/>
+      <path class="line" d="M474,89 H512" marker-end="url(#arr2)"/>
+      <path class="line" d="M666,89 H704" marker-end="url(#arr2)"/>
+      <text x="686" y="80" class="small" text-anchor="middle">ok</text>
+      <path d="M591,118 C591,170 410,170 410,122" fill="none" stroke="#c62828" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr2r)"/>
+      <text x="500" y="182" text-anchor="middle" class="small">crash or non-JSON result: the fault details go back to the model (up to 3 attempts)</text>
+    </svg>
+  </figure>
+  <table>
+    <thead><tr><th></th><th>Page fault (classic)</th><th>Function fault (gen)</th></tr></thead>
+    <tbody>
+      <tr><td>What is missing</td><td>A page of memory</td><td>A capability</td></tr>
+      <tr><td>Who notices</td><td>The CPU's memory unit</td><td>The Function registry</td></tr>
+      <tr><td>Who fills it in</td><td>The kernel, from disk</td><td>The Generator, from a model</td></tr>
+      <tr><td>Afterwards</td><td>The access is retried</td><td>The call is retried</td></tr>
+      <tr><td>When memory is short</td><td>Unused pages are evicted</td><td>Unused Cells are evicted (the Store keeps at most 32)</td></tr>
+    </tbody>
+  </table>
+  <p>A Cell is real AArch64 machine code, not a script, and it runs unprivileged in a small
+    fenced-off window of memory. In the demo, the offline model's first <code>dice#roll</code>
+    Cell deliberately reads kernel memory; the CPU stops it, the model gets the report, and
+    its second Cell passes. Chapter 4 explains the fence.</p>
+  <p>Before generating, gen checks whether something already provides the Function. With an
+    external provider attached, a real Android app's AppFunction counts too, so the rule is
+    <em>call it if it exists, generate it if it does not</em> (chapter 3).</p>
+</section>
+
+<section>
+  <h2>Remembering and forgetting</h2>
+  <p>The Store writes the Cells, the top screen and the conversation to disk, so a reboot
+    comes back to where you were and a Cell made yesterday is used again today without a
+    fault. Each Cell records how often and how recently it was used; when there are too
+    many, the one unused for longest is evicted. If you need it again, it simply faults
+    back in. Over time the device holds what its user actually uses.</p>
+</section>
+
+<nav class="pager">
+  <a href="./"><span>Previous</span>← Learn</a>
+  <a href="a2ui.html"><span>Next</span>2. Screens as data: A2UI →</a>
+</nav>
+</main>
+
+<footer class="wrap">
+  <p>More in the repository: <a href="https://github.com/chigichan24/gen/blob/main/docs/concepts.md">docs/concepts.md</a>.</p>
+</footer>
+</body>
+</html>

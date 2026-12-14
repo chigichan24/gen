@@ -133,3 +133,54 @@ footer { color: var(--quiet); font-size: 13px; padding: 32px 20px 48px; }
   .two { grid-template-columns: 1fr; }
   .hero h1 { font-size: 48px; }
 }
+
+/* Learn pages (learn/*.html) */
+.topbar { background: var(--ink); color: #fff; padding: 14px 0; }
+.topbar .wrap { display: flex; gap: 18px; align-items: baseline; flex-wrap: wrap; }
+.topbar a { color: #fff; text-decoration: none; }
+.topbar .home { font-weight: 700; font-size: 20px; }
+.topbar nav { display: flex; gap: 14px; flex-wrap: wrap; font-size: 14px; }
+.topbar nav a { color: #bbb; }
+.topbar nav a.on, .topbar nav a:hover { color: #fff; }
+.chapter-head { padding: 36px 0 0; }
+.chapter-head h1 { font-size: 38px; margin: 0 0 8px; line-height: 1.15; }
+.chapter-head .lede { color: var(--quiet); font-size: 18px; max-width: 760px; margin: 0; }
+.learn section { padding: 24px 0 0; }
+.learn h2 { font-size: 24px; margin-top: 12px; }
+.aside { background: var(--paper); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 6px; padding: 4px 16px; }
+.aside h4 { margin: 12px 0 0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--quiet); }
+.diagram { margin: 18px 0; overflow-x: auto; }
+.diagram svg { display: block; width: 100%; height: auto; max-width: 860px; }
+.diagram figcaption, .shots figcaption { color: var(--quiet); font-size: 14px; margin-top: 6px; }
+.diagram text { font: 13px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+.diagram text.small { font-size: 11px; fill: var(--quiet); }
+.diagram text.mono { font-family: var(--mono); font-size: 12px; }
+.diagram text.head { font-weight: 600; }
+.diagram .box { fill: var(--paper); stroke: #b9b9b4; }
+.diagram .gen { fill: #e8eefc; stroke: #9fb8f0; }
+.diagram .warm { fill: #fff4e0; stroke: #e2b766; }
+.diagram .good { fill: #e6f4ea; stroke: #8cc79c; }
+.diagram .bad { fill: #fdecea; stroke: #e5a09b; }
+.diagram .dark { fill: var(--ink); }
+.diagram .dark + text, .diagram text.on-dark { fill: #fff; }
+.diagram .band { fill: #f0f0ed; stroke: none; }
+.diagram .line { stroke: #6b6b6b; fill: none; stroke-width: 1.4; }
+.diagram .line.accent { stroke: var(--accent); }
+.diagram .line.dash { stroke-dasharray: 4 3; }
+.shots { display: flex; gap: 14px; flex-wrap: wrap; margin: 18px 0; }
+.shots figure { margin: 0; flex: 0 1 200px; }
+.shots img { width: 100%; border: 1px solid var(--line); border-radius: 8px; display: block; }
+.chapters { list-style: none; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.chapters li { background: var(--paper); border: 1px solid var(--line); border-radius: 10px; padding: 4px 18px 12px; }
+.chapters h3 { margin: 12px 0 4px; }
+.chapters a { text-decoration: none; }
+.chapters p { margin: 4px 0; color: var(--quiet); font-size: 15px; }
+.pager { display: flex; justify-content: space-between; gap: 12px; margin: 40px 0 0; padding-top: 16px; border-top: 1px solid var(--line); }
+.pager a { text-decoration: none; }
+.pager span { display: block; font-size: 12px; color: var(--quiet); text-transform: uppercase; letter-spacing: 0.08em; }
+.learn table code { white-space: nowrap; }
+@media (max-width: 860px) {
+  .chapters { grid-template-columns: 1fr; }
+  .chapter-head h1 { font-size: 30px; }
+  .diagram svg { min-width: 640px; }
+}

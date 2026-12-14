@@ -13,5 +13,7 @@ node test/assembler.mjs
 rm -rf ../docs/demo
 cp -r web/demo ../docs/demo
 cp web/index.html ../docs/index.html
+rm -rf ../docs/learn
+cp -r web/learn ../docs/learn
 touch ../docs/.nojekyll
-echo "built docs/index.html and docs/demo/"
+echo "built docs/index.html, docs/demo/ and docs/learn/"
