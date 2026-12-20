@@ -283,16 +283,16 @@ extern "C" fn kmain(device_tree: usize) -> ! {
         screen_log::show("gen is starting", false);
     }
     let gpu = gpu::Gpu::init(generator::SCREEN_WIDTH, generator::SCREEN_HEIGHT);
-    #[cfg_attr(not(feature = "board-pixel8"), allow(unused_mut))]
-    let mut input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
+    let input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
     debug_bridge::smc_probe("the display and touch");
     #[cfg(feature = "board-pixel8")]
     {
+        // Touch and USB work now: go straight to the home screen (the log
+        // stays readable with `adb shell dmesg`). Only a failed touch
+        // bring-up keeps the log on screen, since then there is no other
+        // way to read it.
         zuma::log_usb_state();
-        zuma::hold_log(120);
-        if let Some(input::Input::Goodix { touch, .. }) = input.as_mut() {
-            touch.show_events(120);
-        } else {
+        if !matches!(input, Some(input::Input::Goodix { .. })) {
             println!("touch: not started (see the lines above)");
             zuma::hold_log(120);
         }
