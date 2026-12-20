@@ -1,0 +1,643 @@
+//! The Pixel 8's UFS storage, read-only (Tensor G3 "zuma": a Samsung
+//! Exynos UFS host controller, UFSHCI 3.0, with a Samsung M-PHY).
+//!
+//! The bootloader hands over with the controller enabled but the link in
+//! Hibern8 and the device held in reset, so gen initializes it again the
+//! way mainline Linux does for zuma (drivers/ufs/host/ufs-exynos.c
+//! `zuma_ufs_drvs`, drivers/phy/samsung/phy-zumapro-ufs.c, as in
+//! github.com/derekross/linux-omarchy-mobile): controller and device reset,
+//! UniPro and PHY set-up, link startup, then the UFS device's own start
+//! (NOP, fDeviceInit). After that gen sends SCSI READ (10) commands only:
+//! nothing here writes the medium.
+//!
+//! Memory: the request list, the command descriptor and the data buffer
+//! live in the bootloader's own reserved region (`abl@f8800000`, which
+//! nothing uses once gen runs). It lies in a device GiB of gen's map, so
+//! gen's accesses are uncached and need no cache maintenance, and the UFS
+//! DMA already reached it under the bootloader (its system MMU, S2MPU, is
+//! left as the bootloader set it).
+//!
+//! Reached through the debug bridge: `adb shell ufs init`, `ufs gpt LUN`,
+//! `ufs read LUN LBA BLOCKS` (docs/hardware.md).
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::zuma::{delay_us, wait_for};
+
+// Register blocks (the vendor device tree's `ufs@13200000`).
+const HCI: usize = 0x1320_0000; // UFSHCI standard registers
+const VS: usize = 0x1320_1100; // Exynos vendor HCI registers
+const UNIPRO: usize = 0x1328_0000;
+const PHY: usize = 0x1320_4000; // M-PHY PMA
+
+// UFSHCI registers.
+const IS: usize = 0x20;
+const HCS: usize = 0x30;
+const HCE: usize = 0x34;
+const UECPA: usize = 0x38;
+const UTRLBA: usize = 0x50;
+const UTRLBAU: usize = 0x54;
+const UTRLDBR: usize = 0x58;
+const UTRLCLR: usize = 0x5c;
+const UTRLRSR: usize = 0x60;
+const UTMRLBA: usize = 0x70;
+const UTMRLBAU: usize = 0x74;
+const UTMRLRSR: usize = 0x80;
+const UICCMD: usize = 0x90;
+const UCMDARG1: usize = 0x94;
+const UCMDARG2: usize = 0x98;
+const UCMDARG3: usize = 0x9c;
+
+const IS_UCCS: u32 = 1 << 10;
+const HCS_DP: u32 = 1 << 0;
+const HCS_UTRLRDY: u32 = 1 << 1;
+const HCS_UCRDY: u32 = 1 << 3;
+
+const UIC_DME_GET: u32 = 0x01;
+const UIC_DME_SET: u32 = 0x02;
+const UIC_LINK_STARTUP: u32 = 0x16;
+
+// Exynos vendor HCI registers (offsets from VS).
+const HCI_TXPRDT_ENTRY_SIZE: usize = 0x00;
+const HCI_RXPRDT_ENTRY_SIZE: usize = 0x04;
+const HCI_UTRL_NEXUS_TYPE: usize = 0x40;
+const HCI_UTMRL_NEXUS_TYPE: usize = 0x44;
+const HCI_SW_RST: usize = 0x50;
+const HCI_DATA_REORDER: usize = 0x60;
+const HCI_GPIO_OUT: usize = 0x70; // bit 0: the device's reset line, 1 = released
+const HCI_ERR_EN_DL_LAYER: usize = 0x7c;
+const HCI_ERR_EN_N_LAYER: usize = 0x80;
+const HCI_ERR_EN_T_LAYER: usize = 0x84;
+const HCI_CLKSTOP_CTRL: usize = 0xb0;
+const HCI_MISC: usize = 0xb4;
+const HCI_IOP_ACG_DISABLE: usize = 0x100;
+const CLK_STOP_MASK: u32 = 0x1f;
+const CLK_CTRL_EN_MASK: u32 = 0xe0;
+const HCI_CORECLK_CTRL_EN: u32 = 1 << 4;
+
+// UniPro vendor registers.
+const COMP_CLK_PERIOD: usize = 0x44;
+
+// UniPro attributes (MIB ids).
+const PA_AVAILTXDATALANES: u32 = 0x1520;
+const PA_AVAILRXDATALANES: u32 = 0x1540;
+const PA_LOCAL_TX_LCC_ENABLE: u32 = 0x155e;
+const PA_TXTRAILINGCLOCKS: u32 = 0x1564;
+const PA_SAVECONFIGTIME: u32 = 0x15a4;
+const PA_DBG_MODE: u32 = 0x9529;
+const PA_GS101_DBG_OPTION_SUITE1: u32 = 0x956a;
+const PA_GS101_DBG_OPTION_SUITE2: u32 = 0x956d;
+const N_DEVICEID: u32 = 0x3000;
+const N_DEVICEID_VALID: u32 = 0x3001;
+const T_CONNECTIONSTATE: u32 = 0x4020;
+const T_PEERDEVICEID: u32 = 0x4021;
+const T_PEERCPORTID: u32 = 0x4022;
+const T_TRAFFICCLASS: u32 = 0x4023;
+const T_CPORTFLAGS: u32 = 0x4025;
+const VND_TX_CLK_PRD: u32 = 0xaa;
+const VND_TX_CLK_PRD_EN: u32 = 0xa9;
+const VND_TX_LINERESET_PVALUE0: u32 = 0xad;
+const VND_TX_LINERESET_PVALUE1: u32 = 0xac;
+const VND_TX_LINERESET_PVALUE2: u32 = 0xab;
+const VND_RX_CLK_PRD: u32 = 0x12;
+const VND_RX_CLK_PRD_EN: u32 = 0x11;
+const VND_RX_LINERESET_VALUE0: u32 = 0x1d;
+const VND_RX_LINERESET_VALUE1: u32 = 0x1c;
+const VND_RX_LINERESET_VALUE2: u32 = 0x1b;
+
+/// The UniPro main clock the bootloader leaves running (mainline's
+/// zuma.dtsi stub: 178 MHz).
+const MCLK_HZ: u64 = 178_000_000;
+const LANES: u32 = 2;
+
+// PHY calibration before link startup (mainline `zumapro_pre_init`, which
+// zuma runs too): (word offset, value, per lane). Per-lane registers repeat
+// 0x200 words further for lane 1.
+const PHY_PRE_INIT: &[(usize, u32, bool)] = &[
+    (0x050, 0x08, false),
+    (0x005, 0x19, false),
+    (0x00b, 0x44, false),
+    (0x00c, 0xc4, false),
+    (0x00d, 0xc3, false),
+    (0x00f, 0x88, false),
+    (0x016, 0x1a, false),
+    (0x019, 0x04, false),
+    (0x054, 0x88, false),
+    (0x067, 0x4c, false),
+    (0x068, 0x4c, false),
+    (0x201, 0x44, true),
+    (0x202, 0x44, true),
+    (0x203, 0x00, true),
+    (0x204, 0x18, true),
+    (0x205, 0xc0, true),
+    (0x207, 0x1c, true),
+    (0x2ec, 0x8c, true),
+    (0x27c, 0xd0, true),
+    (0x288, 0xfa, true),
+    (0x289, 0x60, true),
+    (0x234, 0x30, true),
+    (0x239, 0x05, true),
+    (0x23d, 0x05, true),
+    (0x24d, 0x1a, true),
+    (0x24e, 0x12, true),
+    (0x24f, 0x5e, true),
+    (0x259, 0x2a, true),
+    (0x260, 0x54, true),
+    (0x266, 0x54, true),
+    (0x273, 0x00, true),
+    (0x274, 0x00, true),
+    (0x2ab, 0x00, true),
+    (0x2ac, 0x02, true),
+    (0x050, 0x0c, false),
+    (0x050, 0x00, false),
+];
+const PHY_LANE_WORDS: usize = 0x200;
+const PHY_CAL_DONE: usize = 0xc74; // bytes; lane stride 0x800
+
+// Memory in the bootloader's reserved region (abl@f8800000, 32 MiB).
+const UTRL: usize = 0xfa01_0000; // 32 descriptors of 32 bytes
+const UTMRL: usize = 0xfa01_1000;
+const UCD: usize = 0xfa00_0000; // command, response at 0x20, PRDT at 0x60
+const UCD_RESPONSE: usize = 0x20;
+const UCD_PRDT: usize = 0x60;
+const PRDT_MAX: usize = 256; // entries of 4 KiB: 1 MiB per command
+pub const BUFFER: usize = 0xfa10_0000;
+pub const BUFFER_SIZE: usize = PRDT_MAX * 4096;
+const _: () = assert!(UCD + UCD_PRDT + PRDT_MAX * 16 <= UTRL);
+const _: () = assert!(BUFFER + BUFFER_SIZE <= 0xfa80_0000);
+const SLOT: usize = 0;
+
+pub const BLOCK: usize = 4096;
+
+fn r(addr: usize) -> u32 {
+    // SAFETY: UFS registers and the bootloader's region lie in a device GiB
+    // of gen's map; aligned 32-bit accesses.
+    unsafe { (addr as *const u32).read_volatile() }
+}
+
+fn w(addr: usize, value: u32) {
+    // SAFETY: as `r`.
+    unsafe { (addr as *mut u32).write_volatile(value) }
+}
+
+fn rmw(addr: usize, clear: u32, set: u32) {
+    w(addr, (r(addr) & !clear) | set);
+}
+
+static mut READY: bool = false;
+
+pub fn ready() -> bool {
+    // SAFETY: one core.
+    unsafe { *(&raw const READY) }
+}
+
+/// A UIC command; returns UCMDARG3 (the value for DME_GET).
+fn uic(cmd: u32, arg1: u32, arg3: u32) -> Result<u32, String> {
+    if !wait_for(100_000, || r(HCI + HCS) & HCS_UCRDY != 0) {
+        return Err(format!("UIC not ready (HCS {:#x})", r(HCI + HCS)));
+    }
+    w(HCI + IS, IS_UCCS);
+    w(HCI + UCMDARG1, arg1);
+    w(HCI + UCMDARG2, 0);
+    w(HCI + UCMDARG3, arg3);
+    w(HCI + UICCMD, cmd);
+    if !wait_for(500_000, || r(HCI + IS) & IS_UCCS != 0) {
+        return Err(format!("UIC command {cmd:#x} ({arg1:#x}) did not complete"));
+    }
+    w(HCI + IS, IS_UCCS);
+    let result = r(HCI + UCMDARG2) & 0xff;
+    if result != 0 {
+        return Err(format!("UIC command {cmd:#x} ({arg1:#x}) failed: result {result}"));
+    }
+    Ok(r(HCI + UCMDARG3))
+}
+
+fn mib(attr: u32, sel: u32) -> u32 {
+    (attr << 16) | sel
+}
+
+fn dme_set(attr: u32, value: u32) -> Result<(), String> {
+    uic(UIC_DME_SET, mib(attr, 0), value).map(|_| ())
+}
+
+fn dme_set_sel(attr: u32, sel: u32, value: u32) -> Result<(), String> {
+    uic(UIC_DME_SET, mib(attr, sel), value).map(|_| ())
+}
+
+fn dme_get(attr: u32) -> Result<u32, String> {
+    uic(UIC_DME_GET, mib(attr, 0), 0)
+}
+
+/// Bring the controller, link and device up. Returns what it did, one line
+/// per step.
+pub fn init() -> Result<Vec<String>, (Vec<String>, String)> {
+    let mut log = Vec::new();
+    match init_steps(&mut log) {
+        Ok(()) => {
+            // SAFETY: one core.
+            unsafe { *(&raw mut READY) = true };
+            Ok(log)
+        }
+        Err(e) => Err((log, e)),
+    }
+}
+
+fn init_steps(log: &mut Vec<String>) -> Result<(), String> {
+    // SAFETY: one core.
+    unsafe { *(&raw mut READY) = false };
+    log.push(format!(
+        "before: HCE {:#x} HCS {:#x} IS {:#x} GPIO_OUT {:#x} UTRLBA {:#x}",
+        r(HCI + HCE),
+        r(HCI + HCS),
+        r(HCI + IS),
+        r(VS + HCI_GPIO_OUT),
+        r(HCI + UTRLBA)
+    ));
+
+    // zuma_ufs_drv_init: no idle clock gating of the IOP.
+    rmw(VS + HCI_IOP_ACG_DISABLE, 1, 0);
+
+    // ufshcd_hba_stop.
+    w(HCI + HCE, 0);
+    if !wait_for(10_000, || r(HCI + HCE) & 1 == 0) {
+        return Err(String::from("HCE did not clear"));
+    }
+    // exynos_ufs_hce_enable_notify, before: host reset, device reset pulse.
+    let misc = r(VS + HCI_MISC);
+    rmw(VS + HCI_MISC, HCI_CORECLK_CTRL_EN, 0);
+    w(VS + HCI_SW_RST, 0b11);
+    let reset = wait_for(1_000, || r(VS + HCI_SW_RST) & 0b11 == 0);
+    w(VS + HCI_MISC, misc);
+    if !reset {
+        return Err(String::from("host software reset did not finish"));
+    }
+    w(VS + HCI_GPIO_OUT, 0);
+    delay_us(5);
+    w(VS + HCI_GPIO_OUT, 1);
+    // ufshcd_hba_start, then wait for HCE.
+    w(HCI + HCE, 1);
+    delay_us(1_000);
+    if !wait_for(50_000, || r(HCI + HCE) & 1 == 1) {
+        return Err(String::from("HCE did not set"));
+    }
+    // After: automatic control of the core clock.
+    rmw(VS + HCI_MISC, 0, HCI_CORECLK_CTRL_EN);
+    log.push(format!("controller reset: HCS {:#x}", r(HCI + HCS)));
+
+    // exynos_ufs_pre_link.
+    const DFES_ERR_EN: u32 = 1 << 31;
+    w(VS + HCI_ERR_EN_DL_LAYER, DFES_ERR_EN | 0x20 | 0x2000);
+    w(VS + HCI_ERR_EN_N_LAYER, DFES_ERR_EN | 0x7);
+    w(VS + HCI_ERR_EN_T_LAYER, DFES_ERR_EN | 0x1 | 0x2 | 0x4 | 0x10);
+    rmw(VS + HCI_CLKSTOP_CTRL, CLK_STOP_MASK, 0);
+    rmw(VS + HCI_MISC, CLK_CTRL_EN_MASK, 0);
+    // exynos_ufs_config_unipro with gs101_uic_attr.
+    dme_set(PA_TXTRAILINGCLOCKS, 0xff)?;
+    dme_set(PA_GS101_DBG_OPTION_SUITE1, 0x9091_3c1c)?;
+    dme_set(PA_GS101_DBG_OPTION_SUITE2, 0xe01c_115f)?;
+    // zumapro_ufs_pre_link.
+    let (rx, tx) = (dme_get(PA_AVAILRXDATALANES)?, dme_get(PA_AVAILTXDATALANES)?);
+    log.push(format!("lanes available: rx {rx} tx {tx}"));
+    if rx != LANES || tx != LANES {
+        return Err(format!("expected {LANES} lanes each way"));
+    }
+    let period = (1_000_000_000 / MCLK_HZ + u64::from(1_000_000_000 % MCLK_HZ > MCLK_HZ / 2)) as u32;
+    let rx_reset = (1_000 * MCLK_HZ / 1_000_000) as u32; // RX_LINE_RESET_TIME 1000
+    let tx_reset = (3_200 * MCLK_HZ / 1_000_000) as u32; // TX_LINE_RESET_TIME 3200
+    w(UNIPRO + COMP_CLK_PERIOD, (16_000_000_000 / MCLK_HZ) as u32);
+    dme_set(0x200, 0x40)?;
+    dme_set(0x202, 0x22)?;
+    for lane in 0..LANES {
+        dme_set_sel(VND_RX_CLK_PRD, lane, period)?;
+        dme_set_sel(VND_RX_CLK_PRD_EN, lane, 0)?;
+        dme_set_sel(VND_RX_LINERESET_VALUE2, lane, (rx_reset >> 16) & 0xff)?;
+        dme_set_sel(VND_RX_LINERESET_VALUE1, lane, (rx_reset >> 8) & 0xff)?;
+        dme_set_sel(VND_RX_LINERESET_VALUE0, lane, rx_reset & 0xff)?;
+        dme_set_sel(0x2f, lane, 0x79)?;
+        dme_set_sel(0x84, lane, 0x1)?;
+        dme_set_sel(0x25, lane, 0xf6)?;
+    }
+    for lane in 0..LANES {
+        dme_set_sel(VND_TX_CLK_PRD, lane, period)?;
+        dme_set_sel(VND_TX_CLK_PRD_EN, lane, 0x02)?;
+        dme_set_sel(VND_TX_LINERESET_PVALUE2, lane, (tx_reset >> 16) & 0xff)?;
+        dme_set_sel(VND_TX_LINERESET_PVALUE1, lane, (tx_reset >> 8) & 0xff)?;
+        dme_set_sel(VND_TX_LINERESET_PVALUE0, lane, tx_reset & 0xff)?;
+        dme_set_sel(0x04, lane, 1)?;
+        dme_set_sel(0x7f, lane, 0)?;
+    }
+    dme_set(0x200, 0x0)?;
+    dme_set(PA_LOCAL_TX_LCC_ENABLE, 0)?;
+    dme_set(N_DEVICEID, 0)?;
+    dme_set(N_DEVICEID_VALID, 1)?;
+    dme_set(T_PEERDEVICEID, 1)?;
+    dme_set(T_CONNECTIONSTATE, 1)?;
+    // The PHY: calibration before link startup (its isolation is already
+    // off: the bootloader used it).
+    for &(off, value, per_lane) in PHY_PRE_INIT {
+        w(PHY + off * 4, value);
+        if per_lane {
+            w(PHY + (off + PHY_LANE_WORDS) * 4, value);
+        }
+    }
+    for lane in 0..LANES as usize {
+        let at = PHY + PHY_CAL_DONE + lane * 0x800;
+        if !wait_for(4_000, || r(at) & 1 != 0) {
+            return Err(format!("PHY lane {lane} calibration did not finish ({:#x})", r(at)));
+        }
+    }
+    log.push(String::from("UniPro and PHY set up"));
+
+    // Link startup, retried as Linux does.
+    let mut started = false;
+    for attempt in 1..=4 {
+        match uic(UIC_LINK_STARTUP, 0, 0) {
+            Ok(_) if r(HCI + HCS) & HCS_DP != 0 => {
+                log.push(format!("link up (attempt {attempt}): HCS {:#x}", r(HCI + HCS)));
+                started = true;
+                break;
+            }
+            Ok(_) => log.push(format!("link startup {attempt}: no device (HCS {:#x})", r(HCI + HCS))),
+            Err(e) => log.push(format!("link startup {attempt}: {e}")),
+        }
+        delay_us(1_000);
+    }
+    if !started {
+        return Err(format!("link startup failed; UIC errors PA {:#x}", r(HCI + UECPA)));
+    }
+
+    // exynos_ufs_post_link.
+    dme_set(T_CONNECTIONSTATE, 0)?;
+    dme_set(N_DEVICEID, 0)?;
+    dme_set(N_DEVICEID_VALID, 1)?;
+    dme_set(T_PEERDEVICEID, 1)?;
+    dme_set(T_PEERCPORTID, 0)?;
+    dme_set(T_CPORTFLAGS, 0b110)?;
+    dme_set(T_TRAFFICCLASS, 0)?;
+    dme_set(T_CONNECTIONSTATE, 1)?;
+    w(VS + HCI_DATA_REORDER, 0xa);
+    w(VS + HCI_TXPRDT_ENTRY_SIZE, 12);
+    w(VS + HCI_RXPRDT_ENTRY_SIZE, 12);
+    w(VS + HCI_UTRL_NEXUS_TYPE, u32::MAX);
+    w(VS + HCI_UTMRL_NEXUS_TYPE, 0xf);
+    // zumapro_ufs_post_link: round the PA adaptation lengths.
+    for off in [0x3348, 0x334c] {
+        let v = r(UNIPRO + off);
+        if v & 0x80 != 0 {
+            if v & 0x7f < 2 {
+                w(UNIPRO + off, 0x82);
+            }
+        } else {
+            w(UNIPRO + off, v | 3);
+        }
+    }
+    // gs101_ufs_post_link (the AXI burst length stays as the bootloader set it).
+    dme_set(PA_DBG_MODE, 1)?;
+    dme_set(PA_SAVECONFIGTIME, 0x3e8)?;
+    dme_set(PA_DBG_MODE, 0)?;
+
+    // ufshcd_make_hba_operational.
+    for i in (0..32 * 32).step_by(4) {
+        w(UTRL + i, 0);
+    }
+    for i in (0..4 * 80).step_by(4) {
+        w(UTMRL + i, 0);
+    }
+    w(HCI + UTRLBA, UTRL as u32);
+    w(HCI + UTRLBAU, 0);
+    w(HCI + UTMRLBA, UTMRL as u32);
+    w(HCI + UTMRLBAU, 0);
+    if r(HCI + HCS) & HCS_UTRLRDY == 0 {
+        return Err(format!("request lists not ready (HCS {:#x})", r(HCI + HCS)));
+    }
+    w(HCI + UTRLRSR, 1);
+    w(HCI + UTMRLRSR, 1);
+    log.push(String::from("controller running"));
+
+    // The device: NOP, then fDeviceInit until it clears.
+    let mut nop_ok = false;
+    for _ in 0..10 {
+        if let Ok(resp) = transfer(Upiu::Nop) {
+            if resp[0] == 0x20 {
+                nop_ok = true;
+                break;
+            }
+        }
+        delay_us(10_000);
+    }
+    if !nop_ok {
+        return Err(String::from("no NOP IN from the device"));
+    }
+    log.push(String::from("device answers NOP"));
+    query_flag(0x06, 0x01)?; // SET FLAG fDeviceInit
+    let mut done = false;
+    for _ in 0..1500 {
+        if query_flag(0x05, 0x01)? == 0 {
+            done = true;
+            break;
+        }
+        delay_us(1_000);
+    }
+    if !done {
+        return Err(String::from("fDeviceInit did not clear"));
+    }
+    log.push(String::from("device initialized"));
+    Ok(())
+}
+
+enum Upiu<'a> {
+    Nop,
+    /// opcode, IDN (flag queries).
+    QueryFlag(u8, u8),
+    /// LUN, CDB, bytes to read.
+    Scsi(u8, &'a [u8], usize),
+}
+
+static mut TAG: u8 = 0;
+
+/// Send one request through slot `SLOT` and wait for it. Returns the
+/// response UPIU (64 bytes).
+fn transfer(req: Upiu) -> Result<[u8; 64], String> {
+    let tag = {
+        // SAFETY: one core.
+        let t = unsafe { &mut *(&raw mut TAG) };
+        *t = t.wrapping_add(1);
+        *t
+    };
+    let mut cmd = [0u8; 32];
+    let (direction, data) = match req {
+        Upiu::Nop => {
+            cmd[0] = 0x00;
+            (0u32, 0usize)
+        }
+        Upiu::QueryFlag(opcode, idn) => {
+            cmd[0] = 0x16;
+            // Query function: standard read (0x01) or write (0x81).
+            cmd[5] = if opcode == 0x05 { 0x01 } else { 0x81 };
+            cmd[12] = opcode;
+            cmd[13] = idn;
+            (0, 0)
+        }
+        Upiu::Scsi(lun, cdb, len) => {
+            cmd[0] = 0x01;
+            cmd[1] = if len > 0 { 0x40 } else { 0 };
+            cmd[2] = lun;
+            cmd[12..16].copy_from_slice(&(len as u32).to_be_bytes());
+            cmd[16..16 + cdb.len()].copy_from_slice(cdb);
+            (if len > 0 { 2 } else { 0 }, len)
+        }
+    };
+    cmd[3] = tag;
+    if data > BUFFER_SIZE || data % 4 != 0 {
+        return Err(format!("{data} bytes: at most {BUFFER_SIZE}, a multiple of 4"));
+    }
+    for i in (0..UCD_PRDT).step_by(4) {
+        w(UCD + i, 0);
+    }
+    for (i, chunk) in cmd.chunks(4).enumerate() {
+        w(UCD + 4 * i, u32::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    let entries = data.div_ceil(4096);
+    for e in 0..entries {
+        let at = UCD + UCD_PRDT + 16 * e;
+        let len = (data - e * 4096).min(4096);
+        w(at, (BUFFER + e * 4096) as u32);
+        w(at + 4, 0);
+        w(at + 8, 0);
+        w(at + 12, len as u32 - 1);
+    }
+    // Only SCSI commands are "nexus" requests on Exynos.
+    let scsi = matches!(req, Upiu::Scsi(..));
+    rmw(VS + HCI_UTRL_NEXUS_TYPE, 1 << SLOT, if scsi { 1 << SLOT } else { 0 });
+    let d = UTRL + 32 * SLOT;
+    w(d, (1 << 28) | (direction << 25) | (1 << 24));
+    w(d + 4, 0);
+    w(d + 8, 0xf); // OCS: invalid until the controller writes it
+    w(d + 12, 0);
+    w(d + 16, UCD as u32);
+    w(d + 20, 0);
+    w(d + 24, ((UCD_RESPONSE as u32 / 4) << 16) | 0x10);
+    w(d + 28, ((UCD_PRDT as u32 / 4) << 16) | entries as u32);
+    w(HCI + IS, 1); // UTRCS
+    w(HCI + UTRLDBR, 1 << SLOT);
+    if !wait_for(2_000_000, || r(HCI + UTRLDBR) & (1 << SLOT) == 0) {
+        w(HCI + UTRLCLR, !(1u32 << SLOT));
+        return Err(format!("request did not complete (IS {:#x}, HCS {:#x})", r(HCI + IS), r(HCI + HCS)));
+    }
+    w(HCI + IS, 1);
+    let ocs = r(d + 8) & 0xff;
+    let mut resp = [0u8; 64];
+    for i in 0..16 {
+        resp[4 * i..4 * i + 4].copy_from_slice(&r(UCD + UCD_RESPONSE + 4 * i).to_le_bytes());
+    }
+    if ocs != 0 {
+        return Err(format!("OCS {ocs:#x}, response {:02x?}", &resp[..8]));
+    }
+    Ok(resp)
+}
+
+/// A flag query; returns the flag's value (for reads).
+fn query_flag(opcode: u8, idn: u8) -> Result<u8, String> {
+    let resp = transfer(Upiu::QueryFlag(opcode, idn))?;
+    if resp[0] != 0x36 || resp[6] != 0 {
+        return Err(format!("query {opcode:#x}/{idn:#x}: response {:02x?}", &resp[..8]));
+    }
+    // Flag value: last byte of the transaction-specific fields.
+    Ok(resp[12 + 15])
+}
+
+fn scsi(lun: u8, cdb: &[u8], len: usize) -> Result<(), String> {
+    let mut last = String::new();
+    for _ in 0..4 {
+        let resp = transfer(Upiu::Scsi(lun, cdb, len))?;
+        let (response, status) = (resp[6], resp[7]);
+        if response == 0 && status == 0 {
+            return Ok(());
+        }
+        // CHECK CONDITION: sense data after the 32-byte header (length,
+        // then fixed-format sense). A unit attention right after reset is
+        // expected once; retry.
+        let key = resp[32 + 2 + 2] & 0xf;
+        last = format!("LUN {lun}: response {response:#x} status {status:#x} sense key {key:#x} ASC {:#x}/{:#x}", resp[32 + 2 + 12], resp[32 + 2 + 13]);
+        if !(status == 2 && key == 6) {
+            break;
+        }
+    }
+    Err(last)
+}
+
+/// Read `blocks` 4 KiB blocks of `lun` from `lba` into `BUFFER` (read it
+/// back with `copy_out`: the buffer is device memory to gen).
+pub fn read(lun: u8, lba: u32, blocks: u16) -> Result<(), String> {
+    if !ready() {
+        return Err(String::from("UFS not initialized: run `ufs init`"));
+    }
+    let len = blocks as usize * BLOCK;
+    if len > BUFFER_SIZE {
+        return Err(format!("at most {} blocks at once", BUFFER_SIZE / BLOCK));
+    }
+    let lba = lba.to_be_bytes();
+    let n = blocks.to_be_bytes();
+    let cdb = [0x28, 0, lba[0], lba[1], lba[2], lba[3], 0, n[0], n[1], 0];
+    scsi(lun, &cdb, len)
+}
+
+/// Copy `len` bytes from the buffer with aligned word reads.
+pub fn copy_out(len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 4);
+    for i in (0..len).step_by(4) {
+        out.extend_from_slice(&r(BUFFER + i).to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// TEST UNIT READY, then READ CAPACITY (10): (last LBA, block size).
+pub fn capacity(lun: u8) -> Result<(u32, u32), String> {
+    if !ready() {
+        return Err(String::from("UFS not initialized: run `ufs init`"));
+    }
+    scsi(lun, &[0; 6], 0)?;
+    scsi(lun, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8)?;
+    let b = copy_out(8);
+    Ok((u32::from_be_bytes(b[0..4].try_into().unwrap()), u32::from_be_bytes(b[4..8].try_into().unwrap())))
+}
+
+/// The GPT of `lun`: one line per partition (name, first and last LBA).
+pub fn gpt(lun: u8) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    if let Ok((last, size)) = capacity(lun) {
+        out.push(format!("LUN {lun}: {} blocks of {size} bytes", last as u64 + 1));
+    }
+    read(lun, 1, 1)?;
+    let h = copy_out(BLOCK);
+    if &h[..8] != b"EFI PART" {
+        return Err(format!("LUN {lun}: no GPT header at LBA 1 ({:02x?})", &h[..8]));
+    }
+    let entries_lba = u64::from_le_bytes(h[72..80].try_into().unwrap()) as u32;
+    let count = u32::from_le_bytes(h[80..84].try_into().unwrap()) as usize;
+    let size = u32::from_le_bytes(h[84..88].try_into().unwrap()) as usize;
+    if size < 128 || size > BLOCK {
+        return Err(format!("LUN {lun}: odd GPT entry size {size}"));
+    }
+    let bytes = (count * size).min(BUFFER_SIZE);
+    read(lun, entries_lba, bytes.div_ceil(BLOCK) as u16)?;
+    let table = copy_out(bytes);
+    for e in table.chunks(size) {
+        if e[..16].iter().all(|&b| b == 0) {
+            continue;
+        }
+        let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
+        let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
+        let name: String = e[56..128]
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&c| c != 0)
+            .map(|c| char::from_u32(c as u32).unwrap_or('?'))
+            .collect();
+        out.push(format!("{name}: LBA {first}..={last} ({} MiB)", (last + 1 - first) * BLOCK as u64 / (1024 * 1024)));
+    }
+    Ok(out)
+}

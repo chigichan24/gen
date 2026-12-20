@@ -318,6 +318,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   smc [--el2] FID [X1..X4]  call the secure monitor and show x0..x3 (may hang);
                             --el2 makes the call from gen's hypervisor
   pmu-poke ADDR VALUE       write a PMU register through the secure monitor (Pixel 8)
+  ufs init|gpt N|cap N|read N LBA BLOCKS   the Pixel 8's storage, read-only
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
 
@@ -432,9 +433,48 @@ impl Services for Commands<'_> {
                 (Some(addr), Some(len)) if len <= 64 * 1024 * 1024 => memdump(addr, len),
                 _ => text("memdump: ADDR and LEN are numbers, LEN at most 64 MiB"),
             },
+            #[cfg(feature = "board-pixel8")]
+            ["ufs", rest @ ..] => text(ufs_command(rest)),
             ["reboot", rest @ ..] => reboot(rest.first() == Some(&"bootloader")),
             [cmd, ..] => text(format!("{cmd}: not a gen command; run `adb shell help`")),
         }
+    }
+}
+
+/// `ufs init`, `ufs gpt LUN`, `ufs cap LUN`, `ufs read LUN LBA BLOCKS`
+/// (the Pixel 8's storage, read-only; the data stays at `ufs::BUFFER` for
+/// `memdump`).
+#[cfg(feature = "board-pixel8")]
+fn ufs_command(args: &[&str]) -> String {
+    let n = |i: usize| args.get(i).and_then(|a| number(a));
+    match args {
+        ["init"] => match crate::ufs::init() {
+            Ok(log) => log.join("\n") + "\nufs: ready",
+            Err((log, e)) => log.join("\n") + "\nufs: failed: " + &e,
+        },
+        ["gpt", _] => match n(1).map(|l| crate::ufs::gpt(l as u8)) {
+            Some(Ok(lines)) => lines.join("\n"),
+            Some(Err(e)) => e,
+            None => String::from("ufs gpt LUN"),
+        },
+        ["cap", _] => match n(1).map(|l| crate::ufs::capacity(l as u8)) {
+            Some(Ok((last, size))) => format!("{} blocks of {size} bytes", last as u64 + 1),
+            Some(Err(e)) => e,
+            None => String::from("ufs cap LUN"),
+        },
+        ["read", _, _, _] => match (n(1), n(2), n(3)) {
+            (Some(lun), Some(lba), Some(blocks)) if lba <= u32::MAX as u64 && blocks <= 256 => {
+                match crate::ufs::read(lun as u8, lba as u32, blocks as u16) {
+                    Ok(()) => {
+                        let head = crate::ufs::copy_out(64);
+                        format!("{} bytes at {:#x}; first 64: {:02x?}", blocks * 4096, crate::ufs::BUFFER, head)
+                    }
+                    Err(e) => e,
+                }
+            }
+            _ => String::from("ufs read LUN LBA BLOCKS (at most 256)"),
+        },
+        _ => String::from("ufs init | gpt LUN | cap LUN | read LUN LBA BLOCKS"),
     }
 }
 

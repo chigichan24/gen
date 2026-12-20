@@ -72,6 +72,8 @@ mod vgic;
 mod virtio;
 mod vm;
 #[cfg(feature = "board-pixel8")]
+mod ufs;
+#[cfg(feature = "board-pixel8")]
 mod zuma;
 
 use core::arch::{asm, global_asm};
