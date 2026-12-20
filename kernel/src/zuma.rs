@@ -54,7 +54,7 @@ pub fn delay_us(us: u64) {
 }
 
 /// Spin until `done` holds or `us` microseconds pass.
-fn wait_for(us: u64, mut done: impl FnMut() -> bool) -> bool {
+pub fn wait_for(us: u64, mut done: impl FnMut() -> bool) -> bool {
     let end = counter() + frequency() * us / 1_000_000;
     loop {
         if done() {

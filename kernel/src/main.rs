@@ -268,9 +268,15 @@ extern "C" fn kmain(device_tree: usize) -> ! {
         screen_log::show("gen is starting", false);
     }
     let gpu = gpu::Gpu::init(generator::SCREEN_WIDTH, generator::SCREEN_HEIGHT);
-    let input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
+    #[cfg_attr(not(feature = "board-pixel8"), allow(unused_mut))]
+    let mut input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
     #[cfg(feature = "board-pixel8")]
-    zuma::hold_log(120);
+    {
+        zuma::hold_log(120);
+        if let Some(input::Input::Goodix { touch, .. }) = input.as_mut() {
+            touch.show_events(120);
+        }
+    }
     println!(
         "gen: display {}, touch {}",
         if gpu.is_some() { "ready" } else { "missing" },

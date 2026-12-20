@@ -115,4 +115,42 @@ impl Touch {
         self.write(addr, &[0]);
         self.taps.feed(&event).map(|(x, y)| (x as u32, y as u32))
     }
+
+    /// Bring-up screen: show every raw event the IC posts until a volume
+    /// key is pressed (or `seconds` pass), so a tap can be checked by eye.
+    pub fn show_events(&mut self, seconds: u64) {
+        println!("touch test: tap the screen; volume key to continue");
+        progress();
+        let (up, down) = (zuma::KEY_VOLUME_UP, zuma::KEY_VOLUME_DOWN);
+        zuma::wait_for(5_000_000, || !zuma::pressed(up) && !zuma::pressed(down));
+        let len = proto::event_len(&self.info);
+        let mut shown = 0u32;
+        let mut polls = 0u32;
+        zuma::wait_for(seconds * 1_000_000, || {
+            if zuma::pressed(up) || zuma::pressed(down) {
+                return true;
+            }
+            polls += 1;
+            let mut frame = proto::read_frame(self.info.touch_data_addr, len);
+            if !self.spi.transfer(&mut frame) {
+                println!("touch: event read failed");
+                progress();
+                zuma::delay_us(500_000);
+                return false;
+            }
+            let d = frame.split_off(proto::READ_PREFIX);
+            if d[0] != 0 {
+                let event = proto::parse_event(&d, self.info.point_struct_len as usize);
+                shown += 1;
+                println!("ev {shown} (poll {polls}): {:02x?}", &d[..24.min(d.len())]);
+                println!("  -> {event:?}");
+                let addr = self.info.touch_data_addr;
+                self.write(addr, &[0]);
+                progress();
+            }
+            zuma::delay_us(10_000);
+            false
+        });
+        println!("touch test: {shown} events in {polls} polls");
+    }
 }
