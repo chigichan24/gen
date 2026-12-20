@@ -275,6 +275,9 @@ extern "C" fn kmain(device_tree: usize) -> ! {
         zuma::hold_log(120);
         if let Some(input::Input::Goodix { touch, .. }) = input.as_mut() {
             touch.show_events(120);
+        } else {
+            println!("touch: not started (see the lines above)");
+            zuma::hold_log(120);
         }
     }
     println!(
