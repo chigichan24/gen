@@ -50,6 +50,7 @@ mod irq;
 #[allow(dead_code)] // the hardware model in it is used only by the proofs
 mod isolation;
 mod mmu;
+mod overlay;
 mod permission;
 mod png;
 mod model;
@@ -187,7 +188,11 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     debug_bridge::early_smc_probe();
     // Without a device tree (QEMU booting gen's ELF) gen does not know
     // what RAM there is, so it uses only the memory it always needs.
-    let (guest_gibs, initrd) = if device_tree != 0 { check_memory(device_tree) } else { (0, None) };
+    let (guest_gibs, initrd, args) = if device_tree != 0 { check_memory(device_tree) } else { (0, None, fdt_read::Args::new()) };
+    if !args.as_str().is_empty() {
+        println!("gen: boot arguments: {}", args.as_str());
+    }
+    guest::set_args(args);
     // Why the last boot stopped, if it panicked (Pixel 8, warm reset).
     #[cfg(feature = "board-pixel8")]
     // SAFETY: the MMU is off and nothing has used guest RAM yet.
@@ -417,8 +422,9 @@ fn boot_guest() {
 /// Returns how many GiBs of high guest RAM (`isolation::GUEST_HIGH_START`)
 /// the board has free for the hypervisor: whole GiBs of RAM with nothing
 /// reserved, counted from the first, up to `GUEST_HIGH_GIBS_MAX`; and where
-/// the initial RAM disk is, if the bootloader loaded one.
-fn check_memory(device_tree: usize) -> (u64, Option<fdt_read::Range>) {
+/// the initial RAM disk is, if the bootloader loaded one; and gen's boot
+/// arguments.
+fn check_memory(device_tree: usize) -> (u64, Option<fdt_read::Range>, fdt_read::Args) {
     use fdt_read::{CheckError, Range};
     // SAFETY: the bootloader passes a device tree here; its header is read
     // first and only `total_size` bytes after it.
@@ -463,7 +469,7 @@ fn check_memory(device_tree: usize) -> (u64, Option<fdt_read::Range>) {
         }
         gibs += 1;
     }
-    (gibs, memory.initrd)
+    (gibs, memory.initrd, memory.args)
 }
 
 /// Run Cells that break the rules and check that each one is stopped the

@@ -264,8 +264,8 @@ pub fn boot(bundle: &Bundle) -> Result<Vm, String> {
     vm.add_log_console(None, "");
     vm.add_log_console(Some(android_log_worth_printing), "logcat: ");
     // The disk the host set aside for the guest, if any.
-    if let Some(disk) = crate::blk::Disk::guest() {
-        crate::println!("gen: the guest's disk: {} MiB", disk.sectors / 2048);
+    if let Some(disk) = guest_disk() {
+        crate::println!("gen: the guest's disk: {} MiB", disk.sectors() / 2048);
         vm.pci.add(alloc::boxed::Box::new(crate::vblk::VirtioBlk::new(disk)));
         // A guest with a disk is Android, which needs a display.
         vm.pci.add(alloc::boxed::Box::new(crate::vgpu::VirtioGpu));
@@ -278,6 +278,45 @@ pub fn boot(bundle: &Bundle) -> Result<Vm, String> {
     vm.load(DTB_IPA, &dtb);
     vm.sync_instructions(entry, image_size);
     Ok(vm)
+}
+
+/// gen's boot arguments (`fdt_read::Args`), kept for the guest.
+static mut ARGS: crate::fdt_read::Args = crate::fdt_read::Args::new();
+
+pub fn set_args(args: crate::fdt_read::Args) {
+    // SAFETY: one core; set once at boot.
+    unsafe { *(&raw mut ARGS) = args };
+}
+
+fn args() -> crate::fdt_read::Args {
+    // SAFETY: one core.
+    unsafe { *(&raw const ARGS) }
+}
+
+/// The most the guest's writes to a read-only disk may take in RAM.
+#[cfg(feature = "board-pixel8")]
+const OVERLAY_LIMIT: usize = 256 << 20;
+
+/// The guest's disk: the one the host gave it (QEMU), or on the Pixel 8 the
+/// partition `gen.guest_disk=NAME` names, read-only with the guest's
+/// writes kept in RAM (`overlay.rs`).
+fn guest_disk() -> Option<alloc::boxed::Box<dyn crate::overlay::Storage>> {
+    if let Some(disk) = crate::blk::Disk::guest() {
+        return Some(alloc::boxed::Box::new(disk));
+    }
+    let args = args();
+    let name = args.get("guest_disk")?;
+    #[cfg(feature = "board-pixel8")]
+    match crate::ufs::Partition::find(name) {
+        Ok(p) => {
+            crate::println!("gen: the guest's disk is the phone's {name} partition, read-only (writes stay in RAM)");
+            return Some(alloc::boxed::Box::new(crate::overlay::Overlay::new(p, OVERLAY_LIMIT)));
+        }
+        Err(e) => crate::println!("gen: no guest disk {name}: {e}"),
+    }
+    #[cfg(not(feature = "board-pixel8"))]
+    crate::println!("gen: gen.guest_disk={name} needs the phone's storage; no guest disk");
+    None
 }
 
 /// A logcat line (`-v threadtime`: date, time, pid, tid, priority, tag) of

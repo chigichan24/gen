@@ -2,15 +2,17 @@
 //! boots from, passed through from the host's disk with id
 //! `blk::GUEST_DISK_ID` (virtio 1.2 specification, section 5.2).
 //!
-//! The guest's requests are served one buffer at a time with gen's own
-//! virtio-blk driver, synchronously, while the guest waits. Every buffer
+//! The guest's requests are served one buffer at a time from the disk's
+//! `Storage` (gen's own virtio-blk driver under QEMU, a UFS partition with
+//! a RAM overlay on the Pixel 8), synchronously, while the guest waits. Every buffer
 //! address is checked like any other guest address (`vqueue.rs`), every
 //! sector against the disk's size; a request gen does not know gets
 //! "unsupported", a malformed chain breaks the device.
 
 use alloc::vec::Vec;
 
-use crate::blk::{Disk, SECTOR};
+use crate::overlay::{Storage, SECTOR};
+use alloc::boxed::Box;
 use crate::vdev::Backend;
 use crate::vqueue::{read_guest, write_guest, Buffer, Queue};
 
@@ -27,11 +29,11 @@ const ID: &[u8] = b"gen-android";
 const CHUNK: usize = 64 * 1024;
 
 pub struct VirtioBlk {
-    disk: Disk,
+    disk: Box<dyn Storage>,
 }
 
 impl VirtioBlk {
-    pub fn new(disk: Disk) -> VirtioBlk {
+    pub fn new(disk: Box<dyn Storage>) -> VirtioBlk {
         VirtioBlk { disk }
     }
 
@@ -53,7 +55,7 @@ impl VirtioBlk {
                     while done < b.len as usize {
                         let n = (b.len as usize - done).min(CHUNK);
                         let count = (n / SECTOR) as u64;
-                        if sector.checked_add(count).is_none_or(|end| end > self.disk.sectors) {
+                        if sector.checked_add(count).is_none_or(|end| end > self.disk.sectors()) {
                             return Some((S_IOERR, written));
                         }
                         let ipa = b.addr + done as u64;
@@ -97,7 +99,7 @@ impl Backend for VirtioBlk {
 
     /// `capacity`, in 512-byte sectors, is the first field; the rest is 0.
     fn config_read(&self, offset: usize) -> u8 {
-        if offset < 8 { (self.disk.sectors >> (8 * offset)) as u8 } else { 0 }
+        if offset < 8 { (self.disk.sectors() >> (8 * offset)) as u8 } else { 0 }
     }
 
     fn process(&mut self, queues: &mut [Queue], _q: Option<usize>) -> Option<bool> {

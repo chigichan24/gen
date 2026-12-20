@@ -538,3 +538,78 @@ mod adb_stream_tests {
         assert!(send(OKAY, 5, local, &[]).is_empty());
     }
 }
+
+#[path = "../../kernel/src/overlay.rs"]
+pub mod overlay;
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::overlay::*;
+
+    /// A disk whose sector n holds the byte n % 251; writes are refused,
+    /// as the phone's partition refuses them.
+    struct ReadOnly(u64);
+
+    fn pattern(sector: u64) -> u8 {
+        (sector % 251) as u8
+    }
+
+    impl Storage for ReadOnly {
+        fn sectors(&self) -> u64 {
+            self.0
+        }
+        fn read(&mut self, sector: u64, count: usize) -> Result<Vec<u8>, &'static str> {
+            assert!(sector + count as u64 <= self.0, "read past the end");
+            Ok((sector..sector + count as u64).flat_map(|s| [pattern(s); SECTOR]).collect())
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), &'static str> {
+            panic!("the base was written")
+        }
+    }
+
+    #[test]
+    fn reads_pass_through() {
+        let mut o = Overlay::new(ReadOnly(100), 1 << 20);
+        assert_eq!(o.sectors(), 100);
+        let b = o.read(7, 3).unwrap();
+        assert_eq!(b.len(), 3 * SECTOR);
+        assert!(b[..SECTOR].iter().all(|&x| x == 7) && b[2 * SECTOR..].iter().all(|&x| x == 9));
+    }
+
+    #[test]
+    fn writes_stay_in_ram_and_read_back() {
+        let mut o = Overlay::new(ReadOnly(100), 1 << 20);
+        // Across a chunk boundary (8 sectors per chunk): sectors 6..10.
+        o.write(6, &[0xaa; 4 * SECTOR]).unwrap();
+        let b = o.read(4, 8).unwrap();
+        for (i, s) in (4..12u64).enumerate() {
+            let want = if (6..10).contains(&s) { 0xaa } else { pattern(s) };
+            assert!(b[i * SECTOR..(i + 1) * SECTOR].iter().all(|&x| x == want), "sector {s}");
+        }
+        // Overwrite part of it again.
+        o.write(9, &[0x55; SECTOR]).unwrap();
+        let b = o.read(8, 2).unwrap();
+        assert!(b[..SECTOR].iter().all(|&x| x == 0xaa) && b[SECTOR..].iter().all(|&x| x == 0x55));
+    }
+
+    #[test]
+    fn last_partial_chunk() {
+        // 13 sectors: the second chunk has only 5.
+        let mut o = Overlay::new(ReadOnly(13), 1 << 20);
+        o.write(12, &[1; SECTOR]).unwrap();
+        let b = o.read(8, 5).unwrap();
+        assert!(b[..4 * SECTOR].iter().enumerate().all(|(i, &x)| x == pattern(8 + (i / SECTOR) as u64)));
+        assert!(b[4 * SECTOR..].iter().all(|&x| x == 1));
+    }
+
+    #[test]
+    fn full_overlay_fails_the_write() {
+        let mut o = Overlay::new(ReadOnly(100), 2 * CHUNK);
+        o.write(0, &[1; SECTOR]).unwrap();
+        o.write(8, &[1; SECTOR]).unwrap();
+        assert!(o.write(16, &[1; SECTOR]).is_err());
+        // Chunks already held can still be written.
+        o.write(1, &[2; SECTOR]).unwrap();
+        assert!(o.write(0, &[1; 100]).is_err(), "not whole sectors");
+    }
+}

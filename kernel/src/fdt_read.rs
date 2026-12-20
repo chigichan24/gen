@@ -80,6 +80,50 @@ pub struct Memory {
     /// the initial RAM disk, if it loaded one. On a phone this is how a
     /// guest bundle arrives (`guest::load_from_initrd`).
     pub initrd: Option<Range>,
+    /// The `gen.*` words of `/chosen` `bootargs` (the boot image's command
+    /// line on a phone, QEMU's `-append`), for settings such as
+    /// `gen.guest_disk=super`.
+    pub args: Args,
+}
+
+/// Space-separated `gen.*` words, kept without allocating (gen reads the
+/// device tree before its heap is up).
+#[derive(Clone, Copy)]
+pub struct Args {
+    bytes: [u8; 128],
+    len: usize,
+}
+
+impl Args {
+    pub const fn new() -> Args {
+        Args { bytes: [0; 128], len: 0 }
+    }
+
+    /// Keep the `gen.*` words of a command line; words that do not fit are
+    /// dropped.
+    pub fn from_cmdline(cmdline: &[u8]) -> Args {
+        let mut out = Args::new();
+        for word in cmdline.split(|&b| b == b' ' || b == 0 || b == b'\n' || b == b'\t') {
+            if word.starts_with(b"gen.") && core::str::from_utf8(word).is_ok() && out.len + word.len() + 1 <= out.bytes.len() {
+                if out.len > 0 {
+                    out.bytes[out.len] = b' ';
+                    out.len += 1;
+                }
+                out.bytes[out.len..out.len + word.len()].copy_from_slice(word);
+                out.len += word.len();
+            }
+        }
+        out
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+
+    /// The value of `gen.<key>=value`, if given.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.as_str().split(' ').find_map(|w| w.strip_prefix("gen.")?.strip_prefix(key)?.strip_prefix('='))
+    }
 }
 
 fn be32(b: &[u8], at: usize) -> Option<u32> {
@@ -124,7 +168,7 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
     let strings = be32(blob, 12).ok_or(BAD)? as usize;
     let rsvmap = be32(blob, 16).ok_or(BAD)? as usize;
 
-    let mut out = Memory { ram: Ranges::new(), reserved: Ranges::new(), initrd: None };
+    let mut out = Memory { ram: Ranges::new(), reserved: Ranges::new(), initrd: None, args: Args::new() };
     let (mut initrd_start, mut initrd_end) = (None, None);
     let mut at = rsvmap;
     loop {
@@ -217,6 +261,7 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
                     // Either one or two cells, whatever #address-cells says.
                     b"linux,initrd-start" if stack[node] == Node::Chosen => initrd_start = Some(cells(value, 0, len as u32 / 4).ok_or(BAD)?),
                     b"linux,initrd-end" if stack[node] == Node::Chosen => initrd_end = Some(cells(value, 0, len as u32 / 4).ok_or(BAD)?),
+                    b"bootargs" if stack[node] == Node::Chosen => out.args = Args::from_cmdline(value),
                     _ => {}
                 }
             }

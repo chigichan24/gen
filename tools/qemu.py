@@ -151,6 +151,8 @@ def main():
                     help="a guest bundle for gen's hypervisor (implies --el2; built in gen-AppFunctions)")
     ap.add_argument("--guest-initrd", metavar="BUNDLE",
                     help="pass a guest bundle as the initial RAM disk, as a phone's bootloader does (implies --el2)")
+    ap.add_argument("--args", metavar="WORDS",
+                    help="gen's boot arguments (/chosen bootargs), e.g. 'gen.guest_disk=super'; boots as an Image")
     ap.add_argument("--guest-gib", type=int, default=0, metavar="N",
                     help="give the guest N GiB more RAM (1-4; QEMU gets 1 GiB + N GiB)")
     ap.add_argument("--guest-disk", metavar="FILE",
@@ -172,7 +174,7 @@ def main():
         memory = f"{1 + args.guest_gib}G"
     else:
         memory = "384M" if args.el2 else "128M"
-    if args.guest_gib or args.guest_initrd:
+    if args.guest_gib or args.guest_initrd or args.args:
         # gen learns how much RAM there is, and where the initrd is, from
         # the device tree, which QEMU passes to an Image, not to an ELF.
         with open(args.kernel, "rb") as f:
@@ -218,6 +220,7 @@ def main():
         "-qmp", f"unix:{sock},server=on,wait=off",
         "-kernel", args.kernel,
         *(["-initrd", args.guest_initrd] if args.guest_initrd else []),
+        *(["-append", args.args] if args.args else []),
     ]
     if args.model:
         cmd += [

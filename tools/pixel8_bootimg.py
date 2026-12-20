@@ -17,6 +17,7 @@ runs the image once from RAM; rebooting returns to Android. See
 docs/hardware.md for the whole procedure.
 
   tools/pixel8_bootimg.py --stock boot.img [--out gen-boot.img] [--debug] [--guest BUNDLE]
+                          [--args 'gen.guest_disk=super']
 
 With --guest, a guest bundle (built in gen-AppFunctions) follows gen's
 image in the boot image's kernel part; gen finds it there and boots it
@@ -44,9 +45,11 @@ def with_bundle(image, bundle):
     return image + b"\0" * (at - len(image)) + bundle
 
 
-def repack(stock, kernel, out, guest=None):
+def repack(stock, kernel, out, guest=None, gen_args=None):
     """Write `stock` with its kernel replaced by the raw Image `kernel`, and,
-    with `guest`, that guest bundle appended to the kernel."""
+    with `guest`, that guest bundle appended to the kernel. `gen_args`
+    (words like gen.guest_disk=super) go in the header's command line,
+    which the bootloader passes on in /chosen bootargs."""
     with open(stock, "rb") as f:
         data = f.read()
     try:
@@ -60,6 +63,15 @@ def repack(stock, kernel, out, guest=None):
         parts["kernel"] = f.read()
     if parts["kernel"][56:60] != b"ARM\x64":
         raise SystemExit(f"{kernel}: not an arm64 Image")
+    if gen_args:
+        words = gen_args.split()
+        if not all(w.startswith("gen.") for w in words):
+            raise SystemExit(f"--args: every word must start with gen. ({gen_args!r})")
+        old = header["cmdline"].rstrip(b"\0").decode()
+        cmdline = " ".join(([old] if old else []) + words).encode()
+        if len(cmdline) >= len(header["cmdline"]) or len(" ".join(words)) > 127:
+            raise SystemExit("--args: too long")
+        header["cmdline"] = cmdline
     if guest:
         with open(guest, "rb") as f:
             bundle = f.read()
@@ -89,9 +101,10 @@ def main():
     ap.add_argument("--kernel", help="use this raw Image instead of building one")
     ap.add_argument("--debug", action="store_true", help="build the kernel without optimizations")
     ap.add_argument("--guest", metavar="BUNDLE", help="carry this guest bundle after gen's image")
+    ap.add_argument("--args", metavar="WORDS", help="gen's boot arguments, e.g. 'gen.guest_disk=super'")
     args = ap.parse_args()
     kernel = args.kernel or pixel4_bootimg.build_kernel(args.debug, board="pixel8")
-    repack(args.stock, kernel, args.out, args.guest)
+    repack(args.stock, kernel, args.out, args.guest, args.args)
     print(f"{args.out}: ready. With the phone in fastboot mode: fastboot boot {args.out}")
 
 

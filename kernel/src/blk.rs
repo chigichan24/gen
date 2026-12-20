@@ -91,3 +91,17 @@ impl Disk {
         self.request(T_OUT, sector, Buf::Out(&padded))
     }
 }
+
+impl crate::overlay::Storage for Disk {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
+    fn read(&mut self, sector: u64, count: usize) -> Result<Vec<u8>, &'static str> {
+        Disk::read(self, sector, count)
+    }
+
+    fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
+        Disk::write(self, sector, data)
+    }
+}
