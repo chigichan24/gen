@@ -745,26 +745,20 @@ fn restart() {
     crate::println!("debug bridge: restarting{}", if bootloader { " into the bootloader" } else { "" });
     #[cfg(feature = "board-pixel8")]
     if bootloader {
-        // The reason only survives a warm reset: PSCI SYSTEM_RESET is a
-        // cold one (the phone came back in Android with the reason set).
-        // Linux's syscon-reboot warm-resets gs101 by setting SWRESET_SYSTEM
-        // in the PMU's SYSTEM_CONFIGURATION; zuma's PMU is assumed to match.
+        // The bootloader reads the reason from SYSIP_DAT0 (0xfc, as on
+        // gs101), which only a warm reset keeps. PMU writes from EL2 only
+        // stick through the secure monitor (TENSOR_SMC_PMU_SEC_REG), and it
+        // refuses SWRESET_SYSTEM; PSCI SYSTEM_RESET2's architectural warm
+        // reset works (tested on the phone: Fastboot in about 16 s).
         const PMU_SYSIP_DAT0: usize = 0x1546_0810;
-        const PMU_SYSTEM_CONFIGURATION: usize = 0x1546_3a00;
-        const SWRESET_SYSTEM: u32 = 1 << 1;
         const MODE_BOOTLOADER: u32 = 0xfc;
-        // PMU writes from EL2 only stick through the secure monitor
-        // (as zuma::pmu_write and mainline's gs101-pmu do).
         let status = pmu_smc(PMU_SYSIP_DAT0, 1, MODE_BOOTLOADER as u64, 0);
         // SAFETY: the PMU's always-on block, in a device GiB of the map.
         let back = unsafe { (PMU_SYSIP_DAT0 as *const u32).read_volatile() };
         crate::println!("debug bridge: SYSIP_DAT0 = {back:#x} (monitor said {status:#x}); warm reset");
-        pmu_smc(PMU_SYSTEM_CONFIGURATION, 2, SWRESET_SYSTEM as u64, SWRESET_SYSTEM as u64);
-        let (start, freq) = counter();
-        while counter().0 - start < freq / 10 {
-            core::hint::spin_loop();
-        }
-        crate::println!("debug bridge: the warm reset did not happen; trying PSCI");
+        // PSCI SYSTEM_RESET2, reset type 0: warm reset.
+        let r = monitor([0xc400_0012, 0, 0, 0, 0]);
+        crate::println!("debug bridge: warm reset refused ({:#x}); trying a cold one", r[0]);
     }
     // QEMU's own PSCI answers HVC when there is no EL2, and SMC when gen's
     // hypervisor holds EL2; phones always have a secure monitor.

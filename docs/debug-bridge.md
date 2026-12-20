@@ -127,13 +127,16 @@ Mac. There is one USB function for the bridge and the model link
   may not let it reach gen's RAM at 0x9_0000_0000 (`usbdrd_dwc3` has
   `iommus` and `s2mpus` in the vendor device tree).
 - `adb reboot bootloader` writes the reboot reason the bootloader reads
-  (PMU SYSIP_DAT0 = 0xfc, as Linux's `syscon-reboot-mode` does on gs101)
-  and then warm-resets through the PMU (SYSTEM_CONFIGURATION 0x1546_3a00,
-  SWRESET_SYSTEM, as Linux's `syscon-reboot` does on gs101), falling back
-  to PSCI and then the watchdogs. A PSCI SYSTEM_RESET alone is a cold
-  reset: the first try on the phone came back in Android. With a working
-  reason, the whole loop runs without anyone holding a button: `adb reboot
+  (PMU SYSIP_DAT0 = 0xfc, as on gs101) through the secure monitor
+  (TENSOR_SMC_PMU_SEC_REG, since plain stores to the PMU are ignored), then
+  warm-resets with PSCI SYSTEM_RESET2. A cold reset (PSCI SYSTEM_RESET)
+  clears the reason and the phone boots Android, and the monitor refuses
+  the PMU's own SWRESET_SYSTEM. Fallbacks: SYSTEM_RESET, then the
+  watchdogs. gen's SMCs go through its hypervisor at EL2
+  (`adb shell smc [--el2] FID ...` tries one by hand). With this, the
+  whole loop runs without anyone holding a button: `adb reboot
   bootloader`, `fastboot boot gen.img`, `adb wait-for-device`, screenshot,
-  tap. If the warm reset also lands in Android, the next suspect is the
-  copy of the reason that newer Pixels keep in the PMIC (Linux's gs101
-  `nvmem-reboot-mode`, 0x800000fc).
+  tap.
+- Lesson from getting there: every SMC hung once the touch bring-up had
+  turned off HSI0's automatic clock gating (CMU_HSI0 CONTROLLER_OPTION).
+  `debug_bridge::smc_probe` after each boot stage found it.
