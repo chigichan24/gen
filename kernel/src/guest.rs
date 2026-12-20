@@ -293,13 +293,15 @@ pub fn args() -> crate::fdt_read::Args {
     unsafe { *(&raw const ARGS) }
 }
 
-/// The most the guest's writes to a read-only disk may take in RAM.
+/// The most the guest's writes to a read-only disk may take in RAM (gen's
+/// heap is 16 MiB).
 #[cfg(feature = "board-pixel8")]
-const OVERLAY_LIMIT: usize = 256 << 20;
+const OVERLAY_LIMIT: usize = 4 << 20;
 
 /// The guest's disk: the one the host gave it (QEMU), or on the Pixel 8 the
-/// partition `gen.guest_disk=NAME` names, read-only with the guest's
-/// writes kept in RAM (`overlay.rs`).
+/// partition `gen.guest_disk=NAME` names: `userdata` writable (it holds
+/// the Android guest's disk), any other read-only with the guest's writes
+/// kept in RAM (`overlay.rs`).
 fn guest_disk() -> Option<alloc::boxed::Box<dyn crate::overlay::Storage>> {
     if let Some(disk) = crate::blk::Disk::guest() {
         return Some(alloc::boxed::Box::new(disk));
@@ -308,6 +310,10 @@ fn guest_disk() -> Option<alloc::boxed::Box<dyn crate::overlay::Storage>> {
     let name = args.get("guest_disk")?;
     #[cfg(feature = "board-pixel8")]
     match crate::ufs::Partition::find(name) {
+        Ok(p) if p.writable => {
+            crate::println!("gen: the guest's disk is the phone's {name} partition, writable");
+            return Some(alloc::boxed::Box::new(p));
+        }
         Ok(p) => {
             crate::println!("gen: the guest's disk is the phone's {name} partition, read-only (writes stay in RAM)");
             return Some(alloc::boxed::Box::new(crate::overlay::Overlay::new(p, OVERLAY_LIMIT)));

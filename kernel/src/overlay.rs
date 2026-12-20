@@ -29,6 +29,10 @@ pub trait Storage {
     fn read(&mut self, sector: u64, count: usize) -> Result<Vec<u8>, &'static str>;
     /// Write whole sectors at `sector`; the caller checked the range.
     fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), &'static str>;
+    /// Make finished writes durable.
+    fn flush(&mut self) -> Result<(), &'static str> {
+        Ok(())
+    }
 }
 
 /// `base`, read-only, with the guest's writes kept in RAM.

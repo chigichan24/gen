@@ -7,8 +7,10 @@
 //! `zuma_ufs_drvs`, drivers/phy/samsung/phy-zumapro-ufs.c, as in
 //! github.com/derekross/linux-omarchy-mobile): controller and device reset,
 //! UniPro and PHY set-up, link startup, then the UFS device's own start
-//! (NOP, fDeviceInit). After that gen sends SCSI READ (10) commands only:
-//! nothing here writes the medium.
+//! (NOP, fDeviceInit). After that gen sends SCSI READ (10) commands, and
+//! WRITE (10) / SYNCHRONIZE CACHE only for a guest disk on a partition
+//! named in `WRITABLE` (`userdata`, which the user gave to the Android
+//! guest), inside that partition's bounds.
 //!
 //! Memory: the request list, the command descriptor and the data buffer
 //! live in the bootloader's own reserved region (`abl@f8800000`, which
@@ -644,8 +646,8 @@ enum Upiu<'a> {
     Nop,
     /// opcode, IDN (flag queries).
     QueryFlag(u8, u8),
-    /// LUN, CDB, bytes to read.
-    Scsi(u8, &'a [u8], usize),
+    /// LUN, CDB, data bytes, and whether they go to the device (a write).
+    Scsi(u8, &'a [u8], usize, bool),
 }
 
 static mut TAG: u8 = 0;
@@ -673,13 +675,19 @@ fn transfer(req: Upiu) -> Result<[u8; 64], String> {
             cmd[13] = idn;
             (0, 0)
         }
-        Upiu::Scsi(lun, cdb, len) => {
+        Upiu::Scsi(lun, cdb, len, out) => {
             cmd[0] = 0x01;
-            cmd[1] = if len > 0 { 0x40 } else { 0 };
+            // Flags: R (0x40) device to host, W (0x20) host to device;
+            // UTRD data direction 2 and 1.
+            cmd[1] = match (len > 0, out) {
+                (false, _) => 0,
+                (true, false) => 0x40,
+                (true, true) => 0x20,
+            };
             cmd[2] = lun;
             cmd[12..16].copy_from_slice(&(len as u32).to_be_bytes());
             cmd[16..16 + cdb.len()].copy_from_slice(cdb);
-            (if len > 0 { 2 } else { 0 }, len)
+            (if len == 0 { 0 } else if out { 1 } else { 2 }, len)
         }
     };
     cmd[3] = tag;
@@ -742,9 +750,13 @@ fn query_flag(opcode: u8, idn: u8) -> Result<u8, String> {
 }
 
 fn scsi(lun: u8, cdb: &[u8], len: usize) -> Result<(), String> {
+    scsi_dir(lun, cdb, len, false)
+}
+
+fn scsi_dir(lun: u8, cdb: &[u8], len: usize, out: bool) -> Result<(), String> {
     let mut last = String::new();
     for _ in 0..40 {
-        let resp = transfer(Upiu::Scsi(lun, cdb, len))?;
+        let resp = transfer(Upiu::Scsi(lun, cdb, len, out))?;
         let (response, status) = (resp[6], resp[7]);
         if response == 0 && status == 0 {
             return Ok(());
@@ -787,6 +799,32 @@ pub fn copy_out(len: usize) -> Vec<u8> {
     }
     out.truncate(len);
     out
+}
+
+/// Copy `data` into the buffer with aligned word writes.
+fn copy_in(data: &[u8]) {
+    for (i, word) in data.chunks(4).enumerate() {
+        let mut b = [0u8; 4];
+        b[..word.len()].copy_from_slice(word);
+        w(BUFFER + 4 * i, u32::from_le_bytes(b));
+    }
+}
+
+/// Write `blocks` 4 KiB blocks from the buffer to `lun` at `lba` (WRITE
+/// (10)). Only `Partition::write` calls this, inside a partition named in
+/// `WRITABLE`.
+fn write_blocks(lun: u8, lba: u32, blocks: u16) -> Result<(), String> {
+    if !ready() {
+        return Err(String::from("UFS not initialized"));
+    }
+    let len = blocks as usize * BLOCK;
+    if len > BUFFER_SIZE {
+        return Err(format!("at most {} blocks at once", BUFFER_SIZE / BLOCK));
+    }
+    let lba = lba.to_be_bytes();
+    let n = blocks.to_be_bytes();
+    let cdb = [0x2a, 0, lba[0], lba[1], lba[2], lba[3], 0, n[0], n[1], 0];
+    scsi_dir(lun, &cdb, len, true)
 }
 
 /// TEST UNIT READY, then READ CAPACITY (10): (last LBA, block size).
@@ -854,12 +892,18 @@ pub fn gpt(lun: u8) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// One partition of LUN 0 as a guest's disk, read-only: writes fail, so
-/// it is used under an `overlay::Overlay`.
+/// The partitions gen may write: the one the user agreed to give the
+/// Android guest (it holds the guest's whole disk, written there with
+/// `fastboot flash userdata`). Every other partition is read-only.
+const WRITABLE: &[&str] = &["userdata"];
+
+/// One partition of LUN 0 as a guest's disk. Read-only unless its name is
+/// in `WRITABLE`; a read-only one is used under an `overlay::Overlay`.
 pub struct Partition {
     lun: u8,
     first: u64,
     blocks: u64,
+    pub writable: bool,
 }
 
 impl Partition {
@@ -873,7 +917,8 @@ impl Partition {
             .into_iter()
             .find(|e| e.name == name)
             .ok_or_else(|| format!("no partition {name} in LUN 0"))?;
-        Ok(Partition { lun: 0, first: e.first, blocks: e.last + 1 - e.first })
+        let writable = WRITABLE.contains(&name);
+        Ok(Partition { lun: 0, first: e.first, blocks: e.last + 1 - e.first, writable })
     }
 }
 
@@ -908,7 +953,61 @@ impl crate::overlay::Storage for Partition {
         Ok(bytes)
     }
 
-    fn write(&mut self, _sector: u64, _data: &[u8]) -> Result<(), &'static str> {
-        Err("gen does not write the phone's storage")
+    fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
+        const SECTOR: usize = crate::overlay::SECTOR;
+        const PER_BLOCK: u64 = (BLOCK / SECTOR) as u64;
+        if !self.writable {
+            return Err("gen does not write this partition");
+        }
+        if data.len() % SECTOR != 0 {
+            return Err("not whole sectors");
+        }
+        let end = sector + (data.len() / SECTOR) as u64;
+        if end > self.sectors() {
+            return Err("past the end of the partition");
+        }
+        // Whole 4 KiB blocks, a buffer at a time; a block the write only
+        // partly covers is read first.
+        let (first, last) = (sector / PER_BLOCK, end.div_ceil(PER_BLOCK));
+        let mut b = first;
+        while b < last {
+            let n = (last - b).min((BUFFER_SIZE / BLOCK) as u64);
+            // The sectors of this run, and where they are in `data`.
+            let (from, to) = (sector.max(b * PER_BLOCK), end.min((b + n) * PER_BLOCK));
+            let whole = from == b * PER_BLOCK && to == (b + n) * PER_BLOCK;
+            let lba = self.first + b;
+            // The partition's own bounds, checked again where it matters.
+            if b + n > self.blocks || lba + n > u32::MAX as u64 {
+                return Err("LBA out of range");
+            }
+            let mut bytes = if whole {
+                alloc::vec![0u8; n as usize * BLOCK]
+            } else {
+                read(self.lun, lba as u32, n as u16).map_err(|_| "UFS read failed")?;
+                copy_out(n as usize * BLOCK)
+            };
+            let at = ((from - b * PER_BLOCK) as usize) * SECTOR;
+            let src = ((from - sector) as usize) * SECTOR;
+            let len = ((to - from) as usize) * SECTOR;
+            bytes[at..at + len].copy_from_slice(&data[src..src + len]);
+            copy_in(&bytes);
+            if let Err(e) = write_blocks(self.lun, lba as u32, n as u16) {
+                crate::println!("ufs: write LBA {lba} x{n}: {e}");
+                return Err("UFS write failed");
+            }
+            b += n;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), &'static str> {
+        if !self.writable {
+            return Ok(());
+        }
+        // SYNCHRONIZE CACHE (10), the whole LUN.
+        scsi(self.lun, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0).map_err(|e| {
+            crate::println!("ufs: synchronize cache: {e}");
+            "UFS flush failed"
+        })
     }
 }

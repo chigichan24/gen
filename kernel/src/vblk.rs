@@ -76,7 +76,7 @@ impl VirtioBlk {
                 }
                 Some((S_OK, written))
             }
-            T_FLUSH => Some((S_OK, 0)), // gen's own writes complete before it answers
+            T_FLUSH => Some((if self.disk.flush().is_ok() { S_OK } else { S_IOERR }, 0)),
             T_GET_ID => {
                 let Some(b) = data.first().filter(|b| b.writable) else { return None };
                 let n = ID.len().min(b.len as usize);
