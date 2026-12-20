@@ -1,59 +1,119 @@
 # gen
 
-A mobile operating system that ships almost nothing and generates what the
-user needs at the moment they need it.
+gen is an experimental operating system for phones that ships almost
+nothing. It has no apps and no app store. When you ask for something, it
+generates the screen and the code that moment needs, keeps what proved
+useful, and lets the rest go.
 
-- Screens are [A2UI](https://github.com/google/A2UI) surfaces.
-- Capabilities are [AppFunctions](https://developer.android.com/ai/appfunctions)-shaped Functions.
-- When a needed Function does not exist, the call faults and the system
-  generates an isolated program, a Cell, to implement it.
-- Existing Android apps can be used too: an optional external provider runs
-  them in an isolated guest, and gen calls their AppFunctions where they
-  exist ([docs/providers.md](docs/providers.md),
-  [gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions)).
+It is a new kernel written from scratch in Rust for AArch64. It runs on
+QEMU and on a real Google Pixel 8, and its core also runs in your browser.
 
-**[Try it in your browser](https://chigichan24.github.io/gen/):** the
-kernel's Generator, Store and A2UI renderer compiled to WebAssembly, with
-generated Cells run as AArch64 machine code under the kernel's isolation
-rules. The site is built from [site/](site/) by `site/build.sh`.
+**[Try it in your browser](https://chigichan24.github.io/gen/)** ·
+**[Learn how it works](https://chigichan24.github.io/gen/learn/)**
 
-Read [docs/concepts.md](docs/concepts.md) for the design,
-[docs/roadmap.md](docs/roadmap.md) for the plan,
-[docs/verification.md](docs/verification.md) for what is proved (Kani for
-isolation, Lean proofs for generated Cells),
-[docs/prior-art.md](docs/prior-art.md) for the research behind it, and
-[docs/compatibility.md](docs/compatibility.md) for what compatibility with
-A2UI and Android AppFunctions means and how it is checked
-(`tools/conformance.py`), [docs/providers.md](docs/providers.md) for
-how gen calls the AppFunctions of existing apps, and
-[docs/hardware.md](docs/hardware.md) for running it on a phone (Pixel 8, Pixel 4), and
-[docs/debug-bridge.md](docs/debug-bridge.md) for driving it from a host with
-`adb` (screenshots, taps, memory) so an agent can test it unattended.
+| On a Pixel 8 | Generated on demand | Japanese and Chinese glyphs, side by side |
+| --- | --- | --- |
+| ![gen's home screen on a Pixel 8](docs/images/pixel8-home.jpg) | ![A tap counter the model generated](docs/images/counter.png) | ![The same characters in ja, zh-Hans, zh-Hant and ko](docs/images/han-unification.png) |
 
-## Status
+## The idea
 
-Roadmap steps 0 to 8 are done, and step 9 (existing apps) is in progress. On QEMU `virt` (AArch64) the kernel draws A2UI
-surfaces on virtio-gpu and sends every tap or typed line to the Generator,
-which asks a model for the next screen through a swappable model backend.
-When the model calls a Function that does not exist, the call faults: the
-Generator has a Cell written, assembled, test-run at EL0 and registered, then
-retries the call. Generated Cells and the last screen are kept on a
-virtio-blk disk, so they survive a reboot; Cells nobody uses are evicted.
+If everything beyond a small core is built only when it is needed, the
+system stays minimal by construction, and over time it holds exactly what
+its user needed.
 
-| Home | Same characters in ja, zh-Hans, zh-Hant, ko |
-| --- | --- |
-| ![The home surface](docs/images/home-surface.png) | ![Han unification](docs/images/han-unification.png) |
+gen does not invent its own formats. Two existing, declarative standards
+are its native interfaces:
 
-Text is UTF-8 end to end, and Chinese, Japanese and Korean are first-class:
-each locale is drawn with its own glyphs for unified Han characters. See
-[docs/text.md](docs/text.md).
+- **Screens are [A2UI](https://github.com/google/A2UI) surfaces.** A model
+  describes UI as JSON built from a known catalog of components, and gen's
+  own renderer draws it. Generated code never draws pixels.
+- **Capabilities are [Android AppFunctions](https://developer.android.com/ai/appfunctions).**
+  Everything the system can do is a typed, described Function with an id
+  such as `clock#now`.
+
+When the model calls a Function that does not exist, the call
+**faults**, the way a missing page faults in a classic kernel. gen then has
+the model write a **Cell**, a small native AArch64 program, test-runs it
+unprivileged, registers it and retries the call. That is how a system that
+starts empty still does what you ask.
+
+## What gen does today
+
+- **Generates apps as you use it.** A tap or a typed line goes to the
+  Generator, which asks a model for the next screen. Missing Functions are
+  generated as Cells, checked in a test run, repaired by the model when
+  they fail, and kept on disk across reboots. Unused Cells are evicted.
+- **Runs on a real phone.** On a Pixel 8, gen boots with `fastboot boot`
+  (nothing is written to the phone), draws on the panel, reads the touch
+  screen and the keys, and talks to a Mac over USB. A tap on the phone has
+  generated a working app there.
+- **Lets an agent test it alone.** gen speaks the adb protocol, so a host
+  (or Claude) can take screenshots, tap, type, read memory and reboot the
+  phone into the bootloader, then boot a new build, with nobody touching
+  the phone.
+- **Keeps generated code in a box.** A Cell runs at EL0 in its own memory
+  window and reaches the kernel only through three system calls. The
+  isolation rules are proved for every input with Kani.
+- **Can prove what a Cell does.** For a Function with a specification, the
+  model must hand in a Lean proof with its code, and you can confirm what
+  "correct" means on a screen before the Cell is accepted.
+- **Leaves permissions to you.** Apps run only after you allow them, on a
+  screen that gen draws itself and the model cannot imitate.
+- **Calls real Android apps.** gen's hypervisor runs Android as an isolated
+  guest VM, and gen calls the AppFunctions of the apps inside it, so a
+  Function an installed app already offers is called instead of generated.
+  This works on QEMU today.
+- **Gets Chinese, Japanese and Korean right.** Each language is drawn with
+  its own glyphs for unified Han characters.
+- **Stays compatible.** The A2UI project's conformance suites and
+  Android's AppFunctions golden files are run against the kernel on every
+  push.
+
+## Where it is going
+
+- **Android on the phone.** The Android guest boots under gen on QEMU; the
+  next step is the same on the Pixel 8 ([plan](docs/hypervisor.md#real-hardware)).
+- **A model on the device.** The model sits behind one small interface and
+  runs on a computer today (Claude, or a deterministic fake). An on-device
+  backend is meant to replace it.
+- **Standing on its own.** Typing on the phone, networking, and the rest
+  of what a phone needs, each built when something needs it.
+
+## Running it
+
+In a browser: open the [demo](https://chigichan24.github.io/gen/). The
+kernel's Generator, Store and renderer run there as WebAssembly, and Cells
+run as AArch64 machine code under the same isolation rules.
+
+On QEMU (needs Rust with the `aarch64-unknown-none` target and
+`qemu-system-aarch64`):
 
 ```sh
 cargo build --manifest-path kernel/Cargo.toml
 tools/qemu.py --model fake --tap 180,204 --screenshot screen.png
 ```
 
-See [docs/roadmap.md](docs/roadmap.md#running-the-kernel) for more ways to run it.
+On a Pixel 8: see [docs/hardware.md](docs/hardware.md).
+
+## Documentation
+
+| Read | For |
+| --- | --- |
+| [docs/concepts.md](docs/concepts.md) | The design: Intent, Surface, Function, Catalog, Cell, Generator, Store |
+| [docs/running.md](docs/running.md) | Every way to run gen on QEMU, with what to expect |
+| [docs/status.md](docs/status.md) | What works where, and what is next |
+| [docs/hardware.md](docs/hardware.md) | Running gen on a Pixel 8 |
+| [docs/debug-bridge.md](docs/debug-bridge.md) | Driving gen from a host with `adb` |
+| [docs/verification.md](docs/verification.md) | Kani isolation proofs, proof-carrying Cells, contracts |
+| [docs/compatibility.md](docs/compatibility.md) | What compatibility with A2UI and AppFunctions means, and the conformance harness |
+| [docs/providers.md](docs/providers.md) | Calling the AppFunctions of existing apps |
+| [docs/hypervisor.md](docs/hypervisor.md) | gen's EL2 hypervisor and the Android guest |
+| [docs/text.md](docs/text.md) | Text, fonts and per-language glyphs |
+| [docs/prior-art.md](docs/prior-art.md) | The research behind the design, and what was adopted or rejected |
+
+The Android guest images and the bridge that calls AppFunctions inside
+Android live in [gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions).
+The demo site is built from [site/](site/) by `site/build.sh`.
 
 ## License
 
