@@ -281,146 +281,12 @@ impl Spi {
         done && buf == sent
     }
 
-    /// Check the port works with the controller's loopback, trying what
-    /// might hold it in slave mode.
+    /// Check the port works with the controller's loopback.
     pub fn selftest(&self) -> bool {
-        crate::debug_bridge::smc_probe("spi init");
-        compare_usi1();
-        crate::debug_bridge::smc_probe("usi1 loopback");
-        self.probe_master();
-        crate::debug_bridge::smc_probe("hsi0 option");
-        if self.loopback_ok() {
-            crate::debug_bridge::smc_probe("spi loopback");
-            return true;
-        }
-        // sysreg_hsi0 + 0x1010 reads 0x30 and no driver names it: see
-        // whether either bit is what holds USI2's CH_CFG bit 4.
-        let odd = 0x1102_1010;
-        let was = r32(odd);
-        for bit in [4u32, 5] {
-            w32(odd, was & !(1 << bit));
-            w32(CH_CFG, 0);
-            println!("sysreg 1010 {:#x}: ch_cfg zero->{:#x}", r32(odd), r32(CH_CFG));
-        }
-        w32(odd, 0);
-        w32(CH_CFG, 0);
-        let cleared = r32(CH_CFG) & 0x10 == 0;
-        println!("sysreg 1010 {:#x}: ch_cfg zero->{:#x}", r32(odd), r32(CH_CFG));
-        if cleared {
-            TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
-            if self.loopback_ok() {
-                return true;
-            }
-        }
-        w32(odd, was);
-        // The IP clock may not reach the core: force every gate of the
-        // HSI0 CMU on (MANUAL | CG_VAL), as with HWACG disabled.
-        let mut forced = 0;
-        for off in (0x2000..=0x2128).step_by(4) {
-            let g = CMU_HSI0 + off;
-            let v = r32(g);
-            if v & (GATE_MANUAL | GATE_ON) != GATE_MANUAL | GATE_ON {
-                w32(g, v | GATE_MANUAL | GATE_ON);
-                forced += 1;
-            }
-        }
-        println!("cmu: forced {forced} hsi0 gates on");
-        TIMEOUT_LOGGED.store(false, core::sync::atomic::Ordering::Relaxed);
-        w32(CH_CFG, 0);
-        println!("spi: ch_cfg zero->{:#x}", r32(CH_CFG));
         self.loopback_ok()
     }
 }
 
-impl Spi {
-    /// CH_CFG bit 4 (slave) reads back 1 whatever is written (reset order,
-    /// USI reset, SW_RST and CLK_CFG ENCLK made no difference). Dump the
-    /// registers around it and turn HSI0 automatic clock gating off.
-    fn probe_master(&self) {
-        let mut line = [0u32; 8];
-        for (i, v) in line.iter_mut().enumerate() {
-            // 0x1C is RX_DATA: reading it pops the FIFO, so skip it.
-            *v = if i == 7 { 0 } else { r32(SPI + i * 4) };
-        }
-        println!("spi: regs 00-18 {:x?}", &line[..7]);
-        println!(
-            "spi: 20 {:#x} 24 {:#x} 28 {:#x} 2c {:#x} c0 {:#x} c4 {:#x} c8 {:#x} cc {:#x}",
-            r32(SPI + 0x20),
-            r32(SPI + 0x24),
-            r32(SPI + 0x28),
-            r32(SPI + 0x2C),
-            r32(SPI + 0xC0),
-            r32(USI_CON),
-            r32(USI_OPTION),
-            r32(SPI + 0xCC)
-        );
-        // sysreg_hsi0: print the non-zero words near the USI mode register.
-        for base in [0x1102_0000usize, 0x1102_1000] {
-            let mut n = 0;
-            for off in (0..0x100).step_by(4) {
-                let v = r32(base + off);
-                if v != 0 && n < 12 {
-                    crate::print!("{:x}={v:#x} ", base + off);
-                    n += 1;
-                }
-            }
-            println!("(sysreg {base:#x}: {n} shown)");
-        }
-        // HSI0 CMU automatic clock gating (CONTROLLER_OPTION bits 28/29)
-        // off, so the manual gates are what counts. Nothing else in gen
-        // uses HSI0 (it is USB's block).
-        let option = r32(CMU_HSI0 + 0x800);
-        w32(CMU_HSI0 + 0x800, option & !(0x3 << 28));
-        println!("cmu: hsi0 option {option:#x} -> {:#x}", r32(CMU_HSI0 + 0x800));
-    }
-}
-
-/// The same bring-up on USI1 of HSI0 (spi_19, the speaker amplifier's
-/// port), to see whether its CH_CFG bit 4 also sticks at 1 and whether
-/// its shifter runs in loopback.
-fn compare_usi1() {
-    const BASE: usize = 0x111C_0000;
-    for g in [0x211C, 0x20F4, 0x20F8, 0x20B0] {
-        rmw(CMU_HSI0 + g, GATE_MANUAL | GATE_ON, GATE_MANUAL | GATE_ON);
-    }
-    w32(CMU_HSI0 + 0x30C8, 0x2);
-    rmw(CMU_HSI0 + 0x1018, 1, 1);
-    rmw(CMU_HSI0 + 0x1818, 0xf, 0);
-    delay_us(10);
-    let mode = r32(0x1102_1018);
-    let ch0 = r32(BASE);
-    rmw(0x1102_1018, 0x7, USI_MODE_SPI);
-    w32(BASE + 0xC4, 1);
-    delay_us(10);
-    w32(BASE + 0xC4, 0);
-    delay_us(10);
-    w32(BASE + 0x0C, 1); // CS inactive while setting up
-    w32(BASE, 0);
-    let zero = r32(BASE);
-    // Loopback of 2 bytes.
-    w32(BASE + 0x20, 0);
-    w32(BASE + 0x20, (1 << 16) | 2);
-    w32(BASE + 0x08, (0x3ff << 19) | (1 << 3));
-    w32(BASE + 0x18, 0x5a);
-    w32(BASE + 0x18, 0xa5);
-    // Manual chip select must be active or the master never shifts. Two
-    // bytes are not a whole command for the amplifier, so it ignores them.
-    w32(BASE + 0x0C, 0);
-    w32(BASE, TXCH_ON | RXCH_ON);
-    let done = wait_for(10_000, || (r32(BASE + 0x14) >> 15) & 0x7f >= 2);
-    let status = r32(BASE + 0x14);
-    w32(BASE + 0x0C, 1);
-    w32(BASE, SW_RST);
-    w32(BASE, 0);
-    w32(BASE + 0x08, 0);
-    w32(BASE + 0x20, 0);
-    w32(BASE + 0xC4, 1);
-    w32(0x1102_1018, mode);
-    println!(
-        "usi1: was mode {mode:#x} ch {ch0:#x}; zero->{zero:#x}, loopback {} status {status:#x}",
-        if done { "ok" } else { "timeout" }
-    );
-}
 
 /// Raw pin states for the bring-up log.
 pub fn log_touch_pins(when: &str) {
@@ -600,16 +466,13 @@ pub fn touch_power_on() -> bool {
     );
     TOUCH_IRQ.set_function(INPUT);
     touch_reset(false);
-    crate::debug_bridge::smc_probe("touch reset low");
     crate::goodix::progress();
     let Some(acpm) = Acpm::pmic() else {
         println!("acpm: no usable PMIC channel");
         return false;
     };
     let mut pmic = Pmic(acpm);
-    crate::debug_bridge::smc_probe("acpm channel");
     let (l25, l4) = (pmic.read(LDO25M), pmic.read(LDO4M));
-    crate::debug_bridge::smc_probe("pmic read");
     println!("pmic: LDO25M {l25:?} LDO4M {l4:?}");
     crate::goodix::progress();
     if l25.is_none() || l4.is_none() {
@@ -620,19 +483,16 @@ pub fn touch_power_on() -> bool {
         println!("pmic: LDO25M refused");
         return false;
     }
-    crate::debug_bridge::smc_probe("LDO25M on");
     delay_us(3000);
     if !pmic.ldo_on(LDO4M, 60) {
         println!("pmic: LDO4M refused");
         return false;
     }
-    crate::debug_bridge::smc_probe("LDO4M on");
     delay_us(15_000);
     println!("pmic: LDO25M {:?} LDO4M {:?}", pmic.read(LDO25M), pmic.read(LDO4M));
     touch_reset(true);
     delay_us(4000);
     log_touch_pins("after reset");
-    crate::debug_bridge::smc_probe("touch reset high");
     true
 }
 

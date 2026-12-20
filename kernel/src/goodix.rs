@@ -45,7 +45,6 @@ impl Touch {
             ok
         });
         println!("touch: bus check {}", if confirmed { "ok" } else { "failed" });
-        crate::debug_bridge::smc_probe("goodix confirm");
         progress();
         zuma::delay_us(100_000);
         zuma::log_touch_pins("after 100 ms");
