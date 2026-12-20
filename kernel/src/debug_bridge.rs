@@ -62,6 +62,20 @@ pub fn early_smc_probe() {
     crate::println!("gen: early SMC through EL2: SMCCC_VERSION -> {:#x}", r[0]);
 }
 
+/// Bisect which part of gen's start breaks SMCs on the Pixel 8: ask the
+/// monitor its version again after `stage`. The line naming the stage is
+/// on screen before the call, so a hang shows where it happened. Only on
+/// the Pixel 8; a no-op elsewhere.
+pub fn smc_probe(stage: &str) {
+    if !cfg!(feature = "board-pixel8") || !crate::hyp::available() {
+        return;
+    }
+    crate::println!("smc probe: after {stage} ...");
+    crate::screen_log::show("smc probe", false);
+    let r = crate::hyp::smc([0x8000_0000, 0, 0, 0, 0]);
+    crate::println!("smc probe: after {stage}: {:#x}", r[0]);
+}
+
 /// Something the host asked gen's shell to do.
 pub enum Event {
     /// A tap at gen's logical surface coordinates.

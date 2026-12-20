@@ -189,6 +189,7 @@ extern "C" fn kmain(device_tree: usize) -> ! {
 
     exceptions::init();
     mmu::init(guest_gibs);
+    debug_bridge::smc_probe("the MMU");
     println!(
         "gen: MMU on, user window {:#x} ({} KiB)",
         mmu::USER_WINDOW,
@@ -205,12 +206,14 @@ extern "C" fn kmain(device_tree: usize) -> ! {
 
     gic::init();
     println!("gen: interrupt controller GICv{}", gic::version());
+    debug_bridge::smc_probe("the GIC");
     timer::init();
     irq::enable();
     while timer::ticks() < 3 {
         // SAFETY: sleeps until the next interrupt.
         unsafe { asm!("wfi") };
     }
+    debug_bridge::smc_probe("the timer and interrupts");
     println!(
         "gen: timer ticked {} times at {} Hz (timer: {})",
         timer::ticks(),
@@ -229,6 +232,7 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     );
     println!("gen: running Cell 'hello'");
     println!("gen: -> {}", cell::run(cells_builtin::hello(), &[]));
+    debug_bridge::smc_probe("a Cell at EL0");
     isolation_self_test();
     // A guest has the virtual timer, so gen must tick with the physical one.
     let tick_physical = matches!(board::TIMER, board::Timer::Physical { .. });
@@ -237,6 +241,7 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     }
     if hyp::available() && tick_physical {
         hyp::init();
+    debug_bridge::smc_probe("hyp::init");
         println!("gen: hypervisor at EL2, guest RAM {:#x}..{:#x}", isolation::GUEST_RAM_START, isolation::GUEST_RAM_END);
         if mmu::guest_gibs() > 0 {
             println!(
@@ -246,8 +251,10 @@ extern "C" fn kmain(device_tree: usize) -> ! {
             );
         }
         vm::self_test();
+    debug_bridge::smc_probe("the guest self test");
         gic::enable(vm::TIMER_IRQ);
         boot_guest();
+    debug_bridge::smc_probe("boot_guest");
     }
 
     device_functions::register_all(function::registry());
@@ -271,12 +278,14 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     conformance::boot();
 
     debug_bridge::init();
+    debug_bridge::smc_probe("the debug bridge (USB)");
     if board::FRAMEBUFFER.is_some() {
         screen_log::show("gen is starting", false);
     }
     let gpu = gpu::Gpu::init(generator::SCREEN_WIDTH, generator::SCREEN_HEIGHT);
     #[cfg_attr(not(feature = "board-pixel8"), allow(unused_mut))]
     let mut input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
+    debug_bridge::smc_probe("the display and touch");
     #[cfg(feature = "board-pixel8")]
     {
         zuma::log_usb_state();
