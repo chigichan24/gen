@@ -24,8 +24,12 @@ the phone, and it is driven from a Mac over the USB cable.
 - **Unattended rounds.** `adb reboot bootloader` takes the phone back to
   Fastboot by itself, so a host can boot a new build, look and tap with
   nobody at the phone: about 66 s per round.
+- **Storage, read-only.** gen brings up the phone's UFS flash itself and
+  reads it with SCSI READ (10); it never writes it. A guest gets a
+  partition as its disk (`gen.guest_disk=super`), with its writes kept in
+  gen's RAM. The link runs in PWM-G1 only, about 0.5 MB/s.
 
-Not yet: storage (so the Store does not persist on the phone), a clock,
+Not yet: writable storage (so the Store does not persist on the phone), a clock,
 the network, typing on the phone itself, more than one CPU core, and an
 Android guest ([hypervisor.md](hypervisor.md#real-hardware)).
 
@@ -179,6 +183,19 @@ Facts confirmed on the phone, for whoever touches the Pixel 8 board
   written through the secure monitor, then PSCI SYSTEM_RESET2 warm-resets.
   A cold reset clears the reason, and the monitor refuses the PMU's own
   SWRESET.
+- **UFS.** Exynos UFSHCI at 0x1320_0000 (vendor registers +0x1100, PHY
+  +0x4000, UniPro 0x1328_0000), set up as mainline Linux's `zuma` driver
+  does (`kernel/src/ufs.rs`). The bootloader hands over with the link in
+  Hibern8, the device held in reset and its VCC off (GPIO gpp0-1 at
+  0x1084_0000), so gen resets everything and starts the link again. The
+  request list and data buffer live in the bootloader's reserved region
+  at 0xf880_0000, which the UFS DMA reaches. LUN 0 has 4 KiB blocks and
+  Android's partitions (`super` 8136 MiB, `userdata` about 110 GiB);
+  LUNs 1 and 2 the bootloaders, LUN 3 device info. Changing to HS-G4 or
+  HS-G3 rate B fails (power mode status 5, a PHY adapter error) and PWM-G4
+  fails (status 4); after a failure no request completes until gen starts
+  over. The bootloader itself reaches HS, so a step is still missing.
+  Debug bridge: `adb shell ufs init|status|gpt LUN|read LUN LBA BLOCKS`.
 - **Never clear CMU_HSI0 CONTROLLER_OPTION bits 28 and 29** (automatic
   clock gating): after that write no SMC returns from the monitor, not even
   SMCCC_VERSION.

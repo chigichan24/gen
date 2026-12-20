@@ -308,10 +308,17 @@ On the Pixel 8 gen enters at EL2, and its SMCs already pass through
    is uncached and took long enough (about a minute for the board's 50 MiB
    of ramdisks) that the board's power firmware stopped answering and the
    phone reset.
-4. **A disk.** The Android guest's images are larger than what Fastboot
-   can send to RAM; the plan is to read them from the phone's UFS storage
-   (the `userdata` partition), read-only at first.
-5. **Android, then a real app's AppFunction**, as M4 did on QEMU. Android
+4. **A disk.** Done, read-only. The Android guest's images are larger
+   than what Fastboot can send to RAM, so gen reads them from the phone's
+   UFS storage (`ufs.rs`). The boot argument `gen.guest_disk=NAME`
+   (`tools/pixel8_bootimg.py --args`) gives the guest that partition of
+   LUN 0 as its virtio disk; its writes stay in gen's RAM (`overlay.rs`),
+   so the phone is never changed. The busybox guest reads the phone's
+   `super` partition this way. Still slow: the link runs at PWM-G1, about
+   0.5 MB/s, until the change to high speed works.
+5. **Android, then a real app's AppFunction**, as M4 did on QEMU. The
+   Cuttlefish images go to the phone's `userdata` partition, which erases
+   the phone's own Android data. Android
    runs headless; gen keeps the screen.
 
 `tools/qemu.py --guest-initrd BUNDLE` passes a bundle as the initial RAM
