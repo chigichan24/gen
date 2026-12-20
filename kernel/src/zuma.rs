@@ -682,3 +682,50 @@ pub fn on_tick() -> bool {
     }
     false
 }
+
+// --- USB (HSI0): what the bootloader leaves behind ------------------------
+
+/// The USB control block (Exynos 2200 link registers) and the DWC3 core.
+const USB_CTRL: usize = 0x1110_0000;
+const USB_EUSB2: usize = 0x1111_0000;
+const DWC3: usize = 0x1121_0000;
+
+/// Log the USB link and DWC3 state as the bootloader left it (after
+/// `fastboot boot` its Fastboot gadget was running). Reading the DWC3
+/// while the link is held in reset hangs the bus, so check that first.
+pub fn log_usb_state() {
+    let clkrst = r32(USB_CTRL + 0x0C);
+    println!(
+        "usb: ctrl linkctrl {:#x} clkrst {clkrst:#x} utmi {:#x} hsp_misc {:#x}",
+        r32(USB_CTRL + 0x04),
+        r32(USB_CTRL + 0x10),
+        r32(USB_CTRL + 0x114)
+    );
+    let mut eusb = [0u32; 8];
+    for (i, v) in eusb.iter_mut().enumerate() {
+        *v = r32(USB_EUSB2 + i * 4);
+    }
+    println!("usb: eusb2 00-1c {eusb:x?}");
+    if clkrst & 1 != 0 {
+        println!("usb: link in reset; not touching the DWC3");
+        return;
+    }
+    println!(
+        "usb: dwc3 id {:#x} gctl {:#x} gsts {:#x} dcfg {:#x} dctl {:#x} dsts {:#x}",
+        r32(DWC3 + 0xC120),
+        r32(DWC3 + 0xC110),
+        r32(DWC3 + 0xC118),
+        r32(DWC3 + 0xC700),
+        r32(DWC3 + 0xC704),
+        r32(DWC3 + 0xC70C)
+    );
+    println!(
+        "usb: dwc3 gusb2phycfg {:#x} gevntadr {:#x}_{:#x} size {:#x} count {:#x} dalepena {:#x}",
+        r32(DWC3 + 0xC200),
+        r32(DWC3 + 0xC404),
+        r32(DWC3 + 0xC400),
+        r32(DWC3 + 0xC408),
+        r32(DWC3 + 0xC40C),
+        r32(DWC3 + 0xC720)
+    );
+}

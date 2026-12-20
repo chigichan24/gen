@@ -276,6 +276,7 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     let mut input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
     #[cfg(feature = "board-pixel8")]
     {
+        zuma::log_usb_state();
         zuma::hold_log(120);
         if let Some(input::Input::Goodix { touch, .. }) = input.as_mut() {
             touch.show_events(120);
