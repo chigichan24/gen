@@ -284,9 +284,13 @@ impl Spi {
     /// Check the port works with the controller's loopback, trying what
     /// might hold it in slave mode.
     pub fn selftest(&self) -> bool {
+        crate::debug_bridge::smc_probe("spi init");
         compare_usi1();
+        crate::debug_bridge::smc_probe("usi1 loopback");
         self.probe_master();
+        crate::debug_bridge::smc_probe("hsi0 option");
         if self.loopback_ok() {
+            crate::debug_bridge::smc_probe("spi loopback");
             return true;
         }
         // sysreg_hsi0 + 0x1010 reads 0x30 and no driver names it: see
@@ -596,13 +600,16 @@ pub fn touch_power_on() -> bool {
     );
     TOUCH_IRQ.set_function(INPUT);
     touch_reset(false);
+    crate::debug_bridge::smc_probe("touch reset low");
     crate::goodix::progress();
     let Some(acpm) = Acpm::pmic() else {
         println!("acpm: no usable PMIC channel");
         return false;
     };
     let mut pmic = Pmic(acpm);
+    crate::debug_bridge::smc_probe("acpm channel");
     let (l25, l4) = (pmic.read(LDO25M), pmic.read(LDO4M));
+    crate::debug_bridge::smc_probe("pmic read");
     println!("pmic: LDO25M {l25:?} LDO4M {l4:?}");
     crate::goodix::progress();
     if l25.is_none() || l4.is_none() {
@@ -613,16 +620,19 @@ pub fn touch_power_on() -> bool {
         println!("pmic: LDO25M refused");
         return false;
     }
+    crate::debug_bridge::smc_probe("LDO25M on");
     delay_us(3000);
     if !pmic.ldo_on(LDO4M, 60) {
         println!("pmic: LDO4M refused");
         return false;
     }
+    crate::debug_bridge::smc_probe("LDO4M on");
     delay_us(15_000);
     println!("pmic: LDO25M {:?} LDO4M {:?}", pmic.read(LDO25M), pmic.read(LDO4M));
     touch_reset(true);
     delay_us(4000);
     log_touch_pins("after reset");
+    crate::debug_bridge::smc_probe("touch reset high");
     true
 }
 
