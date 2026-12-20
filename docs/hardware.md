@@ -121,8 +121,31 @@ timeout). Its /memory node lists only the first bank; the bootloader fills
 in the rest at boot. It has no simple-framebuffer node.
 
 Still open: whether gen
-entered at EL2 (gen shows nothing about it yet). Not done: touch and
-buttons, so gen cannot be operated on the phone yet.
+entered at EL2 (gen shows nothing about it yet).
+
+### Touch and keys (2026-12-20)
+
+Taps on the Pixel 8's screen reach gen's home surface: a button press
+shows "No model connected" (no model backend runs on the phone yet).
+
+- Keys: power gpa4-0, volume down gpa4-1, volume up gpa6-2 in the ALIVE
+  pin controller, active low. Holding volume down for 3 s restarts the
+  phone (PSCI SYSTEM_RESET, else the watchdogs); keep holding it to stop
+  in Fastboot.
+- Touch IC: Goodix Berlin (firmware "BERLIN", patch 9916R), 14-byte
+  point records, events at 0x10308, 1080 x 2400 (`kernel/src/goodix.rs`,
+  `goodix_proto.rs`; frames read from the phone are a test in `verify`).
+  Power: S2MPG14 LDO25M (1.8 V) and LDO4M (3.3 V) through ACPM IPC
+  (`zuma.rs`); reset gpp21-2, interrupt gpn0-0 (polled, not used).
+- Bus: SPI on HSI0's USI2 (spi_20, 0x111D_0000). It only worked once set
+  up exactly as mainline Linux does on zuma (derekross/linux-omarchy-mobile,
+  Pixel 8 Pro and 8a): firmware mux kept, USI2 divider 9 (about 40 MHz IP
+  clock, 10 MHz SCLK), only the source, IP and PCLK gates set manual-on
+  (RSTNSYNC and the Q-channel untouched), then SW_CONF = SPI, USI reset
+  released, CLKREQ_ON. An earlier sequence (I2C mode while leaving reset,
+  oscillator clock, all four gates and the Q-channel forced) left CH_CFG
+  bit 4 (slave) stuck at 1 and the shifter idle. The AOC touch bus
+  negotiator does not need to be asked for the bus.
 
 ## Booting gen on a Pixel 4
 
