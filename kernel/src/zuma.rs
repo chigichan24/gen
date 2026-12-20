@@ -639,7 +639,12 @@ pub fn hold_log(seconds: u64) {
     crate::screen_log::show("Pixel 8 touch bring-up", false);
     // Wait for both volume keys to be up first, then for a press.
     let released = wait_for(seconds * 1_000_000, || !pressed(KEY_VOLUME_DOWN) && !pressed(KEY_VOLUME_UP));
-    let key = released && wait_for(seconds * 1_000_000, || pressed(KEY_VOLUME_DOWN) || pressed(KEY_VOLUME_UP));
+    // Serve the USB debug bridge meanwhile, so the host can enumerate.
+    let key = released
+        && wait_for(seconds * 1_000_000, || {
+            crate::debug_bridge::service();
+            pressed(KEY_VOLUME_DOWN) || pressed(KEY_VOLUME_UP)
+        });
     println!("keys: {}", if key { "volume key pressed" } else { "timed out" });
 }
 

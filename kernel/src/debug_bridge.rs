@@ -42,18 +42,24 @@ pub enum Event {
 
 enum Link {
     Virtio(Console),
+    #[cfg(feature = "board-pixel8")]
+    Usb(crate::dwc3::Usb),
 }
 
 impl Link {
     fn read(&mut self, out: &mut Vec<u8>) {
         match self {
             Link::Virtio(c) => c.read(out),
+            #[cfg(feature = "board-pixel8")]
+            Link::Usb(u) => u.read(out),
         }
     }
 
     fn write(&mut self, bytes: &[u8]) {
         match self {
             Link::Virtio(c) => c.write(bytes),
+            #[cfg(feature = "board-pixel8")]
+            Link::Usb(u) => u.write(bytes),
         }
     }
 }
@@ -74,15 +80,25 @@ fn bridge() -> Option<&'static mut Bridge> {
 
 /// Start the bridge if the board has a transport for it.
 pub fn init() {
-    let Some(console) = Console::init_bridge() else {
+    #[cfg(feature = "board-pixel8")]
+    let usb = crate::dwc3::Usb::init().map(Link::Usb);
+    #[cfg(not(feature = "board-pixel8"))]
+    let usb = None;
+    let Some(link) = usb.or_else(|| Console::init_bridge().map(Link::Virtio)) else {
         return;
     };
     let name: String = crate::board::NAME.chars().map(|c| if c == ' ' { '_' } else { c }).collect();
     let banner = format!("ro.product.name=gen;ro.product.model={name};ro.product.device=gen;features=");
-    let b = Bridge { link: Link::Virtio(console), session: Session::new(&banner), events: VecDeque::new() };
+    match &link {
+        Link::Virtio(_) => {
+            crate::println!("debug bridge: on virtio-console (adb connect to the port tools/qemu.py --bridge opened)")
+        }
+        #[cfg(feature = "board-pixel8")]
+        Link::Usb(_) => crate::println!("debug bridge: on USB (adb devices on the host)"),
+    }
+    let b = Bridge { link, session: Session::new(&banner), events: VecDeque::new() };
     // SAFETY: see `bridge`; this runs once, before anything polls.
     unsafe { *(&raw mut BRIDGE) = Some(b) };
-    crate::println!("debug bridge: on virtio-console (adb connect to the port tools/qemu.py --bridge opened)");
 }
 
 fn counter() -> (u64, u64) {
