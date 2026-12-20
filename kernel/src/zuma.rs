@@ -642,3 +642,36 @@ pub fn hold_log(seconds: u64) {
     let key = released && wait_for(seconds * 1_000_000, || pressed(KEY_VOLUME_DOWN) || pressed(KEY_VOLUME_UP));
     println!("keys: {}", if key { "volume key pressed" } else { "timed out" });
 }
+
+/// Volume-down held this many timer ticks (10 Hz) restarts the phone; held
+/// on through the restart, the bootloader then stops in Fastboot.
+const REBOOT_HOLD_TICKS: u32 = 30;
+static VOL_DOWN_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static REBOOTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Called on every timer tick. False once a restart was asked for and the
+/// firmware did not do it: the caller then stops petting the watchdog,
+/// which restarts the phone instead.
+pub fn on_tick() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    if REBOOTING.load(Relaxed) {
+        return false;
+    }
+    if !pressed(KEY_VOLUME_DOWN) {
+        VOL_DOWN_TICKS.store(0, Relaxed);
+        return true;
+    }
+    if VOL_DOWN_TICKS.fetch_add(1, Relaxed) + 1 < REBOOT_HOLD_TICKS {
+        return true;
+    }
+    REBOOTING.store(true, Relaxed);
+    // No logging here: this runs in the interrupt handler, which must not
+    // allocate or draw.
+    // PSCI SYSTEM_RESET from EL2 to the secure monitor.
+    // SAFETY: SYSTEM_RESET does not return when it works; when it does
+    // not, x0 holds an error code and nothing else changed.
+    unsafe {
+        core::arch::asm!("smc #0", inout("x0") 0x8400_0009u64 => _, options(nostack));
+    }
+    false
+}

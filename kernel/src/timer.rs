@@ -50,6 +50,11 @@ pub fn init() {
 /// Called from the IRQ handler on every tick.
 pub fn on_tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "board-pixel8")]
+    if !crate::zuma::on_tick() {
+        arm_next_tick();
+        return;
+    }
     pet_watchdog();
     arm_next_tick();
 }
