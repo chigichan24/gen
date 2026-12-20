@@ -1,0 +1,122 @@
+# Debug bridge
+
+The debug bridge lets a host see and drive gen with nobody at the device:
+take screenshots, tap, type, read the kernel log, read and write memory,
+restart. It exists so that an agent (Claude) can run the verification loop
+on a real phone by itself: build, boot, look, tap, look again.
+
+gen speaks the [Android Debug Bridge](https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/protocol.txt)
+wire protocol, so the stock `adb` client is the host tool. Nothing new has
+to be installed on the Mac, and the commands are the ones Android
+developers already know.
+
+## Using it
+
+On QEMU, start gen with the bridge on a TCP port and connect adb to it:
+
+```sh
+cargo build --manifest-path kernel/Cargo.toml
+tools/qemu.py --model fake --bridge 5555 --interactive &
+adb connect 127.0.0.1:5555
+```
+
+Then:
+
+```sh
+adb exec-out screencap -p > screen.png   # what the screen shows, as PNG
+adb shell input tap 180 104              # tap at a screenshot pixel
+adb shell input text '買い物リストを作って'  # type a line, as on the serial console
+adb shell dmesg                          # the kernel log (last 16 KiB)
+adb shell peek 0x40080000 8              # read 32-bit words
+adb exec-out memdump 0x40080000 4096 > mem.bin
+adb shell poke ADDR VALUE                # write one 32-bit word
+adb shell wm size                        # screenshot size
+adb reboot                               # restart gen
+adb shell help                           # everything else
+```
+
+`tools/gen_screenshot.py OUT.png` saves a screenshot in one step. Where adb
+is not installed (CI), `tools/adb_client.py HOST:PORT shell ...` is a
+small client in Python, and `tools/gen_screenshot.py --tcp HOST:PORT` uses
+it. QEMU's TCP port takes one host at a time: disconnect adb
+(`adb disconnect`) before using the Python client, and the other way round.
+
+`tools/bridge_check.py` checks all of this end to end on QEMU, both with
+virtio-gpu and with the phone's display path (no virtio-gpu, gen scaled
+into a 1080 x 2280 panel).
+
+### Coordinates
+
+A screenshot is the full panel: on a phone, every pixel of the
+1080 x 2400 framebuffer, boot log included; on QEMU, the virtio-gpu
+screen. `input tap X Y` takes the same pixels and maps them onto gen's
+surface the way the touch screen does (`input.rs`), so an agent can read a
+position off a screenshot and tap it. A tap outside gen's surface is
+refused with a message.
+
+### Safety
+
+`peek`, `poke` and `memdump` read and write any mapped address. They ask
+the MMU first (the AT instruction), so an unmapped address is refused
+instead of crashing gen; device registers are read as aligned 32-bit
+words. A read of a powered-down block can still hang a real phone. This
+breaks every isolation guarantee gen makes, so the bridge is a
+development tool: on QEMU it is off unless `--bridge` is given; on the
+phone it will be off unless gen is built with it.
+
+## How it works
+
+| Piece | Where |
+| --- | --- |
+| Protocol: packets, the session, flow control, word splitting | `kernel/src/adb_proto.rs` (host-tested in `verify`) |
+| Screenshots as PNG, streamed with stored deflate blocks | `kernel/src/png.rs` (host-tested in `verify`) |
+| Commands, transports, screen access, restart | `kernel/src/debug_bridge.rs` |
+| QEMU transport: a virtio-console on its own bus | `kernel/src/console.rs`, `tools/qemu.py --bridge` |
+
+The host sends CNXN; gen answers with its banner and no AUTH (like a
+phone with `ro.adb.secure=0`). Each command is an adb stream: `shell:CMD`
+or `exec:CMD` (and `reboot:` for `adb reboot`). Output is sent one WRTE at
+a time, each acknowledged by the host's OKAY, so a 10 MB screenshot is
+produced row by row and never held twice in memory. If gen restarted while
+the host still thought it was connected, gen answers the host's next
+packet with a fresh CNXN, and adb carries on.
+
+gen services the bridge from the shell's loop, every timer tick (10 Hz),
+and stays with it while a reply is being sent. Taps and typed lines from
+the bridge go through the same path as the user's own. While the
+Generator waits for the model, the bridge is not serviced: the host's
+request waits until the screen is drawn.
+
+On QEMU the bridge's console is the one on a `virtio-serial-device` with
+`max_ports=1`; every other bus keeps QEMU's default of 31 ports, so the
+model and provider links keep their order with or without the bridge.
+
+## Pixel 8: the USB transport (next)
+
+On the phone the bridge needs the USB port, which is the only cable to the
+Mac. The plan, shared with the model link so there is one USB function
+for both:
+
+- gen acts as a USB device with one adb interface: vendor class 0xff,
+  subclass 0x42, protocol 0x01, a bulk IN and a bulk OUT endpoint. The
+  Mac's adb finds it like a phone; `adb devices` lists it.
+- The USB device driver (DWC3 at 0x1121_0000, the eUSB2 and USB 3 PHYs at
+  0x1110_0000) is written in the Pixel 8 bring-up work. It gives the
+  bridge a byte pipe, plus one rule: the adb host reads each packet's
+  24-byte header and its data as separate bulk transfers, so they are
+  sent as two transfers.
+- The model link rides on the same adb connection as a stream the Mac
+  opens with `adb forward tcp:7001 localabstract:gen-model`; the model
+  bridge then connects to 127.0.0.1:7001 and speaks the same JSON lines as
+  on QEMU's virtio-console.
+- Things to check early on the phone: whether the bootloader's USB setup
+  (fastboot ran over the same port just before gen) can be reused rather
+  than redone; and the S2MPU in front of the USB controller's DMA, which
+  may not let it reach gen's RAM at 0x9_0000_0000 (`usbdrd_dwc3` has
+  `iommus` and `s2mpus` in the vendor device tree).
+- `adb reboot bootloader` writes the reboot reason the bootloader reads
+  (PMU SYSIP_DAT0 = 0xfc, as Linux's `syscon-reboot-mode` does on gs101)
+  and restarts, falling back to the watchdogs if PSCI refuses. With that,
+  the whole loop runs without anyone holding a button: `adb reboot
+  bootloader`, `fastboot boot gen.img`, `adb wait-for-device`, screenshot,
+  tap. Untested on the phone yet.

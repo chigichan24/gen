@@ -26,7 +26,9 @@ isolation, Lean proofs for generated Cells),
 A2UI and Android AppFunctions means and how it is checked
 (`tools/conformance.py`), [docs/providers.md](docs/providers.md) for
 how gen calls the AppFunctions of existing apps, and
-[docs/hardware.md](docs/hardware.md) for running it on a phone (Pixel 8, Pixel 4).
+[docs/hardware.md](docs/hardware.md) for running it on a phone (Pixel 8, Pixel 4), and
+[docs/debug-bridge.md](docs/debug-bridge.md) for driving it from a host with
+`adb` (screenshots, taps, memory) so an agent can test it unattended.
 
 ## Status
 
