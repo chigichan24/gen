@@ -287,19 +287,32 @@ specific to QEMU `virt` is the memory map above; EL2's own identity map is
 built from the board's memory layout (`isolation::hyp_l1_table`).
 
 On the Pixel 8 gen enters at EL2, and its SMCs already pass through
-`hyp.rs`. Running the Android guest there (M5) needs, in order:
+`hyp.rs`. Running the Android guest there (M5) goes in steps:
 
-1. **A look at the CPU.** Show on screen what gen finds: CurrentEL, MIDR,
-   the ID registers, the GIC's list registers, the memory map, and
-   `vm::self_test`'s escape tests.
-2. **CPU features for the guest.** The Tensor G3 is Armv9 (pointer
-   authentication, SVE2, MTE), while QEMU runs an Armv8.0 CPU. A GKI guest
-   uses those features, so gen must let it use pointer authentication,
-   trap the ID registers, and hide SVE, SME and MTE.
-3. **A small guest first.** The busybox Linux guest, carried in the boot
-   image's ramdisk, with guest RAM in the high banks next to gen.
+1. **A look at the CPU.** Done: on the phone gen runs at EL2, passes
+   `vm::self_test` (escapes stopped, timer injection with busy list
+   registers) and finds 3 GiB of high guest RAM at `0x9_4000_0000`.
+2. **CPU features for the guest.** Done. The Tensor G3 is Armv9 (pointer
+   authentication, SVE2, MTE), while QEMU runs an Armv8.0 CPU. A guest
+   traps every ID register read (HCR_EL2.TID3) and sees the CPU's values
+   without SVE, SME, MTE, the PMU, statistical profiling, trace, AMU, MPAM
+   and RME (`vm::id_register`); pointer authentication is its own
+   (HCR_EL2.API, APK).
+3. **A small guest first.** Done: the busybox Linux guest boots on the
+   phone with 3 GiB of RAM, and its provider answers gen. The bundle rides
+   in the boot image after gen's own image
+   (`tools/pixel8_bootimg.py --guest`, `guest::appended_bundle`): under
+   `fastboot boot` the bootloader passes only the board's own ramdisks, not
+   the boot image's. gen copies it into guest RAM right after the MMU is
+   on, through a temporary read-only mapping; reading it with the MMU off
+   is uncached and took long enough (about a minute for the board's 50 MiB
+   of ramdisks) that the board's power firmware stopped answering and the
+   phone reset.
 4. **A disk.** The Android guest's images are larger than what Fastboot
    can send to RAM; the plan is to read them from the phone's UFS storage
    (the `userdata` partition), read-only at first.
 5. **Android, then a real app's AppFunction**, as M4 did on QEMU. Android
    runs headless; gen keeps the screen.
+
+`tools/qemu.py --guest-initrd BUNDLE` passes a bundle as the initial RAM
+disk instead, which gen also looks in (`guest::load_from_initrd`).

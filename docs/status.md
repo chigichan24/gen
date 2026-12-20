@@ -18,7 +18,7 @@ What gen can do, where it runs, and what comes next. The design is in
 | Permissions held by the user, gen's own prompt screens | yes | same code, not yet tried | no |
 | Proof-carrying Cells (Lean) and contracts | yes | not tried | no |
 | Debug bridge (adb: screenshots, taps, memory, reboot) | TCP | USB | no |
-| EL2 hypervisor and guest VMs | Linux and Android guests | gen runs at EL2; no guest yet | no |
+| EL2 hypervisor and guest VMs | Linux and Android guests | Linux guest (busybox, 3 GiB) with its provider | no |
 | AppFunctions of real apps (external provider) | host process or Android guest | not yet | no |
 
 Every part above is checked without a phone: `tools/conformance.py`
@@ -33,8 +33,9 @@ and [compatibility.md](compatibility.md).
 - **Android on the Pixel 8.** The Android guest boots to completion under
   gen on QEMU and answers AppFunctions calls, but QEMU emulates every
   instruction, so a boot takes about half an hour. The phone does this in
-  hardware. What it needs: CPU features of Armv9 handled for the guest,
-  guest RAM in the phone's memory map, and a disk for the guest's images
+  hardware. A small Linux guest already runs there, with the Armv9 CPU
+  features handled and 3 GiB of guest RAM; what is left is a disk for the
+  Android images, read from the phone's UFS storage
   ([hypervisor.md](hypervisor.md#real-hardware)).
 - **A model on the device.** Today the model runs on a computer: Claude,
   a deterministic fake for tests, or a person or isolated agent writing
