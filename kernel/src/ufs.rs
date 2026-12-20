@@ -2,8 +2,8 @@
 //! Exynos UFS host controller, UFSHCI 3.0, with a Samsung M-PHY).
 //!
 //! The bootloader hands over with the controller enabled but the link in
-//! Hibern8 and the device held in reset, so gen initializes it again the
-//! way mainline Linux does for zuma (drivers/ufs/host/ufs-exynos.c
+//! Hibern8, the device held in reset and its power (VCC) off, so gen initializes it again the
+//! way mainline Linux does for zuma (VCC on, then drivers/ufs/host/ufs-exynos.c
 //! `zuma_ufs_drvs`, drivers/phy/samsung/phy-zumapro-ufs.c, as in
 //! github.com/derekross/linux-omarchy-mobile): controller and device reset,
 //! UniPro and PHY set-up, link startup, then the UFS device's own start
@@ -25,6 +25,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::zuma::{delay_us, wait_for};
+
+// The GPIO bank that switches the device's VCC (pinctrl@10840000, gpp0:
+// CON at +0, DAT at +4).
+const GPP0: usize = 0x1084_0000;
+const VCC_PIN: u32 = 1;
 
 // Register blocks (the vendor device tree's `ufs@13200000`).
 const HCI: usize = 0x1320_0000; // UFSHCI standard registers
@@ -62,6 +67,7 @@ const UIC_LINK_STARTUP: u32 = 0x16;
 // Exynos vendor HCI registers (offsets from VS).
 const HCI_TXPRDT_ENTRY_SIZE: usize = 0x00;
 const HCI_RXPRDT_ENTRY_SIZE: usize = 0x04;
+const HCI_1US_TO_CNT_VAL: usize = 0x0c;
 const HCI_UTRL_NEXUS_TYPE: usize = 0x40;
 const HCI_UTMRL_NEXUS_TYPE: usize = 0x44;
 const HCI_SW_RST: usize = 0x50;
@@ -70,6 +76,7 @@ const HCI_GPIO_OUT: usize = 0x70; // bit 0: the device's reset line, 1 = release
 const HCI_ERR_EN_DL_LAYER: usize = 0x7c;
 const HCI_ERR_EN_N_LAYER: usize = 0x80;
 const HCI_ERR_EN_T_LAYER: usize = 0x84;
+const HCI_V2P1_CTRL: usize = 0x8c;
 const HCI_CLKSTOP_CTRL: usize = 0xb0;
 const HCI_MISC: usize = 0xb4;
 const HCI_IOP_ACG_DISABLE: usize = 0x100;
@@ -256,6 +263,15 @@ fn init_steps(log: &mut Vec<String>) -> Result<(), String> {
         r(HCI + UTRLBA)
     ));
 
+    // The device's power (VCC): a fixed regulator switched by GPIO gpp0-1,
+    // which the bootloader turns off before it hands over (mainline's
+    // zuma-husky.dts `ufs_0_fixed_vcc_reg`). Output, high; then let it rise.
+    let vcc_was = r(GPP0 + 4) >> VCC_PIN & 1;
+    rmw(GPP0, 0xf << (4 * VCC_PIN), 1 << (4 * VCC_PIN));
+    rmw(GPP0 + 4, 1 << VCC_PIN, 1 << VCC_PIN);
+    delay_us(20_000);
+    log.push(format!("VCC (gpp0-1) was {vcc_was}, now on"));
+
     // zuma_ufs_drv_init: no idle clock gating of the IOP.
     rmw(VS + HCI_IOP_ACG_DISABLE, 1, 0);
 
@@ -377,6 +393,10 @@ fn init_steps(log: &mut Vec<String>) -> Result<(), String> {
     dme_set(T_CPORTFLAGS, 0b110)?;
     dme_set(T_TRAFFICCLASS, 0)?;
     dme_set(T_CONNECTIONSTATE, 1)?;
+    // exynos_ufs_fit_aggr_timeout: tick from the UniPro clock, 178 per µs
+    // (the bootloader's value too).
+    rmw(VS + HCI_V2P1_CTRL, 0, 1 << 16);
+    w(VS + HCI_1US_TO_CNT_VAL, (MCLK_HZ / 1_000_000) as u32);
     w(VS + HCI_DATA_REORDER, 0xa);
     w(VS + HCI_TXPRDT_ENTRY_SIZE, 12);
     w(VS + HCI_RXPRDT_ENTRY_SIZE, 12);
