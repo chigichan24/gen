@@ -36,6 +36,8 @@ mod guest;
 mod gic;
 mod gpu;
 #[cfg(feature = "board-pixel8")]
+mod dwc3;
+#[cfg(feature = "board-pixel8")]
 mod goodix;
 #[cfg_attr(not(feature = "board-pixel8"), allow(dead_code))]
 mod goodix_proto;
