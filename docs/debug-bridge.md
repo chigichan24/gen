@@ -128,7 +128,12 @@ Mac. There is one USB function for the bridge and the model link
   `iommus` and `s2mpus` in the vendor device tree).
 - `adb reboot bootloader` writes the reboot reason the bootloader reads
   (PMU SYSIP_DAT0 = 0xfc, as Linux's `syscon-reboot-mode` does on gs101)
-  and restarts, falling back to the watchdogs if PSCI refuses. With that,
-  the whole loop runs without anyone holding a button: `adb reboot
+  and then warm-resets through the PMU (SYSTEM_CONFIGURATION 0x1546_3a00,
+  SWRESET_SYSTEM, as Linux's `syscon-reboot` does on gs101), falling back
+  to PSCI and then the watchdogs. A PSCI SYSTEM_RESET alone is a cold
+  reset: the first try on the phone came back in Android. With a working
+  reason, the whole loop runs without anyone holding a button: `adb reboot
   bootloader`, `fastboot boot gen.img`, `adb wait-for-device`, screenshot,
-  tap. Untested on the phone yet.
+  tap. If the warm reset also lands in Android, the next suspect is the
+  copy of the reason that newer Pixels keep in the PMIC (Linux's gs101
+  `nvmem-reboot-mode`, 0x800000fc).

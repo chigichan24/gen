@@ -613,18 +613,35 @@ fn reboot(bootloader: bool) -> Option<Box<dyn Stream>> {
 
 /// PSCI SYSTEM_RESET. On the Pixel 8, a restart into the bootloader first
 /// leaves the reboot reason the bootloader reads (PMU SYSIP_DAT0 = 0xfc,
-/// as Linux's syscon-reboot-mode does on gs101), so it stops in Fastboot.
-/// Untested on the phone yet.
+/// as Linux's syscon-reboot-mode does on gs101) and warm-resets, so it
+/// stops in Fastboot.
 fn restart() {
     RESTART.store(false, Ordering::Relaxed);
     let bootloader = RESTART_TO_BOOTLOADER.load(Ordering::Relaxed);
     crate::println!("debug bridge: restarting{}", if bootloader { " into the bootloader" } else { "" });
     #[cfg(feature = "board-pixel8")]
     if bootloader {
+        // The reason only survives a warm reset: PSCI SYSTEM_RESET is a
+        // cold one (the phone came back in Android with the reason set).
+        // Linux's syscon-reboot warm-resets gs101 by setting SWRESET_SYSTEM
+        // in the PMU's SYSTEM_CONFIGURATION; zuma's PMU is assumed to match.
         const PMU_SYSIP_DAT0: usize = 0x1546_0810;
+        const PMU_SYSTEM_CONFIGURATION: usize = 0x1546_3a00;
+        const SWRESET_SYSTEM: u32 = 1 << 1;
         const MODE_BOOTLOADER: u32 = 0xfc;
         // SAFETY: the PMU's always-on block, in a device GiB of the map.
-        unsafe { (PMU_SYSIP_DAT0 as *mut u32).write_volatile(MODE_BOOTLOADER) };
+        unsafe {
+            (PMU_SYSIP_DAT0 as *mut u32).write_volatile(MODE_BOOTLOADER);
+            let back = (PMU_SYSIP_DAT0 as *const u32).read_volatile();
+            crate::println!("debug bridge: SYSIP_DAT0 = {back:#x}; warm reset");
+            let config = PMU_SYSTEM_CONFIGURATION as *mut u32;
+            config.write_volatile(config.read_volatile() | SWRESET_SYSTEM);
+        }
+        let (start, freq) = counter();
+        while counter().0 - start < freq / 10 {
+            core::hint::spin_loop();
+        }
+        crate::println!("debug bridge: the warm reset did not happen; trying PSCI");
     }
     let el: u64;
     // SAFETY: reads the current exception level.
