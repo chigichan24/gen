@@ -464,6 +464,67 @@ fn init_steps(log: &mut Vec<String>) -> Result<(), String> {
         return Err(String::from("fDeviceInit did not clear"));
     }
     log.push(String::from("device initialized"));
+
+    // Fast mode: HS-G4 rate B on both lanes, else G3 (the link starts in
+    // PWM-G1, about 0.5 MB/s).
+    for gear in [4, 3] {
+        match power_mode(gear) {
+            Ok(()) => {
+                log.push(format!("link in HS-G{gear} rate B, {LANES} lanes"));
+                return Ok(());
+            }
+            Err(e) => log.push(format!("HS-G{gear}: {e}")),
+        }
+    }
+    log.push(String::from("staying in PWM-G1"));
+    Ok(())
+}
+
+/// ufshcd_change_power_mode with the Exynos zuma hooks
+/// (zumapro_ufs_pre_pwr_change, exynos_ufs_pre_pwr_mode).
+fn power_mode(gear: u32) -> Result<(), String> {
+    const PA_TXHSADAPTTYPE: u32 = 0x15d4;
+    const PA_PWRMODEUSERDATA0: u32 = 0x15b0;
+    const PA_ACTIVETXDATALANES: u32 = 0x1560;
+    const PA_TXGEAR: u32 = 0x1568;
+    const PA_TXTERMINATION: u32 = 0x1569;
+    const PA_HSSERIES: u32 = 0x156a;
+    const PA_PWRMODE: u32 = 0x1571;
+    const PA_ACTIVERXDATALANES: u32 = 0x1580;
+    const PA_RXGEAR: u32 = 0x1583;
+    const PA_RXTERMINATION: u32 = 0x1584;
+    const DL_FC0PROTTIMEOUTVAL: u32 = 0x2041;
+    const IS_UPMS: u32 = 1 << 4;
+    const FAST_MODE: u32 = 1;
+    const RATE_B: u32 = 2;
+    // Before: zumapro/gs101 pre_pwr_change, then the DL timeouts.
+    dme_set(PA_TXHSADAPTTYPE, 1)?;
+    for (i, v) in [12000, 32000, 16000].into_iter().enumerate() {
+        dme_set(PA_PWRMODEUSERDATA0 + i as u32, v)?;
+    }
+    for (off, v) in [(0x7888, 8064), (0x788c, 28224), (0x7890, 20160), (0x78b8, 12000), (0x78bc, 32000), (0x78c0, 16000)] {
+        w(UNIPRO + off, v);
+    }
+    for (i, v) in [8064, 28224, 20160].into_iter().enumerate() {
+        dme_set(DL_FC0PROTTIMEOUTVAL + i as u32, v)?;
+    }
+    dme_set(PA_RXGEAR, gear)?;
+    dme_set(PA_ACTIVERXDATALANES, LANES)?;
+    dme_set(PA_RXTERMINATION, 1)?;
+    dme_set(PA_TXGEAR, gear)?;
+    dme_set(PA_ACTIVETXDATALANES, LANES)?;
+    dme_set(PA_TXTERMINATION, 1)?;
+    dme_set(PA_HSSERIES, RATE_B)?;
+    w(HCI + IS, IS_UPMS);
+    dme_set(PA_PWRMODE, (FAST_MODE << 4) | FAST_MODE)?;
+    if !wait_for(1_000_000, || r(HCI + IS) & IS_UPMS != 0) {
+        return Err(format!("no power mode change status (HCS {:#x})", r(HCI + HCS)));
+    }
+    w(HCI + IS, IS_UPMS);
+    let status = (r(HCI + HCS) >> 8) & 7;
+    if status != 1 {
+        return Err(format!("power mode change status {status} (HCS {:#x}, PA errors {:#x})", r(HCI + HCS), r(HCI + UECPA)));
+    }
     Ok(())
 }
 
