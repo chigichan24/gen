@@ -274,6 +274,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   peek ADDR [WORDS]         read 32-bit words (hex)
   poke ADDR VALUE           write one 32-bit word
   memdump ADDR LEN          raw bytes (use exec-out)
+  pmu-poke ADDR VALUE       write a PMU register through the secure monitor (Pixel 8)
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
 
@@ -340,6 +341,16 @@ impl Services for Commands<'_> {
             ["poke", addr, value] => match (number(addr).filter(|a| a % 4 == 0), number(value)) {
                 (Some(addr), Some(value)) if value <= u32::MAX as u64 => poke(addr, value as u32),
                 _ => text("poke: ADDR must be a 4-byte aligned number, VALUE a 32-bit number"),
+            },
+            #[cfg(feature = "board-pixel8")]
+            ["pmu-poke", addr, value] => match (number(addr).filter(|a| a % 4 == 0), number(value)) {
+                (Some(addr), Some(value)) if value <= u32::MAX as u64 => {
+                    let status = pmu_smc(addr as usize, 1, value, 0);
+                    // SAFETY: as `peek`; the PMU is in a device GiB of the map.
+                    let back = unsafe { (addr as *const u32).read_volatile() };
+                    text(format!("{addr:#x} <- {value:#010x} via the monitor (status {status:#x}, reads back {back:#010x})"))
+                }
+                _ => text("pmu-poke: ADDR must be a 4-byte aligned number, VALUE a 32-bit number"),
             },
             ["memdump", addr, len] => match (number(addr), number(len)) {
                 (Some(addr), Some(len)) if len <= 64 * 1024 * 1024 => memdump(addr, len),
@@ -611,6 +622,28 @@ fn reboot(bootloader: bool) -> Option<Box<dyn Stream>> {
     Some(Box::new(Reboot))
 }
 
+/// Write a PMU register through the Tensor secure monitor:
+/// TENSOR_SMC_PMU_SEC_REG with op 1 (write `a`) or 2 (update the bits in
+/// mask `a` to `b`). Returns the monitor's status.
+#[cfg(feature = "board-pixel8")]
+fn pmu_smc(addr: usize, op: u64, a: u64, b: u64) -> u64 {
+    let mut ret: u64 = 0x8200_0504;
+    // SAFETY: the monitor changes one PMU register; x0 returns its status.
+    unsafe {
+        asm!(
+            "smc #0",
+            inout("x0") ret,
+            inout("x1") addr as u64 => _,
+            inout("x2") op => _,
+            inout("x3") a => _,
+            inout("x4") b => _,
+            out("x5") _, out("x6") _, out("x7") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
 /// PSCI SYSTEM_RESET. On the Pixel 8, a restart into the bootloader first
 /// leaves the reboot reason the bootloader reads (PMU SYSIP_DAT0 = 0xfc,
 /// as Linux's syscon-reboot-mode does on gs101) and warm-resets, so it
@@ -629,14 +662,13 @@ fn restart() {
         const PMU_SYSTEM_CONFIGURATION: usize = 0x1546_3a00;
         const SWRESET_SYSTEM: u32 = 1 << 1;
         const MODE_BOOTLOADER: u32 = 0xfc;
+        // PMU writes from EL2 only stick through the secure monitor
+        // (as zuma::pmu_write and mainline's gs101-pmu do).
+        let status = pmu_smc(PMU_SYSIP_DAT0, 1, MODE_BOOTLOADER as u64, 0);
         // SAFETY: the PMU's always-on block, in a device GiB of the map.
-        unsafe {
-            (PMU_SYSIP_DAT0 as *mut u32).write_volatile(MODE_BOOTLOADER);
-            let back = (PMU_SYSIP_DAT0 as *const u32).read_volatile();
-            crate::println!("debug bridge: SYSIP_DAT0 = {back:#x}; warm reset");
-            let config = PMU_SYSTEM_CONFIGURATION as *mut u32;
-            config.write_volatile(config.read_volatile() | SWRESET_SYSTEM);
-        }
+        let back = unsafe { (PMU_SYSIP_DAT0 as *const u32).read_volatile() };
+        crate::println!("debug bridge: SYSIP_DAT0 = {back:#x} (monitor said {status:#x}); warm reset");
+        pmu_smc(PMU_SYSTEM_CONFIGURATION, 2, SWRESET_SYSTEM as u64, SWRESET_SYSTEM as u64);
         let (start, freq) = counter();
         while counter().0 - start < freq / 10 {
             core::hint::spin_loop();
