@@ -82,9 +82,16 @@ pub fn run(
         };
         let Some(generator) = generator.as_mut() else {
             crate::println!("gen: no model backend; start QEMU with tools/qemu.py --model ...");
+            // Say so on screen too: on a phone the log is hidden, and the
+            // tap would look ignored.
+            let what = match &intent {
+                Intent::Action(a) => alloc::format!("{a}"),
+                Intent::Text(t) => t.clone(),
+            };
+            draw_banner(&mut renderer, &mut gpu, &alloc::format!("No model connected: {what}"));
             continue;
         };
-        draw_busy(&mut renderer, &mut gpu);
+        draw_banner(&mut renderer, &mut gpu, "Generating...");
         if let Err(e) = generator.handle(intent, &mut renderer) {
             crate::println!("gen: generator error: {e}");
         }
@@ -105,13 +112,14 @@ fn draw(renderer: &mut Renderer, gpu: &mut Gpu) {
     gpu.present();
 }
 
-/// Show that a new screen is being generated.
-fn draw_busy(renderer: &mut Renderer, gpu: &mut Gpu) {
+/// The current screen with a one-line banner at the bottom, such as
+/// "Generating...".
+fn draw_banner(renderer: &mut Renderer, gpu: &mut Gpu, text: &str) {
     let (width, height) = (gpu.width, gpu.height);
     let mut canvas = Canvas { pixels: gpu.pixels(), width, height };
     renderer.render(&mut canvas);
     canvas.fill(0, height - 40, width, 40, 0x1f1f1f);
     let style = Style { px: 16, lang: Lang::DEFAULT };
-    canvas.text(16, height - 30, "Generating...", style, 0xffffff, width - 16);
+    canvas.text(16, height - 30, text, style, 0xffffff, width - 16);
     gpu.present();
 }

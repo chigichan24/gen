@@ -104,7 +104,7 @@ mod goodix_tests {
         let moved = parse_event(&event(0x80, &[(0, 541, 1210)]), 8);
         assert_eq!(taps.feed(&moved), None);
         let up = parse_event(&event(0x80, &[]), 8);
-        assert_eq!(up, Event::Touch { count: 0, points: [(0, 0, 0); MAX_TOUCHES] });
+        assert!(matches!(up, Event::Touch { count: 0, .. }));
         assert_eq!(taps.feed(&up), Some((541, 1210)));
         assert_eq!(taps.feed(&up), None);
         assert_eq!(parse_event(&[0; 90], 8), Event::None);
@@ -112,6 +112,27 @@ mod goodix_tests {
         corrupt[10] ^= 0xff;
         assert_eq!(parse_event(&corrupt, 8), Event::Other);
         assert_eq!(parse_event(&event(0x40, &[]), 8), Event::Request(0));
+    }
+
+    /// Frames read from a Pixel 8 (Goodix Berlin, 14-byte records).
+    #[test]
+    fn pixel8_frames() {
+        let down = [
+            0x80, 0x02, 0x01, 0x00, 0x00, 0x10, 0x93, 0x00, 0x02, 0x00, 0x0e, 0x02, 0x68, 0x07, 0x00, 0x15, 0x15, 0x3e,
+            0x00, 0x3e, 0x00, 0x00, 0x27, 0x01,
+        ];
+        let lift = [
+            0x80, 0x04, 0x00, 0x00, 0x00, 0x30, 0xb4, 0x00, 0x10, 0x00, 0x0e, 0x02, 0x68, 0x07, 0x00, 0x15, 0x15, 0x5a,
+            0x00, 0x5a, 0x00, 0x00, 0x5f, 0x01,
+        ];
+        let d = parse_event(&down, 14);
+        assert!(matches!(d, Event::Touch { count: 1, points } if points[0] == (0, 526, 1896)));
+        let mut taps = Taps::default();
+        assert_eq!(taps.feed(&d), None);
+        assert_eq!(taps.feed(&parse_event(&lift, 14)), Some((526, 1896)));
+        // A tap shorter than a poll: only the lift frame is seen.
+        let mut quick = Taps::default();
+        assert_eq!(quick.feed(&parse_event(&lift, 14)), Some((526, 1896)));
     }
 }
 

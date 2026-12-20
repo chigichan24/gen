@@ -146,6 +146,14 @@ pub fn parse_event(d: &[u8], point_struct_len: usize) -> Event {
             return Event::Other;
         }
         let mut points = [(0u8, 0u16, 0u16); MAX_TOUCHES];
+        if count == 0 {
+            // The lift frame still carries the last finger's record, with
+            // no checksum: keep it as a hint (a tap shorter than one poll
+            // shows only this frame).
+            if let Some(r) = d.get(HEADER_LEN..HEADER_LEN + 6) {
+                points[0] = (r[0] >> 4, u16::from_le_bytes([r[2], r[3]]), u16::from_le_bytes([r[4], r[5]]));
+            }
+        }
         if count > 0 {
             let Some(body) = d.get(HEADER_LEN..HEADER_LEN + count * point_struct_len + 2) else {
                 return Event::Other;
@@ -167,7 +175,8 @@ pub fn parse_event(d: &[u8], point_struct_len: usize) -> Event {
 }
 
 /// Turns a stream of events into taps: a tap is where the first finger was
-/// last seen when all fingers lift.
+/// last seen when all fingers lift (or, if the finger was never seen down
+/// between two polls, where the lift frame says it was).
 #[derive(Default)]
 pub struct Taps {
     last: Option<(u16, u16)>,
@@ -176,7 +185,10 @@ pub struct Taps {
 impl Taps {
     pub fn feed(&mut self, event: &Event) -> Option<(u16, u16)> {
         match *event {
-            Event::Touch { count: 0, .. } => self.last.take(),
+            Event::Touch { count: 0, points } => {
+                let hint = (points[0].1, points[0].2);
+                self.last.take().or((hint != (0, 0)).then_some(hint))
+            }
             Event::Touch { points, .. } => {
                 self.last = Some((points[0].1, points[0].2));
                 None

@@ -160,7 +160,7 @@ fn draw(busy: bool) {
     let mut canvas = Canvas { pixels: &mut d.pixels, width: SCREEN_WIDTH, height: SCREEN_HEIGHT };
     d.renderer.render(&mut canvas);
     if busy {
-        // Same as draw_busy in kernel/src/shell.rs.
+        // Same as draw_banner in kernel/src/shell.rs.
         let (width, height) = (SCREEN_WIDTH, SCREEN_HEIGHT);
         canvas.fill(0, height - 40, width, 40, 0x1f1f1f);
         let style = gfx::Style { px: 16, lang: font::Lang::DEFAULT };
