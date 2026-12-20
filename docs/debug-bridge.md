@@ -35,6 +35,22 @@ adb reboot                               # restart gen
 adb shell help                           # everything else
 ```
 
+### The model over the bridge
+
+When gen has no model console of its own (the phone), the Generator
+reaches the model through the bridge. The host opens gen's model stream
+with adb and runs the model bridge against it:
+
+```sh
+adb forward tcp:7001 localabstract:gen-model
+tools/model_bridge.py tcp:127.0.0.1:7001 anthropic   # or fake, manual
+```
+
+The lines are the same JSON as on QEMU's model console. Until a host holds
+the stream, a tap that needs the model shows "Could not generate: no model
+connected" at the bottom of the screen. The model bridge reconnects by
+itself when gen restarts.
+
 `tools/gen_screenshot.py OUT.png` saves a screenshot in one step. Where adb
 is not installed (CI), `tools/adb_client.py HOST:PORT shell ...` is a
 small client in Python, and `tools/gen_screenshot.py --tcp HOST:PORT` uses
@@ -91,24 +107,20 @@ On QEMU the bridge's console is the one on a `virtio-serial-device` with
 `max_ports=1`; every other bus keeps QEMU's default of 31 ports, so the
 model and provider links keep their order with or without the bridge.
 
-## Pixel 8: the USB transport (next)
+## Pixel 8: the USB transport
 
-On the phone the bridge needs the USB port, which is the only cable to the
-Mac. The plan, shared with the model link so there is one USB function
-for both:
+On the phone the bridge uses the USB port, which is the only cable to the
+Mac. There is one USB function for the bridge and the model link
+(`kernel/src/dwc3.rs`, in progress, untested on the phone):
 
 - gen acts as a USB device with one adb interface: vendor class 0xff,
   subclass 0x42, protocol 0x01, a bulk IN and a bulk OUT endpoint. The
   Mac's adb finds it like a phone; `adb devices` lists it.
 - The USB device driver (DWC3 at 0x1121_0000, the eUSB2 and USB 3 PHYs at
-  0x1110_0000) is written in the Pixel 8 bring-up work. It gives the
-  bridge a byte pipe, plus one rule: the adb host reads each packet's
-  24-byte header and its data as separate bulk transfers, so they are
-  sent as two transfers.
-- The model link rides on the same adb connection as a stream the Mac
-  opens with `adb forward tcp:7001 localabstract:gen-model`; the model
-  bridge then connects to 127.0.0.1:7001 and speaks the same JSON lines as
-  on QEMU's virtio-console.
+  0x1110_0000) gives the bridge a byte pipe (`Link::Usb`). The adb host
+  reads each packet's 24-byte header and its data as separate bulk
+  transfers, so the driver sends them as two.
+- The model link rides on the same adb connection (see above).
 - Things to check early on the phone: whether the bootloader's USB setup
   (fastboot ran over the same port just before gen) can be reused rather
   than redone; and the S2MPU in front of the USB controller's DMA, which
