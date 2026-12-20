@@ -30,6 +30,9 @@ use crate::zuma::{delay_us, wait_for};
 // CON at +0, DAT at +4).
 const GPP0: usize = 0x1084_0000;
 const VCC_PIN: u32 = 1;
+// The UFS pads' bank (pinctrl@13060000, gph5: CON +0, DAT +4, PUD +8, DRV
+// +0xc, 4 bits per pin).
+const GPH5: usize = 0x1306_0000;
 
 // Register blocks (the vendor device tree's `ufs@13200000`).
 const HCI: usize = 0x1320_0000; // UFSHCI standard registers
@@ -344,6 +347,15 @@ fn init_steps(log: &mut Vec<String>) -> Result<(), String> {
         r(VS + HCI_GPIO_OUT),
         r(HCI + UTRLBA)
     ));
+
+    // The pads: the device's reference clock (gph5-0) and reset (gph5-1)
+    // in function 2, no pulls, the clock at 7.5 mA (mainline's zuma
+    // `ufs_refclk_out`, `ufs_rst_n`). PWM needs no reference clock, HS
+    // does: if the bootloader left the clock pad an input, only PWM works.
+    log.push(format!("pads gph5: CON {:#x} PUD {:#x} DRV {:#x}", r(GPH5), r(GPH5 + 8), r(GPH5 + 0xc)));
+    rmw(GPH5, 0xff, 0x22);
+    rmw(GPH5 + 8, 0xff, 0);
+    rmw(GPH5 + 0xc, 0xf, 2);
 
     // The device's power (VCC): a fixed regulator switched by GPIO gpp0-1,
     // which the bootloader turns off before it hands over (mainline's
