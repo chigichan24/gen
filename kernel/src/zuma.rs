@@ -734,3 +734,77 @@ pub fn log_usb_state() {
         r32(DWC3 + 0xC720)
     );
 }
+
+// --- USB PHY bring-up --------------------------------------------------------
+
+/// PMU register that takes the USB 2.0 PHY out of isolation (bit 0).
+const PMU_USB20_PHY: usize = 0x1546_3EB0;
+
+/// Write a PMU register through the secure monitor, as the PMU is only
+/// writable from EL3 on Tensor (mainline gs101-pmu.c).
+fn pmu_write(addr: usize, value: u32) -> u64 {
+    let mut ret: u64 = 0x8200_0504; // TENSOR_SMC_PMU_SEC_REG
+    // SAFETY: the monitor writes one PMU register; x0 returns its status.
+    unsafe {
+        core::arch::asm!(
+            "smc #0",
+            inout("x0") ret,
+            inout("x1") addr as u64 => _,
+            inout("x2") 1u64 => _, // TENSOR_PMUREG_WRITE
+            inout("x3") value as u64 => _,
+            out("x4") _, out("x5") _, out("x6") _, out("x7") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+fn set_bits(addr: usize, mask: u32, value: u32) {
+    w32(addr, (r32(addr) & !mask) | (value & mask));
+}
+
+/// Wake the USB link and its eUSB2 PHY, which ABL switches off before it
+/// hands over: without the PHY's UTMI clock the DWC3 soft reset never
+/// completes. The order and values follow mainline Linux for zuma
+/// (phy-exynos5-usbdrd.c exynos2200_usbdrd_phy_init and phy-snps-eusb2.c
+/// exynos_snps_eusb2_hsphy_init_common, 19.2 MHz reference clock).
+pub fn usb_phy_init() {
+    // PMU: PHY out of isolation.
+    let pmu = r32(PMU_USB20_PHY);
+    if pmu & 1 == 0 {
+        let ret = pmu_write(PMU_USB20_PHY, pmu | 1);
+        println!("usb: pmu {pmu:#x} smc {ret:#x}");
+    }
+    println!("usb: pmu now {:#x}", r32(PMU_USB20_PHY));
+
+    // Link: keep its clock (no HW auto gating), out of reset, VBUS valid.
+    set_bits(USB_CTRL + 0x04, 1 << 8, 1 << 8); // LINKCTRL FORCE_QACT
+    set_bits(USB_CTRL + 0x0C, 1, 0); // CLKRST LINK_SW_RST
+    set_bits(USB_CTRL + 0x10, 0b11, 0b11); // UTMI FORCE_BVALID|VBUSVALID
+    // High speed only: force the pipe3 side quiet.
+    set_bits(USB_CTRL + 0x04, 0b111 << 16, (1 << 16) | (1 << 18));
+    // HSP_MISC: calibrate the eUSB2 PHY only (RES_TUNE PHY1), SET_REQ_IN2.
+    set_bits(USB_CTRL + 0x114, 0b1_0011, (1 << 4) | 0x2);
+    set_bits(USB_CTRL + 0x0C, 1 << 1, 0); // CLKRST LINK_PCLK_SEL: UTMI
+    dsb();
+
+    // eUSB2 PHY.
+    let e = USB_EUSB2;
+    set_bits(e, 0b11_0011, 0b11_0011); // PHY and UTMI port reset
+    delay_us(50);
+    set_bits(e + 0x04, 1 << 10, 1 << 10); // RPTR_MODE
+    set_bits(e + 0x04, 0b111 << 4, 0); // FSEL 19.2 MHz
+    set_bits(e + 0x08, 0xfff << 8, 0x170 << 8); // PLL feedback divider
+    set_bits(e + 0x0C, 0xf << 8, 0);
+    set_bits(e + 0x14, 0b11 << 1, 0); // TX FS/LS vref tune
+    set_bits(e + 0x20, 1 << 6, 0); // TEST_IDDQ off
+    delay_us(10);
+    set_bits(e, 0b11, 0); // PHY out of reset
+    set_bits(e + 0x04, 1, 1); // PHY_ENABLE
+    set_bits(e, 0b11 << 4, 0); // UTMI port out of reset
+    dsb();
+    delay_us(1000);
+    println!("usb: phy rst {:#x}", r32(e));
+    println!("usb: phy com {:#x}", r32(e + 0x04));
+    println!("usb: clkrst {:#x}", r32(USB_CTRL + 0x0C));
+}

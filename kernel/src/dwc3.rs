@@ -170,6 +170,7 @@ impl Usb {
     /// Take over the controller the bootloader left. None if it is not
     /// there in device mode.
     pub fn init() -> Option<Usb> {
+        crate::zuma::usb_phy_init();
         let clkrst = r32(0x1110_000C);
         if clkrst & 1 != 0 {
             println!("usb: link in reset");
