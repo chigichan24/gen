@@ -248,9 +248,9 @@ fn dme_peer_get(attr: u32) -> Result<u32, String> {
 /// The link's speed after start-up.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Speed {
-    /// Stay in PWM-G1, the one mode that works on the phone so far.
+    /// HS-G4 rate B, which the phone reaches.
     Auto,
-    /// HS-Gn rate B (fails on the phone: power mode status 5).
+    /// HS-Gn rate B. Needs the device's reference clock (the gph5-0 pad).
     Hs(u32),
     /// PWM-Gn (G4 fails on the phone: status 4, a capability error).
     Pwm(u32),
@@ -295,7 +295,8 @@ fn init_at(speed: Speed, log: &mut Vec<String>) -> Result<(), String> {
     init_steps(log)?;
     capabilities(log);
     let change = match speed {
-        Speed::Auto | Speed::Pwm(1) => None,
+        Speed::Pwm(1) => None,
+        Speed::Auto => Some((FAST_MODE, 4, String::from("HS-G4 rate B"))),
         Speed::Hs(g) => Some((FAST_MODE, g, format!("HS-G{g} rate B"))),
         Speed::Pwm(g) => Some((SLOW_MODE, g, format!("PWM-G{g}"))),
     };

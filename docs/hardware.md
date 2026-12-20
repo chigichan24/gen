@@ -27,7 +27,8 @@ the phone, and it is driven from a Mac over the USB cable.
 - **Storage, read-only.** gen brings up the phone's UFS flash itself and
   reads it with SCSI READ (10); it never writes it. A guest gets a
   partition as its disk (`gen.guest_disk=super`), with its writes kept in
-  gen's RAM. The link runs in PWM-G1 only, about 0.5 MB/s.
+  gen's RAM. The link runs at HS-G4 rate B on two lanes; a guest reads
+  about 4.5 MB/s so far (gen's side is the limit, not the link).
 
 Not yet: writable storage (so the Store does not persist on the phone), a clock,
 the network, typing on the phone itself, more than one CPU core, and an
@@ -191,10 +192,13 @@ Facts confirmed on the phone, for whoever touches the Pixel 8 board
   request list and data buffer live in the bootloader's reserved region
   at 0xf880_0000, which the UFS DMA reaches. LUN 0 has 4 KiB blocks and
   Android's partitions (`super` 8136 MiB, `userdata` about 110 GiB);
-  LUNs 1 and 2 the bootloaders, LUN 3 device info. Changing to HS-G4 or
-  HS-G3 rate B fails (power mode status 5, a PHY adapter error) and PWM-G4
-  fails (status 4); after a failure no request completes until gen starts
-  over. The bootloader itself reaches HS, so a step is still missing.
+  LUNs 1 and 2 the bootloaders, LUN 3 device info. The bootloader leaves
+  the reference clock pad (gph5-0) in function 1 instead of 2; then PWM
+  works (it needs no reference clock) and every HS change fails with power
+  mode status 5. With the pad set, HS-G4 rate B works. The device's PWM
+  limit is G1. A second init in the same boot leaves LUN 0 answering
+  LOGICAL UNIT NOT SUPPORTED, even after a power cycle (not understood
+  yet), so the speed is chosen at boot (`gen.ufs_speed=hsN|pwmN`).
   Debug bridge: `adb shell ufs init|status|gpt LUN|read LUN LBA BLOCKS`.
 - **Never clear CMU_HSI0 CONTROLLER_OPTION bits 28 and 29** (automatic
   clock gating): after that write no SMC returns from the monitor, not even

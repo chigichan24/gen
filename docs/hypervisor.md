@@ -314,8 +314,8 @@ On the Pixel 8 gen enters at EL2, and its SMCs already pass through
    (`tools/pixel8_bootimg.py --args`) gives the guest that partition of
    LUN 0 as its virtio disk; its writes stay in gen's RAM (`overlay.rs`),
    so the phone is never changed. The busybox guest reads the phone's
-   `super` partition this way. Still slow: the link runs at PWM-G1, about
-   0.5 MB/s, until the change to high speed works.
+   `super` partition this way, with the link at HS-G4 (about 4.5 MB/s
+   for the guest so far).
 5. **Android, then a real app's AppFunction**, as M4 did on QEMU. The
    Cuttlefish images go to the phone's `userdata` partition, which erases
    the phone's own Android data. Android

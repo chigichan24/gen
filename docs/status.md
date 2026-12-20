@@ -35,9 +35,8 @@ and [compatibility.md](compatibility.md).
   instruction, so a boot takes about half an hour. The phone does this in
   hardware. A small Linux guest already runs there, with the Armv9 CPU
   features handled and 3 GiB of guest RAM, and reads a partition of the
-  phone's UFS storage as its disk (read-only, about 0.5 MB/s so far). Left:
-  a faster storage link, the Android images on the phone, and booting
-  them ([hypervisor.md](hypervisor.md#real-hardware)).
+  phone's UFS storage as its disk (read-only, HS-G4 link). Left: the
+  Android images on the phone, and booting them ([hypervisor.md](hypervisor.md#real-hardware)).
 - **A model on the device.** Today the model runs on a computer: Claude,
   a deterministic fake for tests, or a person or isolated agent writing
   each answer by hand. The model backend is one small interface so an
