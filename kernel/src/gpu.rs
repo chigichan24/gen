@@ -8,6 +8,7 @@
 
 use alloc::alloc::{alloc_zeroed, Layout};
 use core::mem::size_of;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::virtio::{Buf, Device, Queue, DEVICE_GPU};
 
@@ -98,6 +99,20 @@ enum Backend {
     Framebuffer(crate::board::Framebuffer),
 }
 
+/// gen's own pixel buffer while it is on a virtio-gpu scanout: (address,
+/// width, height). The debug bridge reads screenshots from here, since
+/// the host's copy of the scanout is out of the guest's reach. On boards
+/// with a framebuffer it reads the panel memory instead.
+static SHOWN: AtomicUsize = AtomicUsize::new(0);
+static SHOWN_WIDTH: AtomicU32 = AtomicU32::new(0);
+static SHOWN_HEIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// The virtio-gpu buffer, if gen draws on one: (pixels, width, height).
+pub fn shown() -> Option<(*const u32, u32, u32)> {
+    let p = SHOWN.load(Ordering::Acquire);
+    (p != 0).then(|| (p as *const u32, SHOWN_WIDTH.load(Ordering::Relaxed), SHOWN_HEIGHT.load(Ordering::Relaxed)))
+}
+
 pub struct Gpu {
     backend: Backend,
     pub width: u32,
@@ -157,6 +172,9 @@ impl Gpu {
             scanout_id: 0,
             resource_id: RESOURCE_ID,
         });
+        SHOWN_WIDTH.store(width, Ordering::Relaxed);
+        SHOWN_HEIGHT.store(height, Ordering::Relaxed);
+        SHOWN.store(pixels as usize, Ordering::Release);
         Some(gpu)
     }
 

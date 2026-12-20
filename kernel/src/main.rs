@@ -11,6 +11,7 @@ extern crate alloc;
 mod a2ui;
 mod a2ui_process;
 mod a2ui_schema;
+mod adb_proto;
 mod appfunctions;
 mod blk;
 mod board;
@@ -20,6 +21,7 @@ mod cells_builtin;
 mod conformance;
 mod console;
 mod contract;
+mod debug_bridge;
 mod device_functions;
 mod exceptions;
 mod fdt;
@@ -45,6 +47,7 @@ mod irq;
 mod isolation;
 mod mmu;
 mod permission;
+mod png;
 mod model;
 mod provider;
 mod rtc;
@@ -264,6 +267,7 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     #[cfg(feature = "conformance")]
     conformance::boot();
 
+    debug_bridge::init();
     if board::FRAMEBUFFER.is_some() {
         screen_log::show("gen is starting", false);
     }
@@ -320,6 +324,7 @@ extern "C" fn kmain(device_tree: usize) -> ! {
 
     loop {
         guest::idle();
+        debug_bridge::service();
     }
 }
 

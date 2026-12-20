@@ -27,6 +27,7 @@ const STATUS: usize = 0x070;
 const QUEUE_DESC: usize = 0x080;
 const QUEUE_DRIVER: usize = 0x090;
 const QUEUE_DEVICE: usize = 0x0a0;
+const CONFIG: usize = 0x100;
 
 const STATUS_ACKNOWLEDGE: u32 = 1;
 const STATUS_DRIVER: u32 = 2;
@@ -70,6 +71,11 @@ impl Device {
     pub fn write(&self, offset: usize, value: u32) {
         // SAFETY: virtio MMIO registers on QEMU `virt`.
         unsafe { write_volatile((self.base + offset) as *mut u32, value) }
+    }
+
+    /// A 32-bit field of the device-specific configuration.
+    pub fn config(&self, offset: usize) -> u32 {
+        self.read(CONFIG + offset)
     }
 
     /// Reset the device and negotiate no optional features.

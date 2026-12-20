@@ -17,6 +17,9 @@ Examples:
                                                   # provider (docs/providers.md)
   tools/qemu.py --model fake --provider /tmp/p.sock  # with a provider that
                                                   # listens on that socket
+  tools/qemu.py --bridge 5555 --interactive       # with the debug bridge:
+                                                  # adb connect 127.0.0.1:5555
+                                                  # (docs/debug-bridge.md)
 
 Control file commands, one per line, run as they are appended:
   type TEXT | tap X,Y | screenshot PATH | sleep SECONDS | quit
@@ -152,6 +155,8 @@ def main():
                     help="a raw disk for the guest (gen passes it through as virtio-blk)")
     ap.add_argument("--provider",
                     help="external provider: 'stub', or the Unix socket a provider listens on")
+    ap.add_argument("--bridge", type=int, metavar="PORT",
+                    help="serve gen's debug bridge (adb) on 127.0.0.1:PORT")
     args = ap.parse_args()
     if args.guest:
         args.el2 = True
@@ -226,6 +231,14 @@ def main():
             "-device", "virtio-serial-device,id=providerbus",
             "-chardev", f"socket,id=provider,path={provider_sock}",
             "-device", "virtconsole,chardev=provider,bus=providerbus.0",
+        ]
+    if args.bridge:
+        # A bus with exactly one port marks the debug bridge's console
+        # (kernel/src/console.rs). adb connects to the TCP port.
+        cmd += [
+            "-device", "virtio-serial-device,id=bridgebus,max_ports=1",
+            "-chardev", f"socket,id=bridge,host=127.0.0.1,port={args.bridge},server=on,wait=off",
+            "-device", "virtconsole,chardev=bridge,bus=bridgebus.0",
         ]
     if args.disk:
         if not os.path.exists(args.disk):

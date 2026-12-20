@@ -1,0 +1,532 @@
+//! The debug bridge: lets a host (a developer, or an agent such as Claude)
+//! see and drive gen without a person at the device. It speaks the Android
+//! Debug Bridge protocol (`adb_proto.rs`), so the stock `adb` client works:
+//!
+//! ```sh
+//! adb exec-out screencap -p > screen.png
+//! adb shell input tap 540 1200
+//! adb shell dmesg
+//! adb exec-out memdump 0x40080000 4096 > mem.bin
+//! ```
+//!
+//! Transports: on QEMU a virtio-console that `tools/qemu.py --bridge PORT`
+//! wires to a TCP port (`adb connect 127.0.0.1:PORT`). On the Pixel 8 it
+//! will be the USB port (docs/debug-bridge.md has the plan). Without a
+//! transport the bridge is off and costs nothing.
+//!
+//! Coordinates are the screenshot's pixels: what `screencap` returns is
+//! what `input tap` takes, on QEMU and on a phone's full-resolution panel.
+//!
+//! The bridge can read and write any mapped address (`peek`, `poke`,
+//! `memdump`), which breaks every isolation guarantee gen makes. It is a
+//! development tool: it is off unless the host side is wired up.
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::adb_proto::{number, words, Bytes, Services, Session, Stream};
+use crate::console::Console;
+
+/// Something the host asked gen's shell to do.
+pub enum Event {
+    /// A tap at gen's logical surface coordinates.
+    Tap(u32, u32),
+    /// A line typed, as on the serial console.
+    Text(String),
+}
+
+enum Link {
+    Virtio(Console),
+}
+
+impl Link {
+    fn read(&mut self, out: &mut Vec<u8>) {
+        match self {
+            Link::Virtio(c) => c.read(out),
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        match self {
+            Link::Virtio(c) => c.write(bytes),
+        }
+    }
+}
+
+struct Bridge {
+    link: Link,
+    session: Session,
+    events: VecDeque<Event>,
+}
+
+static mut BRIDGE: Option<Bridge> = None;
+
+fn bridge() -> Option<&'static mut Bridge> {
+    // SAFETY: one core, and only the kernel's main flow (never an interrupt
+    // handler) calls into the bridge.
+    unsafe { (*(&raw mut BRIDGE)).as_mut() }
+}
+
+/// Start the bridge if the board has a transport for it.
+pub fn init() {
+    let Some(console) = Console::init_bridge() else {
+        return;
+    };
+    let name: String = crate::board::NAME.chars().map(|c| if c == ' ' { '_' } else { c }).collect();
+    let banner = format!("ro.product.name=gen;ro.product.model={name};ro.product.device=gen;features=");
+    let b = Bridge { link: Link::Virtio(console), session: Session::new(&banner), events: VecDeque::new() };
+    // SAFETY: see `bridge`; this runs once, before anything polls.
+    unsafe { *(&raw mut BRIDGE) = Some(b) };
+    crate::println!("debug bridge: on virtio-console (adb connect to the port tools/qemu.py --bridge opened)");
+}
+
+fn counter() -> (u64, u64) {
+    let (now, freq): (u64, u64);
+    // SAFETY: reads the generic timer's counter and frequency.
+    unsafe {
+        asm!("isb", "mrs {}, cntpct_el0", out(reg) now);
+        asm!("mrs {}, cntfrq_el0", out(reg) freq);
+    }
+    (now, freq)
+}
+
+/// Serve the host. Call from any loop that waits; it returns at once when
+/// nothing is going on. While a reply is being sent it keeps going until
+/// the reply is out, for up to two seconds per call.
+pub fn service() {
+    let Some(b) = bridge() else {
+        return;
+    };
+    let (start, freq) = counter();
+    let mut incoming = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        incoming.clear();
+        b.link.read(&mut incoming);
+        let mut commands = Commands { events: &mut b.events };
+        if incoming.is_empty() {
+            b.session.pump(&mut out);
+        } else {
+            b.session.receive(&incoming, &mut commands, &mut out);
+        }
+        if !out.is_empty() {
+            b.link.write(&out);
+            out.clear();
+        }
+        if RESTART.load(Ordering::Relaxed) {
+            // The host has the answer to `reboot`; now do it.
+            restart();
+        }
+        if !b.session.busy() || counter().0 - start > 2 * freq {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// The next thing the host asked for, if any.
+pub fn next_event() -> Option<Event> {
+    bridge()?.events.pop_front()
+}
+
+struct Commands<'a> {
+    events: &'a mut VecDeque<Event>,
+}
+
+fn text(s: impl Into<String>) -> Option<Box<dyn Stream>> {
+    let mut s = s.into();
+    if !s.is_empty() && !s.ends_with('\n') {
+        s.push('\n');
+    }
+    Some(Box::new(Bytes::new(s.into_bytes())))
+}
+
+const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CMD for binary output):
+  screencap [-p]            the screen: Android raw RGBA, or PNG with -p
+  wm size                   the screen size, in screencap pixels
+  input tap X Y             tap at screencap pixel (X, Y)
+  input text TEXT           type a line, as on the serial console
+  dmesg | logcat            the kernel log (the last 16 KiB)
+  getprop [NAME]            device properties
+  peek ADDR [WORDS]         read 32-bit words (hex)
+  poke ADDR VALUE           write one 32-bit word
+  memdump ADDR LEN          raw bytes (use exec-out)
+  reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
+Addresses must be mapped; device registers are read as 32-bit words.";
+
+impl Services for Commands<'_> {
+    fn open(&mut self, service: &str) -> Option<Box<dyn Stream>> {
+        crate::println!("debug bridge: {service}");
+        if let Some(mode) = service.strip_prefix("reboot:") {
+            // `adb reboot [bootloader]`.
+            return reboot(mode == "bootloader");
+        }
+        let line = service.strip_prefix("shell:").or_else(|| service.strip_prefix("exec:"))?;
+        let args = words(line);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match args.as_slice() {
+            [] => text("gen has no interactive shell; run `adb shell help`"),
+            ["help"] => text(HELP),
+            ["echo", rest @ ..] => text(rest.join(" ")),
+            ["screencap", rest @ ..] => screencap(rest),
+            ["wm", "size"] => match screen() {
+                Some(s) => text(format!("Physical size: {}x{}", s.width(), s.height())),
+                None => text("no screen"),
+            },
+            ["input", "tap", x, y] => {
+                let (Some(x), Some(y)) = (number(x), number(y)) else {
+                    return text("input tap: X and Y are numbers");
+                };
+                match screen().and_then(|s| s.to_logical(x as u32, y as u32)) {
+                    Some((lx, ly)) => {
+                        self.events.push_back(Event::Tap(lx, ly));
+                        text(format!("tap {x},{y} (gen surface {lx},{ly})"))
+                    }
+                    None => text(format!("tap {x},{y} is outside gen's surface")),
+                }
+            }
+            ["input", "text", rest @ ..] => {
+                self.events.push_back(Event::Text(rest.join(" ")));
+                text("")
+            }
+            ["dmesg" | "logcat", ..] => {
+                let mut log = Vec::new();
+                crate::uart::with_log(|part| log.extend_from_slice(part));
+                log.retain(|&b| b != b'\r');
+                Some(Box::new(Bytes::new(log)))
+            }
+            ["getprop"] => text(props().iter().map(|(k, v)| format!("[{k}]: [{v}]")).collect::<Vec<_>>().join("\n")),
+            ["getprop", name] => text(props().into_iter().find(|(k, _)| k == name).map(|(_, v)| v).unwrap_or_default()),
+            ["peek", addr, rest @ ..] => {
+                let words = rest.first().and_then(|n| number(n)).unwrap_or(1);
+                match number(addr).filter(|a| a % 4 == 0) {
+                    Some(addr) if words <= 4096 => peek(addr, words),
+                    _ => text("peek: ADDR must be a 4-byte aligned number, WORDS at most 4096"),
+                }
+            }
+            ["poke", addr, value] => match (number(addr).filter(|a| a % 4 == 0), number(value)) {
+                (Some(addr), Some(value)) if value <= u32::MAX as u64 => poke(addr, value as u32),
+                _ => text("poke: ADDR must be a 4-byte aligned number, VALUE a 32-bit number"),
+            },
+            ["memdump", addr, len] => match (number(addr), number(len)) {
+                (Some(addr), Some(len)) if len <= 64 * 1024 * 1024 => memdump(addr, len),
+                _ => text("memdump: ADDR and LEN are numbers, LEN at most 64 MiB"),
+            },
+            ["reboot", rest @ ..] => reboot(rest.first() == Some(&"bootloader")),
+            [cmd, ..] => text(format!("{cmd}: not a gen command; run `adb shell help`")),
+        }
+    }
+}
+
+fn props() -> Vec<(String, String)> {
+    let mut props = Vec::new();
+    let mut add = |k: &str, v: String| props.push((k.to_string(), v));
+    add("ro.product.name", "gen".into());
+    add("ro.product.model", crate::board::NAME.into());
+    add("ro.build.version.release", env!("CARGO_PKG_VERSION").into());
+    add("ro.adb.secure", "0".into());
+    if let Some(s) = screen() {
+        add("gen.screen.size", format!("{}x{}", s.width(), s.height()));
+    }
+    props
+}
+
+/// Where screenshots come from.
+enum Screen {
+    /// The panel memory the bootloader left scanning out (phones, and QEMU
+    /// with `simple-framebuffer`): exactly what is shown, boot log
+    /// included.
+    Panel(crate::board::Framebuffer),
+    /// gen's own buffer on a virtio-gpu scanout.
+    Buffer { pixels: *const u32, width: u32, height: u32 },
+}
+
+/// virtio-gpu when gen draws there (QEMU), else the board's panel.
+fn screen() -> Option<Screen> {
+    if let Some((pixels, width, height)) = crate::gpu::shown() {
+        return Some(Screen::Buffer { pixels, width, height });
+    }
+    crate::board::FRAMEBUFFER.map(Screen::Panel)
+}
+
+impl Screen {
+    fn width(&self) -> u32 {
+        match self {
+            Screen::Panel(fb) => fb.width,
+            Screen::Buffer { width, .. } => *width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Screen::Panel(fb) => fb.height,
+            Screen::Buffer { height, .. } => *height,
+        }
+    }
+
+    /// Pixel (x, y) as 0x00RRGGBB.
+    fn pixel(&self, x: u32, y: u32) -> u32 {
+        match self {
+            // SAFETY: inside the board's framebuffer; aligned 32-bit read,
+            // as the framebuffer may be mapped as device memory.
+            Screen::Panel(fb) => unsafe { ((fb.base + (y * fb.stride + x * 4) as usize) as *const u32).read_volatile() },
+            // SAFETY: inside gen's pixel buffer, which lives forever.
+            Screen::Buffer { pixels, width, .. } => unsafe { pixels.add((y * width + x) as usize).read_volatile() },
+        }
+    }
+
+    /// A screenshot pixel to gen's logical surface, as the touch screen
+    /// maps it (`input.rs`).
+    fn to_logical(&self, x: u32, y: u32) -> Option<(u32, u32)> {
+        if x >= self.width() || y >= self.height() {
+            return None;
+        }
+        match self {
+            Screen::Buffer { .. } => Some((x, y)),
+            Screen::Panel(fb) => {
+                let (w, h) = (crate::generator::SCREEN_WIDTH, crate::generator::SCREEN_HEIGHT);
+                let (ox, oy, scale) = crate::framebuffer::fit(fb, w, h);
+                let (lx, ly) = (x.checked_sub(ox)? / scale, y.checked_sub(oy)? / scale);
+                (lx < w && ly < h).then_some((lx, ly))
+            }
+        }
+    }
+}
+
+fn screencap(args: &[&str]) -> Option<Box<dyn Stream>> {
+    let Some(screen) = screen() else {
+        return text("screencap: no screen");
+    };
+    match args {
+        ["-p"] => {
+            let encoder = crate::png::Encoder::new(screen.width(), screen.height(), move |y, row: &mut [u8]| {
+                for (x, px) in row.chunks_exact_mut(3).enumerate() {
+                    let p = screen.pixel(x as u32, y);
+                    px.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+                }
+            });
+            Some(Box::new(Png(encoder)))
+        }
+        [] => Some(Box::new(Raw { screen, y: 0, header: true })),
+        _ => text("screencap: gen writes to stdout only: adb exec-out screencap [-p] > FILE"),
+    }
+}
+
+struct Png<F: FnMut(u32, &mut [u8])>(crate::png::Encoder<F>);
+
+impl<F: FnMut(u32, &mut [u8])> Stream for Png<F> {
+    fn next(&mut self, max: usize) -> Option<Vec<u8>> {
+        self.0.next_chunk(max)
+    }
+}
+
+/// Android's `screencap` raw format: width, height, pixel format
+/// (1 = RGBA_8888) and color space (0), then the pixels.
+struct Raw {
+    screen: Screen,
+    y: u32,
+    header: bool,
+}
+
+impl Stream for Raw {
+    fn next(&mut self, max: usize) -> Option<Vec<u8>> {
+        let (w, h) = (self.screen.width(), self.screen.height());
+        let mut out = Vec::new();
+        if self.header {
+            for v in [w, h, 1, 0] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            self.header = false;
+        }
+        if self.y >= h && out.is_empty() {
+            return None;
+        }
+        // Whole rows, at least one per piece.
+        let rows = (max.saturating_sub(out.len()) / (4 * w as usize).max(1)).max(1) as u32;
+        for y in self.y..(self.y + rows).min(h) {
+            for x in 0..w {
+                let p = self.screen.pixel(x, y);
+                out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xff]);
+            }
+            self.y = y + 1;
+        }
+        Some(out)
+    }
+}
+
+/// Is `va` mapped for reading (or writing) at the current exception level?
+/// Asks the MMU (AT), so a bad address is refused instead of faulting.
+fn mapped(va: u64, write: bool) -> bool {
+    let el: u64;
+    let par: u64;
+    // SAFETY: address translation instructions only update PAR_EL1.
+    unsafe {
+        asm!("mrs {}, CurrentEL", out(reg) el);
+        match ((el >> 2) & 3, write) {
+            (2, false) => asm!("at s1e2r, {}", in(reg) va),
+            (2, true) => asm!("at s1e2w, {}", in(reg) va),
+            (_, false) => asm!("at s1e1r, {}", in(reg) va),
+            (_, true) => asm!("at s1e1w, {}", in(reg) va),
+        }
+        asm!("isb", "mrs {}, par_el1", out(reg) par);
+    }
+    par & 1 == 0
+}
+
+fn range_mapped(addr: u64, len: u64, write: bool) -> bool {
+    let Some(end) = addr.checked_add(len.max(1)) else {
+        return false;
+    };
+    let mut page = addr & !0xfff;
+    while page < end {
+        if !mapped(page, write) {
+            return false;
+        }
+        page += 0x1000;
+    }
+    true
+}
+
+fn peek(addr: u64, words: u64) -> Option<Box<dyn Stream>> {
+    if !range_mapped(addr, words * 4, false) {
+        return text(format!("peek: {addr:#x} is not mapped"));
+    }
+    let mut s = String::new();
+    for i in 0..words {
+        let a = addr + i * 4;
+        if i % 4 == 0 {
+            s.push_str(&format!("{}{a:#011x}:", if i == 0 { "" } else { "\n" }));
+        }
+        // SAFETY: the MMU maps it (checked above); aligned 32-bit read.
+        let v = unsafe { (a as *const u32).read_volatile() };
+        s.push_str(&format!(" {v:08x}"));
+    }
+    text(s)
+}
+
+fn poke(addr: u64, value: u32) -> Option<Box<dyn Stream>> {
+    if !range_mapped(addr, 4, true) {
+        return text(format!("poke: {addr:#x} is not mapped for writing"));
+    }
+    // SAFETY: the MMU maps it writable (checked above); the host asked for
+    // exactly this write.
+    unsafe { (addr as *mut u32).write_volatile(value) };
+    // SAFETY: as above.
+    let back = unsafe { (addr as *const u32).read_volatile() };
+    text(format!("{addr:#x} <- {value:#010x} (reads back {back:#010x})"))
+}
+
+fn memdump(addr: u64, len: u64) -> Option<Box<dyn Stream>> {
+    if !range_mapped(addr, len, false) {
+        return text(format!("memdump: {addr:#x}..{:#x} is not all mapped", addr.saturating_add(len)));
+    }
+    Some(Box::new(Memory { at: addr, end: addr + len }))
+}
+
+/// Memory read as it is sent, in aligned 32-bit words where possible so
+/// device registers are accessed the way they expect.
+struct Memory {
+    at: u64,
+    end: u64,
+}
+
+impl Stream for Memory {
+    fn next(&mut self, max: usize) -> Option<Vec<u8>> {
+        if self.at >= self.end {
+            return None;
+        }
+        let stop = self.end.min(self.at + max as u64);
+        let mut out = Vec::with_capacity((stop - self.at) as usize);
+        while self.at < stop {
+            if self.at % 4 == 0 && stop - self.at >= 4 {
+                // SAFETY: mapped (checked when opened); aligned.
+                let v = unsafe { (self.at as *const u32).read_volatile() };
+                out.extend_from_slice(&v.to_le_bytes());
+                self.at += 4;
+            } else {
+                // SAFETY: as above.
+                out.push(unsafe { (self.at as *const u8).read_volatile() });
+                self.at += 1;
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Set once a `reboot` answer is out: `service` restarts after sending it.
+static RESTART: AtomicBool = AtomicBool::new(false);
+static RESTART_TO_BOOTLOADER: AtomicBool = AtomicBool::new(false);
+
+/// The answer to `reboot`: one line, then the restart as soon as it is
+/// sent (the host may close the stream without acknowledging it).
+struct Reboot;
+
+impl Stream for Reboot {
+    fn next(&mut self, _max: usize) -> Option<Vec<u8>> {
+        if RESTART.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(b"restarting\n".to_vec())
+    }
+}
+
+fn reboot(bootloader: bool) -> Option<Box<dyn Stream>> {
+    if bootloader && !cfg!(feature = "board-pixel8") {
+        return text("reboot bootloader: only the Pixel 8 knows how");
+    }
+    RESTART_TO_BOOTLOADER.store(bootloader, Ordering::Relaxed);
+    Some(Box::new(Reboot))
+}
+
+/// PSCI SYSTEM_RESET. On the Pixel 8, a restart into the bootloader first
+/// leaves the reboot reason the bootloader reads (PMU SYSIP_DAT0 = 0xfc,
+/// as Linux's syscon-reboot-mode does on gs101), so it stops in Fastboot.
+/// Untested on the phone yet.
+fn restart() {
+    RESTART.store(false, Ordering::Relaxed);
+    let bootloader = RESTART_TO_BOOTLOADER.load(Ordering::Relaxed);
+    crate::println!("debug bridge: restarting{}", if bootloader { " into the bootloader" } else { "" });
+    #[cfg(feature = "board-pixel8")]
+    if bootloader {
+        const PMU_SYSIP_DAT0: usize = 0x1546_0810;
+        const MODE_BOOTLOADER: u32 = 0xfc;
+        // SAFETY: the PMU's always-on block, in a device GiB of the map.
+        unsafe { (PMU_SYSIP_DAT0 as *mut u32).write_volatile(MODE_BOOTLOADER) };
+    }
+    let el: u64;
+    // SAFETY: reads the current exception level.
+    unsafe { asm!("mrs {}, CurrentEL", out(reg) el) };
+    // QEMU's own PSCI answers HVC from EL1 and SMC when gen has EL2;
+    // phones always have a secure monitor.
+    let hvc = (el >> 2) & 3 == 1 && cfg!(not(any(feature = "board-pixel4", feature = "board-pixel8")));
+    // SAFETY: SYSTEM_RESET does not return when it works; when it does
+    // not, x0 holds an error code and nothing else changed.
+    unsafe {
+        if hvc {
+            asm!("hvc #0", inout("x0") 0x8400_0009u64 => _, options(nostack));
+        } else {
+            asm!("smc #0", inout("x0") 0x8400_0009u64 => _, options(nostack));
+        }
+    }
+    // Refused (as on some Pixel 8 firmware): let the watchdogs fire now,
+    // with interrupts masked so the tick stops petting them.
+    #[cfg(feature = "board-pixel8")]
+    if let crate::board::Watchdog::Samsung(bases) = crate::board::WATCHDOG {
+        // SAFETY: masks interrupts on this core; nothing runs after this.
+        unsafe { asm!("msr daifset, #3") };
+        for &base in bases {
+            // SAFETY: the board's watchdog registers (WTCNT), in a device
+            // GiB of the map.
+            unsafe { ((base + 8) as *mut u32).write_volatile(0x100) };
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    crate::println!("debug bridge: the firmware did not restart");
+}

@@ -71,7 +71,18 @@ pub fn run(
                 _ => {}
             }
         }
-        if let Some((x, y)) = input.as_mut().and_then(Input::poll) {
+        // Taps and lines from the debug bridge (debug_bridge.rs) count as
+        // the user's own.
+        crate::debug_bridge::service();
+        let mut tap = input.as_mut().and_then(Input::poll);
+        if tap.is_none() && intent.is_none() {
+            match crate::debug_bridge::next_event() {
+                Some(crate::debug_bridge::Event::Tap(x, y)) => tap = Some((x, y)),
+                Some(crate::debug_bridge::Event::Text(line)) => intent = Some(Intent::Text(line)),
+                None => {}
+            }
+        }
+        if let Some((x, y)) = tap {
             if let Some(action) = renderer.tap(x, y) {
                 crate::println!("action: {action}");
                 intent = Some(Intent::Action(action));
