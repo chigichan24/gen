@@ -237,18 +237,55 @@ fn dme_get(attr: u32) -> Result<u32, String> {
     uic(UIC_DME_GET, mib(attr, 0), 0)
 }
 
+/// The link's speed after start-up.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Speed {
+    /// Try HS-G4 rate B, then PWM-G4, else stay in PWM-G1; a failed
+    /// change leaves the link unusable, so each try starts from a reset.
+    Auto,
+    Hs4,
+    Pwm4,
+    Pwm1,
+}
+
 /// Bring the controller, link and device up. Returns what it did, one line
 /// per step.
-pub fn init() -> Result<Vec<String>, (Vec<String>, String)> {
+pub fn init(speed: Speed) -> Result<Vec<String>, (Vec<String>, String)> {
     let mut log = Vec::new();
-    match init_steps(&mut log) {
-        Ok(()) => {
-            // SAFETY: one core.
-            unsafe { *(&raw mut READY) = true };
-            Ok(log)
+    let tries: &[Speed] = match speed {
+        Speed::Auto => &[Speed::Hs4, Speed::Pwm4, Speed::Pwm1],
+        _ => core::slice::from_ref(&speed),
+    };
+    for (i, &want) in tries.iter().enumerate() {
+        if i > 0 {
+            log.push(String::from("starting over"));
         }
-        Err(e) => Err((log, e)),
+        if let Err(e) = init_steps(&mut log) {
+            return Err((log, e));
+        }
+        let result = match want {
+            Speed::Hs4 => power_mode(FAST_MODE, 4),
+            Speed::Pwm4 => power_mode(SLOW_MODE, 4),
+            _ => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                log.push(String::from(match want {
+                    Speed::Hs4 => "link in HS-G4 rate B, 2 lanes",
+                    Speed::Pwm4 => "link in PWM-G4, 2 lanes",
+                    _ => "link in PWM-G1",
+                }));
+                // SAFETY: one core.
+                unsafe { *(&raw mut READY) = true };
+                return Ok(log);
+            }
+            Err(e) => {
+                let mode = dme_get(PA_PWRMODE).map(|m| format!("{m:#x}")).unwrap_or_else(|e| e);
+                log.push(format!("{}: {e}; PA_PWRMODE now {mode}", if want == Speed::Hs4 { "HS-G4" } else { "PWM-G4" }));
+            }
+        }
     }
+    Err((log, String::from("no usable link")))
 }
 
 fn init_steps(log: &mut Vec<String>) -> Result<(), String> {
@@ -465,40 +502,34 @@ fn init_steps(log: &mut Vec<String>) -> Result<(), String> {
     }
     log.push(String::from("device initialized"));
 
-    // Fast mode: HS-G4 rate B on both lanes, else G3 (the link starts in
-    // PWM-G1, about 0.5 MB/s).
-    for gear in [4, 3] {
-        match power_mode(gear) {
-            Ok(()) => {
-                log.push(format!("link in HS-G{gear} rate B, {LANES} lanes"));
-                return Ok(());
-            }
-            Err(e) => log.push(format!("HS-G{gear}: {e}")),
-        }
-    }
-    log.push(String::from("staying in PWM-G1"));
     Ok(())
 }
 
+const PA_PWRMODE: u32 = 0x1571;
+const FAST_MODE: u32 = 1;
+const SLOW_MODE: u32 = 2;
+
 /// ufshcd_change_power_mode with the Exynos zuma hooks
 /// (zumapro_ufs_pre_pwr_change, exynos_ufs_pre_pwr_mode).
-fn power_mode(gear: u32) -> Result<(), String> {
+/// `mode` is FAST_MODE (HS, rate B) or SLOW_MODE (PWM), on both lanes.
+fn power_mode(mode: u32, gear: u32) -> Result<(), String> {
     const PA_TXHSADAPTTYPE: u32 = 0x15d4;
     const PA_PWRMODEUSERDATA0: u32 = 0x15b0;
     const PA_ACTIVETXDATALANES: u32 = 0x1560;
     const PA_TXGEAR: u32 = 0x1568;
     const PA_TXTERMINATION: u32 = 0x1569;
     const PA_HSSERIES: u32 = 0x156a;
-    const PA_PWRMODE: u32 = 0x1571;
     const PA_ACTIVERXDATALANES: u32 = 0x1580;
     const PA_RXGEAR: u32 = 0x1583;
     const PA_RXTERMINATION: u32 = 0x1584;
     const DL_FC0PROTTIMEOUTVAL: u32 = 0x2041;
     const IS_UPMS: u32 = 1 << 4;
-    const FAST_MODE: u32 = 1;
     const RATE_B: u32 = 2;
+    let hs = mode == FAST_MODE;
     // Before: zumapro/gs101 pre_pwr_change, then the DL timeouts.
-    dme_set(PA_TXHSADAPTTYPE, 1)?;
+    if hs {
+        dme_set(PA_TXHSADAPTTYPE, 1)?;
+    }
     for (i, v) in [12000, 32000, 16000].into_iter().enumerate() {
         dme_set(PA_PWRMODEUSERDATA0 + i as u32, v)?;
     }
@@ -510,13 +541,15 @@ fn power_mode(gear: u32) -> Result<(), String> {
     }
     dme_set(PA_RXGEAR, gear)?;
     dme_set(PA_ACTIVERXDATALANES, LANES)?;
-    dme_set(PA_RXTERMINATION, 1)?;
+    dme_set(PA_RXTERMINATION, hs as u32)?;
     dme_set(PA_TXGEAR, gear)?;
     dme_set(PA_ACTIVETXDATALANES, LANES)?;
-    dme_set(PA_TXTERMINATION, 1)?;
-    dme_set(PA_HSSERIES, RATE_B)?;
+    dme_set(PA_TXTERMINATION, hs as u32)?;
+    if hs {
+        dme_set(PA_HSSERIES, RATE_B)?;
+    }
     w(HCI + IS, IS_UPMS);
-    dme_set(PA_PWRMODE, (FAST_MODE << 4) | FAST_MODE)?;
+    dme_set(PA_PWRMODE, (mode << 4) | mode)?;
     if !wait_for(1_000_000, || r(HCI + IS) & IS_UPMS != 0) {
         return Err(format!("no power mode change status (HCS {:#x})", r(HCI + HCS)));
     }
@@ -686,12 +719,16 @@ pub fn capacity(lun: u8) -> Result<(u32, u32), String> {
     Ok((u32::from_be_bytes(b[0..4].try_into().unwrap()), u32::from_be_bytes(b[4..8].try_into().unwrap())))
 }
 
-/// The GPT of `lun`: one line per partition (name, first and last LBA).
-pub fn gpt(lun: u8) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    if let Ok((last, size)) = capacity(lun) {
-        out.push(format!("LUN {lun}: {} blocks of {size} bytes", last as u64 + 1));
-    }
+/// A partition in a LUN's GPT.
+pub struct Entry {
+    pub name: String,
+    /// First and last 4 KiB block, inclusive.
+    pub first: u64,
+    pub last: u64,
+}
+
+/// The partitions in the GPT of `lun`.
+pub fn partitions(lun: u8) -> Result<Vec<Entry>, String> {
     read(lun, 1, 1)?;
     let h = copy_out(BLOCK);
     if &h[..8] != b"EFI PART" {
@@ -706,6 +743,7 @@ pub fn gpt(lun: u8) -> Result<Vec<String>, String> {
     let bytes = (count * size).min(BUFFER_SIZE);
     read(lun, entries_lba, bytes.div_ceil(BLOCK) as u16)?;
     let table = copy_out(bytes);
+    let mut out = Vec::new();
     for e in table.chunks(size) {
         if e[..16].iter().all(|&b| b == 0) {
             continue;
@@ -718,7 +756,78 @@ pub fn gpt(lun: u8) -> Result<Vec<String>, String> {
             .take_while(|&c| c != 0)
             .map(|c| char::from_u32(c as u32).unwrap_or('?'))
             .collect();
-        out.push(format!("{name}: LBA {first}..={last} ({} MiB)", (last + 1 - first) * BLOCK as u64 / (1024 * 1024)));
+        out.push(Entry { name, first, last });
     }
     Ok(out)
+}
+
+/// The GPT of `lun`: one line per partition (name, first and last LBA).
+pub fn gpt(lun: u8) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    if let Ok((last, size)) = capacity(lun) {
+        out.push(format!("LUN {lun}: {} blocks of {size} bytes", last as u64 + 1));
+    }
+    for e in partitions(lun)? {
+        out.push(format!("{}: LBA {}..={} ({} MiB)", e.name, e.first, e.last, (e.last + 1 - e.first) * BLOCK as u64 / (1024 * 1024)));
+    }
+    Ok(out)
+}
+
+/// One partition of LUN 0 as a guest's disk, read-only: writes fail, so
+/// it is used under an `overlay::Overlay`.
+pub struct Partition {
+    lun: u8,
+    first: u64,
+    blocks: u64,
+}
+
+impl Partition {
+    /// The partition called `name` in LUN 0 (where Android's partitions
+    /// are); initializes UFS first if needed.
+    pub fn find(name: &str) -> Result<Partition, String> {
+        if !ready() {
+            init(Speed::Auto).map_err(|(_, e)| e)?;
+        }
+        let e = partitions(0)?
+            .into_iter()
+            .find(|e| e.name == name)
+            .ok_or_else(|| format!("no partition {name} in LUN 0"))?;
+        Ok(Partition { lun: 0, first: e.first, blocks: e.last + 1 - e.first })
+    }
+}
+
+impl crate::overlay::Storage for Partition {
+    fn sectors(&self) -> u64 {
+        self.blocks * (BLOCK / crate::overlay::SECTOR) as u64
+    }
+
+    fn read(&mut self, sector: u64, count: usize) -> Result<Vec<u8>, &'static str> {
+        const PER_BLOCK: u64 = (BLOCK / crate::overlay::SECTOR) as u64;
+        let end = sector + count as u64;
+        if end > self.sectors() {
+            return Err("past the end of the partition");
+        }
+        // Whole 4 KiB blocks around the sectors, at most a buffer at a time.
+        let (first, last) = (sector / PER_BLOCK, end.div_ceil(PER_BLOCK));
+        let mut bytes = Vec::with_capacity(((last - first) as usize) * BLOCK);
+        let mut b = first;
+        while b < last {
+            let n = (last - b).min((BUFFER_SIZE / BLOCK) as u64);
+            let lba = u32::try_from(self.first + b).map_err(|_| "LBA out of range")?;
+            if let Err(e) = read(self.lun, lba, n as u16) {
+                crate::println!("ufs: read LBA {lba} x{n}: {e}");
+                return Err("UFS read failed");
+            }
+            bytes.extend_from_slice(&copy_out(n as usize * BLOCK));
+            b += n;
+        }
+        let skip = ((sector - first * PER_BLOCK) as usize) * crate::overlay::SECTOR;
+        bytes.drain(..skip);
+        bytes.truncate(count * crate::overlay::SECTOR);
+        Ok(bytes)
+    }
+
+    fn write(&mut self, _sector: u64, _data: &[u8]) -> Result<(), &'static str> {
+        Err("gen does not write the phone's storage")
+    }
 }

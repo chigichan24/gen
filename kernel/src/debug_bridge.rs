@@ -318,7 +318,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   smc [--el2] FID [X1..X4]  call the secure monitor and show x0..x3 (may hang);
                             --el2 makes the call from gen's hypervisor
   pmu-poke ADDR VALUE       write a PMU register through the secure monitor (Pixel 8)
-  ufs init|gpt N|cap N|read N LBA BLOCKS   the Pixel 8's storage, read-only
+  ufs init [hs4|pwm4|pwm1]|gpt N|cap N|read N LBA BLOCKS   the Pixel 8's storage, read-only
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
 
@@ -448,10 +448,20 @@ impl Services for Commands<'_> {
 fn ufs_command(args: &[&str]) -> String {
     let n = |i: usize| args.get(i).and_then(|a| number(a));
     match args {
-        ["init"] => match crate::ufs::init() {
-            Ok(log) => log.join("\n") + "\nufs: ready",
-            Err((log, e)) => log.join("\n") + "\nufs: failed: " + &e,
-        },
+        ["init", speed @ ..] => {
+            use crate::ufs::Speed;
+            let speed = match speed {
+                [] | ["auto"] => Speed::Auto,
+                ["hs4"] => Speed::Hs4,
+                ["pwm4"] => Speed::Pwm4,
+                ["pwm1"] => Speed::Pwm1,
+                _ => return String::from("ufs init [auto|hs4|pwm4|pwm1]"),
+            };
+            match crate::ufs::init(speed) {
+                Ok(log) => log.join("\n") + "\nufs: ready",
+                Err((log, e)) => log.join("\n") + "\nufs: failed: " + &e,
+            }
+        }
         ["gpt", _] => match n(1).map(|l| crate::ufs::gpt(l as u8)) {
             Some(Ok(lines)) => lines.join("\n"),
             Some(Err(e)) => e,
@@ -474,7 +484,7 @@ fn ufs_command(args: &[&str]) -> String {
             }
             _ => String::from("ufs read LUN LBA BLOCKS (at most 256)"),
         },
-        _ => String::from("ufs init | gpt LUN | cap LUN | read LUN LBA BLOCKS"),
+        _ => String::from("ufs init [auto|hs4|pwm4|pwm1] | gpt LUN | cap LUN | read LUN LBA BLOCKS"),
     }
 }
 
