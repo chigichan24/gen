@@ -269,3 +269,214 @@ mod tests {
         let _ = policy;
     }
 }
+
+#[path = "../../kernel/src/adb_proto.rs"]
+pub mod adb_proto;
+
+#[path = "../../kernel/src/png.rs"]
+pub mod png;
+
+#[cfg(test)]
+mod adb_tests {
+    use super::adb_proto::*;
+
+    struct Echo;
+
+    impl Services for Echo {
+        fn open(&mut self, service: &str) -> Option<Box<dyn Stream>> {
+            let cmd = service.strip_prefix("shell:")?;
+            Some(Box::new(Bytes::new(cmd.repeat(3).into_bytes())))
+        }
+    }
+
+    fn packets(bytes: &[u8]) -> Vec<Packet> {
+        let mut p = Parser::default();
+        p.push(bytes);
+        let mut out = Vec::new();
+        while let Some(packet) = p.next().unwrap() {
+            out.push(packet);
+        }
+        out
+    }
+
+    fn send(s: &mut Session, cmd: u32, a0: u32, a1: u32, data: &[u8]) -> Vec<Packet> {
+        let mut wire = Vec::new();
+        encode(cmd, a0, a1, data, &mut wire);
+        let mut out = Vec::new();
+        s.receive(&wire, &mut Echo, &mut out);
+        packets(&out)
+    }
+
+    #[test]
+    fn header_layout() {
+        let mut wire = Vec::new();
+        encode(OKAY, 1, 2, b"ab", &mut wire);
+        assert_eq!(&wire[..4], b"OKAY");
+        assert_eq!(wire.len(), 26);
+        assert_eq!(u32::from_le_bytes(wire[16..20].try_into().unwrap()), 97 + 98);
+        assert_eq!(u32::from_le_bytes(wire[20..24].try_into().unwrap()), !OKAY);
+    }
+
+    #[test]
+    fn parser_waits_for_whole_packets_and_rejects_garbage() {
+        let mut wire = Vec::new();
+        encode(WRTE, 3, 4, b"hello", &mut wire);
+        let mut p = Parser::default();
+        p.push(&wire[..10]);
+        assert_eq!(p.next(), Ok(None));
+        p.push(&wire[10..]);
+        assert_eq!(p.next(), Ok(Some(Packet { command: WRTE, arg0: 3, arg1: 4, data: b"hello".to_vec() })));
+        p.push(&[0u8; 24]);
+        assert_eq!(p.next(), Err(ParseError::Garbage));
+    }
+
+    #[test]
+    fn a_shell_command_end_to_end() {
+        let mut s = Session::new("ro.product.name=gen;");
+        let hi = send(&mut s, CNXN, 0x0100_0001, 4096, b"host::\0");
+        assert_eq!(hi[0].command, CNXN);
+        assert_eq!(hi[0].data, b"device::ro.product.name=gen;");
+
+        // Output larger than the host's 4 KiB packets comes one WRTE at a
+        // time, each after the previous one's OKAY.
+        let cmd = "x".repeat(3000);
+        let open = send(&mut s, OPEN, 7, 0, format!("shell:{cmd}\0").as_bytes());
+        assert_eq!(open.len(), 2);
+        assert_eq!((open[0].command, open[0].arg1), (OKAY, 7));
+        let local = open[0].arg0;
+        assert_eq!((open[1].command, open[1].arg0, open[1].arg1, open[1].data.len()), (WRTE, local, 7, 4096));
+        let mut got = open[1].data.clone();
+        loop {
+            let next = send(&mut s, OKAY, 7, local, &[]);
+            assert_eq!(next.len(), 1);
+            if next[0].command == CLSE {
+                break;
+            }
+            got.extend_from_slice(&next[0].data);
+        }
+        assert_eq!(got, cmd.repeat(3).into_bytes());
+        assert!(!s.busy());
+    }
+
+    #[test]
+    fn refused_and_closed_streams() {
+        let mut s = Session::new("");
+        send(&mut s, CNXN, 0x0100_0001, 1 << 20, b"host::\0");
+        let no = send(&mut s, OPEN, 9, 0, b"sync:\0");
+        assert_eq!((no[0].command, no[0].arg0, no[0].arg1), (CLSE, 0, 9));
+        let open = send(&mut s, OPEN, 10, 0, b"shell:ab\0");
+        let local = open[0].arg0;
+        // The host closes before reading everything.
+        let bye = send(&mut s, CLSE, 10, local, &[]);
+        assert_eq!((bye[0].command, bye[0].arg0, bye[0].arg1), (CLSE, local, 10));
+        assert!(!s.busy());
+    }
+
+    #[test]
+    fn a_restarted_device_announces_itself() {
+        // The host still thinks it is connected and opens a stream.
+        let mut s = Session::new("x;");
+        let out = send(&mut s, OPEN, 1, 0, b"shell:ab\0");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].command, CNXN);
+        assert!(!s.busy());
+    }
+
+    #[test]
+    fn shell_words_and_numbers() {
+        assert_eq!(words("screencap '-p'"), ["screencap", "-p"]);
+        assert_eq!(words("input text 'a b'  \"c\"d"), ["input", "text", "a b", "cd"]);
+        assert_eq!(words("echo ''"), ["echo", ""]);
+        assert_eq!(number("0x1546_0810"), Some(0x1546_0810));
+        assert_eq!(number("42"), Some(42));
+        assert_eq!(number("x"), None);
+    }
+}
+
+#[cfg(test)]
+mod png_tests {
+    use super::png::*;
+
+    /// Check every chunk's CRC, undo the stored deflate blocks, check the
+    /// Adler-32, and return (width, height, filtered rows).
+    fn decode(file: &[u8]) -> (u32, u32, Vec<u8>) {
+        assert_eq!(&file[..8], b"\x89PNG\r\n\x1a\n");
+        let (mut at, mut idat, mut size, mut ended) = (8, Vec::new(), (0, 0), false);
+        while at < file.len() {
+            let len = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+            let kind = &file[at + 4..at + 8];
+            let data = &file[at + 8..at + 8 + len];
+            let crc = u32::from_be_bytes(file[at + 8 + len..at + 12 + len].try_into().unwrap());
+            assert_eq!(crc, crc32(&[kind, data]));
+            match kind {
+                b"IHDR" => {
+                    size = (u32::from_be_bytes(data[..4].try_into().unwrap()), u32::from_be_bytes(data[4..8].try_into().unwrap()));
+                    assert_eq!(&data[8..], [8, 2, 0, 0, 0]);
+                }
+                b"IDAT" => idat.extend_from_slice(data),
+                b"IEND" => ended = true,
+                _ => panic!("unexpected chunk"),
+            }
+            at += 12 + len;
+        }
+        assert!(ended);
+        assert_eq!(&idat[..2], [0x78, 0x01]);
+        assert_eq!((0x78u32 * 256 + 0x01) % 31, 0);
+        let (mut i, mut raw) = (2, Vec::new());
+        loop {
+            let last = idat[i] & 1 == 1;
+            assert_eq!(idat[i] >> 1, 0, "stored block");
+            let len = u16::from_le_bytes([idat[i + 1], idat[i + 2]]) as usize;
+            let nlen = u16::from_le_bytes([idat[i + 3], idat[i + 4]]);
+            assert_eq!(nlen, !(len as u16));
+            raw.extend_from_slice(&idat[i + 5..i + 5 + len]);
+            i += 5 + len;
+            if last {
+                break;
+            }
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in &raw {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        assert_eq!(u32::from_be_bytes(idat[i..i + 4].try_into().unwrap()), (b << 16) | a);
+        assert_eq!(i + 4, idat.len());
+        (size.0, size.1, raw)
+    }
+
+    fn encode(width: u32, height: u32, max: usize) -> Vec<u8> {
+        let mut e = Encoder::new(width, height, |y, row: &mut [u8]| {
+            for (x, b) in row.iter_mut().enumerate() {
+                *b = (x as u32 * 7 + y * 13) as u8;
+            }
+        });
+        let mut file = Vec::new();
+        while let Some(piece) = e.next_chunk(max) {
+            assert!(piece.len() <= max.max(64));
+            file.extend_from_slice(&piece);
+        }
+        file
+    }
+
+    #[test]
+    fn crc_of_iend() {
+        assert_eq!(crc32(&[b"IEND"]), 0xae42_6082);
+    }
+
+    #[test]
+    fn round_trip() {
+        for (w, h, max) in [(1, 1, 4096), (360, 720, 256 * 1024), (1080, 40, 4096), (5, 3, 200), (7, 0, 4096)] {
+            let (dw, dh, raw) = decode(&encode(w, h, max));
+            assert_eq!((dw, dh), (w, h));
+            assert_eq!(raw.len(), (h * (1 + 3 * w)) as usize);
+            for y in 0..h as usize {
+                let row = &raw[y * (1 + 3 * w as usize)..(y + 1) * (1 + 3 * w as usize)];
+                assert_eq!(row[0], 0, "filter none");
+                for (x, &b) in row[1..].iter().enumerate() {
+                    assert_eq!(b, (x as u32 * 7 + y as u32 * 13) as u8);
+                }
+            }
+        }
+    }
+}
