@@ -151,6 +151,22 @@ unsafe extern "C" {
     /// Set to 1 by `hyp_boot` if there is a GICv3 CPU interface with at
     /// least `ICH_LRS` list registers.
     static hyp_gic3: u8;
+    /// See `set_marker`.
+    static mut hyp_marker: [u64; 3];
+}
+
+/// Let EL2 paint progress markers at the top of this framebuffer (and kick
+/// the panel with `kick` = (register, value)), so a hang inside EL2 or the
+/// monitor still shows how far it got (see `host_smc`).
+pub fn set_marker(framebuffer: usize, kick: Option<(usize, u32)>) {
+    let (reg, value) = kick.unwrap_or((0, 0));
+    // SAFETY: plain words EL2 only reads; written before any SMC.
+    unsafe {
+        let m = &raw mut hyp_marker as *mut u64;
+        m.write_volatile(framebuffer as u64);
+        m.add(1).write_volatile(reg as u64);
+        m.add(2).write_volatile(value as u64);
+    }
 }
 
 /// Can a guest get a GICv3 virtual CPU interface?
@@ -436,6 +452,31 @@ global_asm!(
     b       hyp_panic
 .endm
 
+.macro SELF_SYNC
+.balign 0x80
+    b       hyp_self_sync
+.endm
+
+// Fill the top of the board's framebuffer with `color` and kick the panel,
+// if gen gave EL2 a framebuffer (`set_marker`). Uses x9..x12. A sign on
+// screen of how far EL2 got, for hangs nothing else can report.
+.macro PAINT color
+    ldr     x9, =hyp_marker
+    ldr     x10, [x9]
+    cbz     x10, 99f
+    ldr     w11, =\color
+    mov     x12, #0x10000
+98: str     w11, [x10], #4
+    subs    x12, x12, #1
+    b.ne    98b
+    ldr     x10, [x9, #8]
+    cbz     x10, 99f
+    ldr     x11, [x9, #16]
+    str     w11, [x10]
+    dsb     sy
+99:
+.endm
+
 .section .text.hyp, "ax"
 .balign 0x800
 .global hyp_vectors
@@ -444,7 +485,7 @@ hyp_vectors:
     STOP
     STOP
     STOP
-    STOP                    // EL2 itself, SP_EL2
+    SELF_SYNC               // EL2 itself, SP_EL2: synchronous
     STOP
     STOP
     STOP
@@ -493,12 +534,47 @@ host_flush:                         // x1 (on the stack) = VTTBR to flush
 
 host_smc:                           // gen's x1..x5 = the SMC's x0..x4
     ldp     x0, x1, [sp], #16
+    ldr     x9, =hyp_smc_state      // in flight, and where gen resumes
+    mov     x10, #1
+    str     x10, [x9]
+    mrs     x10, elr_el2
+    str     x10, [x9, #8]
+    mrs     x10, spsr_el2
+    str     x10, [x9, #16]
+    PAINT   0x00ffff00              // yellow: EL2 is about to make the SMC
     mov     x0, x1
     mov     x1, x2
     mov     x2, x3
     mov     x3, x4
     mov     x4, x5
     smc     #0
+    PAINT   0x000000ff              // blue: the monitor returned
+    ldr     x9, =hyp_smc_state
+    str     xzr, [x9]
+    ldr     x10, [x9, #8]
+    msr     elr_el2, x10
+    ldr     x10, [x9, #16]
+    msr     spsr_el2, x10
+    eret
+
+// A synchronous exception in EL2 itself. During `host_smc` that is the
+// SMC being refused (UNDEFINED): return to gen with x0 = 0xdead << 48 |
+// ESR_EL2 and x1 = FAR_EL2 instead of stopping. Anything else is a bug.
+hyp_self_sync:
+    ldr     x9, =hyp_smc_state
+    ldr     x10, [x9]
+    cbz     x10, hyp_panic
+    str     xzr, [x9]
+    PAINT   0x00ff00ff              // magenta: the SMC trapped in EL2
+    ldr     x9, =hyp_smc_state
+    ldr     x10, [x9, #8]
+    msr     elr_el2, x10
+    ldr     x10, [x9, #16]
+    msr     spsr_el2, x10
+    mrs     x0, esr_el2
+    mrs     x1, far_el2
+    movz    x10, #0xdead, lsl #48
+    orr     x0, x0, x10
     eret
 
 host_run:                           // gen's x1 = the guest's context
@@ -538,6 +614,7 @@ guest_exit:                         // x0 = the guest's context
     LOAD_X_AND_ERET
 
 hyp_panic:                          // a bug in gen or here: stop this core
+    PAINT   0x0000ffff              // cyan
     wfe
     b       hyp_panic
 
@@ -610,6 +687,12 @@ hyp_present:
 .global hyp_gic3
 hyp_gic3:
     .byte   0
+.balign 8
+hyp_smc_state:                      // in flight, gen's ELR_EL2, SPSR_EL2
+    .quad   0, 0, 0
+.global hyp_marker
+hyp_marker:                         // framebuffer, kick register, kick value
+    .quad   0, 0, 0
 "#,
     pc = const offset_of!(Context, pc),
     sys = const offset_of!(Context, sys),

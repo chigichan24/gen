@@ -40,6 +40,28 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::adb_proto::{number, words, Bytes, Services, Session, Stream};
 use crate::console::Console;
 
+/// SMCCC_VERSION as asked through EL2 at the very start of boot, before
+/// gen touched any device (`early_smc_probe`); 0 if not asked.
+static EARLY_SMC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// On a phone with gen at EL2: ask the monitor its SMCCC version before
+/// gen sets up anything. Later SMCs hang on the Pixel 8; if this one
+/// returns, something gen does on the way breaks them. EL2 paints the top
+/// of the screen yellow before the call and blue after it, so a hang here
+/// shows as a yellow band and no USB.
+pub fn early_smc_probe() {
+    let Some(fb) = crate::board::FRAMEBUFFER else {
+        return;
+    };
+    if !crate::hyp::available() {
+        return;
+    }
+    crate::hyp::set_marker(fb.base, crate::board::DISPLAY_KICK.map(|k| (k.register, k.value)));
+    let r = crate::hyp::smc([0x8000_0000, 0, 0, 0, 0]);
+    EARLY_SMC.store(r[0], Ordering::Relaxed);
+    crate::println!("gen: early SMC through EL2: SMCCC_VERSION -> {:#x}", r[0]);
+}
+
 /// Something the host asked gen's shell to do.
 pub enum Event {
     /// A tap at gen's logical surface coordinates.
@@ -193,6 +215,11 @@ pub fn init() {
         events: VecDeque::new(),
         model: Rc::new(RefCell::new(Pipe::default())),
     };
+    // A hang inside the monitor can't be reported over the bridge; let EL2
+    // show on screen how far an SMC got (hyp.rs, host_smc).
+    if let (true, Some(fb)) = (crate::hyp::available(), crate::board::FRAMEBUFFER) {
+        crate::hyp::set_marker(fb.base, crate::board::DISPLAY_KICK.map(|k| (k.register, k.value)));
+    }
     // SAFETY: see `bridge`; this runs once, before anything polls.
     unsafe { *(&raw mut BRIDGE) = Some(b) };
 }
@@ -377,6 +404,14 @@ impl Services for Commands<'_> {
                     }
                 }
                 let r = if el2 { crate::hyp::smc(x) } else { smc(x) };
+                if el2 && r[0] >> 48 == 0xdead {
+                    return text(format!(
+                        "the SMC trapped in EL2 instead of reaching the monitor: ESR_EL2 {:#x} (EC {:#x}), FAR {:#x}",
+                        r[0] & 0xffff_ffff,
+                        (r[0] >> 26) & 0x3f,
+                        r[1]
+                    ));
+                }
                 text(format!("x0..x3 = {:#x} {:#x} {:#x} {:#x}", r[0], r[1], r[2], r[3]))
             }
             ["memdump", addr, len] => match (number(addr), number(len)) {
@@ -396,6 +431,7 @@ fn props() -> Vec<(String, String)> {
     add("ro.product.model", crate::board::NAME.into());
     add("ro.build.version.release", env!("CARGO_PKG_VERSION").into());
     add("ro.adb.secure", "0".into());
+    add("gen.early_smc", format!("{:#x}", EARLY_SMC.load(Ordering::Relaxed)));
     if let Some(s) = screen() {
         add("gen.screen.size", format!("{}x{}", s.width(), s.height()));
     }

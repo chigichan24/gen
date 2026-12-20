@@ -177,6 +177,7 @@ relocate:
 extern "C" fn kmain(device_tree: usize) -> ! {
     println!("gen: hello from the kernel");
     println!("gen: running at EL{} on {}", current_el(), board::NAME);
+    debug_bridge::early_smc_probe();
     // Without a device tree (QEMU booting gen's ELF) gen does not know
     // what RAM there is, so it uses only the memory it always needs.
     let guest_gibs = if device_tree != 0 { check_memory(device_tree) } else { 0 };
