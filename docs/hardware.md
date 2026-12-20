@@ -147,6 +147,31 @@ shows "No model connected" (no model backend runs on the phone yet).
   bit 4 (slave) stuck at 1 and the shifter idle. The AOC touch bus
   negotiator does not need to be asked for the bus.
 
+### USB and the model link (2026-12-20)
+
+gen is a USB device on the Pixel 8: the DWC3 core (DWC_usb31, 0x1121_0000)
+in device mode with one adb interface (VID 0x1209, PID 0x0001, serial
+`gen-pixel8`; kernel/src/dwc3.rs). The host uses stock `adb`
+(docs/debug-bridge.md).
+
+- ABL switches the eUSB2 PHY off before it hands over, so the core soft
+  reset never finishes without the PHY's UTMI clock. `zuma::usb_phy_init`
+  wakes it first, in mainline Linux's order for zuma: PMU USB 2.0 PHY
+  isolation off (0x1546_3EB0 bit 0; ABL already leaves it on), link init
+  in the control block at 0x1110_0000, then the Synopsys eUSB2 PHY at
+  0x1111_0000 with a 19.2 MHz reference clock.
+- Seen on the phone: enumerates at High Speed; `adb shell`, `screencap`
+  and `input tap` work. If an adb server was already running on the host,
+  `adb kill-server` once.
+- The model link runs over the same interface: `adb forward tcp:7001
+  localabstract:gen-model`, then `tools/model_bridge.py tcp:127.0.0.1:7001
+  BACKEND`. With the manual backend (each answer written by a fresh,
+  isolated Claude session), a home-screen tap generated a working tap
+  counter app on the phone, driven only from the host.
+- Not working yet: `adb reboot bootloader` and the volume-down restart.
+  Both end in an SMC from EL2 that does not come back; the watchdog then
+  cold-resets into Android.
+
 ## Booting gen on a Pixel 4
 
 Nothing below writes to the phone except step 2, which erases it.
