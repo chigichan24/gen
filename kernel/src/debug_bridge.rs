@@ -274,6 +274,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   peek ADDR [WORDS]         read 32-bit words (hex)
   poke ADDR VALUE           write one 32-bit word
   memdump ADDR LEN          raw bytes (use exec-out)
+  smc FID [X1..X4]          call the secure monitor and show x0..x3 (may hang)
   pmu-poke ADDR VALUE       write a PMU register through the secure monitor (Pixel 8)
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
@@ -352,6 +353,17 @@ impl Services for Commands<'_> {
                 }
                 _ => text("pmu-poke: ADDR must be a 4-byte aligned number, VALUE a 32-bit number"),
             },
+            ["smc", fid, rest @ ..] if rest.len() <= 4 => {
+                let mut x = [0u64; 5];
+                for (i, a) in core::iter::once(fid).chain(rest.iter()).enumerate() {
+                    match number(a) {
+                        Some(v) => x[i] = v,
+                        None => return text("smc: FID and ARGS are numbers"),
+                    }
+                }
+                let r = smc(x);
+                text(format!("x0..x3 = {:#x} {:#x} {:#x} {:#x}", r[0], r[1], r[2], r[3]))
+            }
             ["memdump", addr, len] => match (number(addr), number(len)) {
                 (Some(addr), Some(len)) if len <= 64 * 1024 * 1024 => memdump(addr, len),
                 _ => text("memdump: ADDR and LEN are numbers, LEN at most 64 MiB"),
@@ -622,6 +634,28 @@ fn reboot(bootloader: bool) -> Option<Box<dyn Stream>> {
     Some(Box::new(Reboot))
 }
 
+/// An SMC with x0..x4 as given; returns x0..x3.
+fn smc(x: [u64; 5]) -> [u64; 4] {
+    let r: [u64; 4];
+    // SAFETY: the host asked for exactly this call; the monitor may change
+    // only what the call says.
+    unsafe {
+        let (r0, r1, r2, r3): (u64, u64, u64, u64);
+        asm!(
+            "smc #0",
+            inout("x0") x[0] => r0,
+            inout("x1") x[1] => r1,
+            inout("x2") x[2] => r2,
+            inout("x3") x[3] => r3,
+            inout("x4") x[4] => _,
+            out("x5") _, out("x6") _, out("x7") _,
+            options(nostack)
+        );
+        r = [r0, r1, r2, r3];
+    }
+    r
+}
+
 /// Write a PMU register through the Tensor secure monitor:
 /// TENSOR_SMC_PMU_SEC_REG with op 1 (write `a`) or 2 (update the bits in
 /// mask `a` to `b`). Returns the monitor's status.
@@ -675,12 +709,9 @@ fn restart() {
         }
         crate::println!("debug bridge: the warm reset did not happen; trying PSCI");
     }
-    let el: u64;
-    // SAFETY: reads the current exception level.
-    unsafe { asm!("mrs {}, CurrentEL", out(reg) el) };
-    // QEMU's own PSCI answers HVC from EL1 and SMC when gen has EL2;
-    // phones always have a secure monitor.
-    let hvc = (el >> 2) & 3 == 1 && cfg!(not(any(feature = "board-pixel4", feature = "board-pixel8")));
+    // QEMU's own PSCI answers HVC when there is no EL2, and SMC when gen's
+    // hypervisor holds EL2; phones always have a secure monitor.
+    let hvc = !crate::hyp::available() && cfg!(not(any(feature = "board-pixel4", feature = "board-pixel8")));
     // SAFETY: SYSTEM_RESET does not return when it works; when it does
     // not, x0 holds an error code and nothing else changed.
     unsafe {
