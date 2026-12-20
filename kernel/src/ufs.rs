@@ -348,11 +348,19 @@ fn init_steps(log: &mut Vec<String>) -> Result<(), String> {
     // The device's power (VCC): a fixed regulator switched by GPIO gpp0-1,
     // which the bootloader turns off before it hands over (mainline's
     // zuma-husky.dts `ufs_0_fixed_vcc_reg`). Output, high; then let it rise.
+    // If gen started the device before, it is powered off first, with its
+    // reset line held: a device started again without a power cycle
+    // answers LOGICAL UNIT NOT SUPPORTED for LUN 0.
     let vcc_was = r(GPP0 + 4) >> VCC_PIN & 1;
     rmw(GPP0, 0xf << (4 * VCC_PIN), 1 << (4 * VCC_PIN));
+    if vcc_was == 1 {
+        w(VS + HCI_GPIO_OUT, 0);
+        rmw(GPP0 + 4, 1 << VCC_PIN, 0);
+        delay_us(100_000);
+    }
     rmw(GPP0 + 4, 1 << VCC_PIN, 1 << VCC_PIN);
     delay_us(20_000);
-    log.push(format!("VCC (gpp0-1) was {vcc_was}, now on"));
+    log.push(format!("VCC (gpp0-1) was {vcc_was}, {}now on", if vcc_was == 1 { "switched off for 100 ms, " } else { "" }));
 
     // zuma_ufs_drv_init: no idle clock gating of the IOP.
     rmw(VS + HCI_IOP_ACG_DISABLE, 1, 0);
