@@ -168,9 +168,14 @@ in device mode with one adb interface (VID 0x1209, PID 0x0001, serial
   BACKEND`. With the manual backend (each answer written by a fresh,
   isolated Claude session), a home-screen tap generated a working tap
   counter app on the phone, driven only from the host.
-- Not working yet: `adb reboot bootloader` and the volume-down restart.
-  Both end in an SMC from EL2 that does not come back; the watchdog then
-  cold-resets into Android.
+- Unattended loop (2026-12-21): `adb reboot bootloader` reaches Fastboot
+  in about 15 s (reason SYSIP_DAT0 = 0xfc written through the monitor,
+  then PSCI SYSTEM_RESET2 warm; the PMU's own SWRESET is refused by the
+  monitor), `fastboot boot` brings adb back in about 35 s, and gen opens
+  on the home screen: about 66 s per round with no button press.
+- Do not clear CMU_HSI0 CONTROLLER_OPTION bits 28/29 (automatic clock
+  gating): after that write no SMC returns from the monitor, not even
+  SMCCC_VERSION.
 
 ## Booting gen on a Pixel 4
 
