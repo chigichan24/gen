@@ -138,6 +138,9 @@ pub enum Exit {
 
 const HVC_RUN: u64 = 1;
 const HVC_FLUSH: u64 = 2;
+/// Make an SMC from EL2 for gen (the debug bridge, on phones whose monitor
+/// does not answer gen's own SMCs from EL1).
+const HVC_SMC: u64 = 3;
 
 #[unsafe(no_mangle)]
 static mut hyp_host_ctx: Context = Context::zeroed();
@@ -196,6 +199,30 @@ pub fn flush(vttbr: u64) {
     assert!(available());
     // SAFETY: as for `run`.
     unsafe { asm!("hvc #0", inout("x0") HVC_FLUSH => _, in("x1") vttbr) };
+}
+
+/// An SMC made from EL2: `x` are the SMC's x0..x4; returns its x0..x3.
+/// SMCs from EL2 are what the monitor sees under pKVM on Android.
+pub fn smc(x: [u64; 5]) -> [u64; 4] {
+    assert!(available());
+    let (r0, r1, r2, r3): (u64, u64, u64, u64);
+    // SAFETY: EL2 makes exactly this SMC and returns its results; the
+    // monitor may clobber x0..x17 (SMC Calling Convention 1.0).
+    unsafe {
+        asm!(
+            "hvc #0",
+            inout("x0") HVC_SMC => r0,
+            inout("x1") x[0] => r1,
+            inout("x2") x[1] => r2,
+            inout("x3") x[2] => r3,
+            inout("x4") x[3] => _,
+            inout("x5") x[4] => _,
+            out("x6") _, out("x7") _, out("x8") _, out("x9") _, out("x10") _, out("x11") _,
+            out("x12") _, out("x13") _, out("x14") _, out("x15") _, out("x16") _, out("x17") _,
+            options(nostack)
+        );
+    }
+    [r0, r1, r2, r3]
 }
 
 // The EL2 side. Rules for this code: assembly only (no compiler-generated
@@ -446,6 +473,8 @@ hyp_lower:
     b.eq    host_run
     cmp     x0, #{hvc_flush}
     b.eq    host_flush
+    cmp     x0, #{hvc_smc}
+    b.eq    host_smc
     ldp     x0, x1, [sp], #16
     mov     x0, #-1                 // unknown call
     eret
@@ -460,6 +489,16 @@ host_flush:                         // x1 (on the stack) = VTTBR to flush
     isb
     ldp     x0, x1, [sp], #16
     mov     x0, #0
+    eret
+
+host_smc:                           // gen's x1..x5 = the SMC's x0..x4
+    ldp     x0, x1, [sp], #16
+    mov     x0, x1
+    mov     x1, x2
+    mov     x2, x3
+    mov     x3, x4
+    mov     x4, x5
+    smc     #0
     eret
 
 host_run:                           // gen's x1 = the guest's context
@@ -582,6 +621,7 @@ hyp_gic3:
     ich_lrs = const ICH_LRS,
     hvc_run = const HVC_RUN,
     hvc_flush = const HVC_FLUSH,
+    hvc_smc = const HVC_SMC,
 );
 
 /// `hyp_boot`'s level 1 table, built from the board's memory layout.

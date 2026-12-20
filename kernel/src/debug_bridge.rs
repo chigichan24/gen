@@ -274,7 +274,8 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   peek ADDR [WORDS]         read 32-bit words (hex)
   poke ADDR VALUE           write one 32-bit word
   memdump ADDR LEN          raw bytes (use exec-out)
-  smc FID [X1..X4]          call the secure monitor and show x0..x3 (may hang)
+  smc [--el2] FID [X1..X4]  call the secure monitor and show x0..x3 (may hang);
+                            --el2 makes the call from gen's hypervisor
   pmu-poke ADDR VALUE       write a PMU register through the secure monitor (Pixel 8)
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
@@ -353,7 +354,21 @@ impl Services for Commands<'_> {
                 }
                 _ => text("pmu-poke: ADDR must be a 4-byte aligned number, VALUE a 32-bit number"),
             },
-            ["smc", fid, rest @ ..] if rest.len() <= 4 => {
+            ["smc", args @ ..] if !args.is_empty() => {
+                // `smc --el2 FID ...` makes the call from gen's hypervisor.
+                let (el2, args) = match args {
+                    ["--el2", rest @ ..] => (true, rest),
+                    _ => (false, args),
+                };
+                if el2 && !crate::hyp::available() {
+                    return text("smc --el2: gen does not hold EL2 here");
+                }
+                let [fid, rest @ ..] = args else {
+                    return text("smc: give FID");
+                };
+                if rest.len() > 4 {
+                    return text("smc: at most 4 arguments");
+                }
                 let mut x = [0u64; 5];
                 for (i, a) in core::iter::once(fid).chain(rest.iter()).enumerate() {
                     match number(a) {
@@ -361,7 +376,7 @@ impl Services for Commands<'_> {
                         None => return text("smc: FID and ARGS are numbers"),
                     }
                 }
-                let r = smc(x);
+                let r = if el2 { crate::hyp::smc(x) } else { smc(x) };
                 text(format!("x0..x3 = {:#x} {:#x} {:#x} {:#x}", r[0], r[1], r[2], r[3]))
             }
             ["memdump", addr, len] => match (number(addr), number(len)) {
@@ -661,21 +676,13 @@ fn smc(x: [u64; 5]) -> [u64; 4] {
 /// mask `a` to `b`). Returns the monitor's status.
 #[cfg(feature = "board-pixel8")]
 fn pmu_smc(addr: usize, op: u64, a: u64, b: u64) -> u64 {
-    let mut ret: u64 = 0x8200_0504;
-    // SAFETY: the monitor changes one PMU register; x0 returns its status.
-    unsafe {
-        asm!(
-            "smc #0",
-            inout("x0") ret,
-            inout("x1") addr as u64 => _,
-            inout("x2") op => _,
-            inout("x3") a => _,
-            inout("x4") b => _,
-            out("x5") _, out("x6") _, out("x7") _,
-            options(nostack)
-        );
-    }
-    ret
+    monitor([0x8200_0504, addr as u64, op, a, b])[0]
+}
+
+/// An SMC from gen's hypervisor if it holds EL2 (as pKVM makes them on
+/// Android), else from gen at EL1.
+fn monitor(x: [u64; 5]) -> [u64; 4] {
+    if crate::hyp::available() { crate::hyp::smc(x) } else { smc(x) }
 }
 
 /// PSCI SYSTEM_RESET. On the Pixel 8, a restart into the bootloader first
@@ -712,14 +719,12 @@ fn restart() {
     // QEMU's own PSCI answers HVC when there is no EL2, and SMC when gen's
     // hypervisor holds EL2; phones always have a secure monitor.
     let hvc = !crate::hyp::available() && cfg!(not(any(feature = "board-pixel4", feature = "board-pixel8")));
-    // SAFETY: SYSTEM_RESET does not return when it works; when it does
-    // not, x0 holds an error code and nothing else changed.
-    unsafe {
-        if hvc {
-            asm!("hvc #0", inout("x0") 0x8400_0009u64 => _, options(nostack));
-        } else {
-            asm!("smc #0", inout("x0") 0x8400_0009u64 => _, options(nostack));
-        }
+    if hvc {
+        // SAFETY: SYSTEM_RESET does not return when it works; when it does
+        // not, x0 holds an error code and nothing else changed.
+        unsafe { asm!("hvc #0", inout("x0") 0x8400_0009u64 => _, options(nostack)) };
+    } else {
+        monitor([0x8400_0009, 0, 0, 0, 0]);
     }
     // Refused (as on some Pixel 8 firmware): let the watchdogs fire now,
     // with interrupts masked so the tick stops petting them.
