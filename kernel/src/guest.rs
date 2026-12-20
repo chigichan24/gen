@@ -79,6 +79,44 @@ pub struct Loaded {
     pub len: u64,
 }
 
+/// Where gen's raw image puts an appended guest bundle: this far after the
+/// start of the image, the image's own bytes rounded up to 64 KiB
+/// (`tools/pixel8_bootimg.py --guest`).
+pub fn appended_offset() -> u64 {
+    unsafe extern "C" {
+        static _start: u8;
+        static __image_end: u8;
+    }
+    // Only the addresses of the linker symbols are taken.
+    let len = (&raw const __image_end as u64) - (&raw const _start as u64);
+    (len + 0xffff) & !0xffff
+}
+
+/// The range of a guest bundle appended to gen's image loaded at
+/// `loaded_at`, if one is there: only its header is read (through a
+/// temporary mapping), so nothing past it is touched when there is none.
+pub fn appended_bundle(loaded_at: u64) -> Option<crate::fdt_read::Range> {
+    let at = loaded_at + appended_offset();
+    let header = crate::mmu::with_mapped_read_only(at, at + HEADER, || {
+        let mut h = [0u8; HEADER as usize];
+        // SAFETY: mapped for the call; the bootloader loaded the whole
+        // kernel part of the boot image, which holds the header when a
+        // bundle is there (and is RAM it copied anyway when not).
+        unsafe { core::ptr::copy_nonoverlapping(at as *const u8, h.as_mut_ptr(), h.len()) };
+        h
+    });
+    if &header[..8] != MAGIC {
+        return None;
+    }
+    let len = [16, 32]
+        .iter()
+        .map(|&f| read_u64(&header, f).saturating_add(read_u64(&header, f + 8)))
+        .max()
+        .unwrap()
+        .max(HEADER);
+    Some(crate::fdt_read::Range { start: at, size: len })
+}
+
 /// Find a guest bundle in the initial RAM disk the bootloader loaded and
 /// copy it to where `find` looks: `BUNDLE_IPA` if it fits in 64 MiB, else
 /// the start of high guest RAM (`high_gibs` GiB of it). This is how a guest

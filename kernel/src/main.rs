@@ -100,9 +100,11 @@ _start:
     // copy the image there, then jump to the copy. The MMU is off, so data
     // goes straight to memory; only the instruction cache can hold stale
     // lines. x19 keeps the device tree the bootloader passed in x0 (0 if
-    // none) for kmain.
+    // none) for kmain, x20 where the image was loaded (a guest bundle may
+    // follow it: guest::appended_bundle).
 relocate:
     mov     x19, x0
+    adr     x20, _start             // where the bootloader put us, for kmain
     adr     x1, _start              // where we run
     ldr     x2, =_start             // where we were linked
     cmp     x1, x2
@@ -170,13 +172,14 @@ relocate:
     str     xzr, [x1], #8
     b       3b
 4:  mov     x0, x19
+    mov     x1, x20
     bl      kmain
     b       1b
 "#
 );
 
 #[unsafe(no_mangle)]
-extern "C" fn kmain(device_tree: usize) -> ! {
+extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     println!("gen: hello from the kernel");
     println!("gen: running at EL{} on {}", current_el(), board::NAME);
     debug_bridge::early_smc_probe();
@@ -198,19 +201,28 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     exceptions::init();
     mmu::init(guest_gibs);
     debug_bridge::smc_probe("the MMU");
-    // A guest bundle may come as the initial RAM disk (a phone's boot
-    // image); copy it into guest RAM before anything else uses that.
-    if let (Some(initrd), true) = (initrd, hyp::available()) {
-        println!("gen: initial RAM disk at {:#x}..{:#x}", initrd.start, initrd.end());
-        let found = mmu::with_mapped_read_only(initrd.start, initrd.end(), || {
-            // SAFETY: the initrd is mapped for the call; check_memory
-            // checked guest RAM is free RAM, which mmu::init mapped.
-            unsafe { guest::load_from_initrd(initrd, guest_gibs) }
-        });
-        match found {
-            Ok(Some(l)) => println!("gen: guest bundle in it at {:#x}, {} bytes, copied to {:#x}", l.from, l.len, l.to),
-            Ok(None) => println!("gen: no guest bundle in it"),
-            Err(e) => println!("gen: cannot load the guest bundle: {e}"),
+    // A guest bundle may come after gen's own image (a phone's boot image:
+    // the Pixel 8's bootloader passes only the board's ramdisks under
+    // `fastboot boot`) or as the initial RAM disk (QEMU); copy it into guest
+    // RAM before anything else uses that.
+    if hyp::available() {
+        let appended = guest::appended_bundle(loaded_at as u64);
+        let places = [appended.map(|r| ("after gen's image", r)), initrd.map(|r| ("in the initial RAM disk", r))];
+        for (what, range) in places.into_iter().flatten() {
+            println!("gen: looking for a guest bundle {what} at {:#x}..{:#x}", range.start, range.end());
+            let found = mmu::with_mapped_read_only(range.start, range.end(), || {
+                // SAFETY: the range is mapped for the call; check_memory
+                // checked guest RAM is free RAM, which mmu::init mapped.
+                unsafe { guest::load_from_initrd(range, guest_gibs) }
+            });
+            match found {
+                Ok(Some(l)) => {
+                    println!("gen: guest bundle at {:#x}, {} bytes, copied to {:#x}", l.from, l.len, l.to);
+                    break;
+                }
+                Ok(None) => println!("gen: no guest bundle there"),
+                Err(e) => println!("gen: cannot load the guest bundle: {e}"),
+            }
         }
     }
     println!(
