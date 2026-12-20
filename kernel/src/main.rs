@@ -306,9 +306,20 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     if function::registry().iter().all(|f| !matches!(f.implementation, function::Implementation::Cell { .. })) {
         println!("gen: nothing is installed; everything will be generated on demand");
     }
-    let generator = console::Console::init().map(|c| {
-        println!("gen: model backend: host bridge");
-        let link = model::HostLink::new(c);
+    // The model: on its own virtio-console (QEMU), else over the debug
+    // bridge once a host opens the model stream (docs/debug-bridge.md).
+    let model_link: Option<alloc::boxed::Box<dyn model::LineLink>> = match console::Console::init() {
+        Some(c) => {
+            println!("gen: model backend: host bridge");
+            Some(alloc::boxed::Box::new(c))
+        }
+        None => debug_bridge::model_link().map(|l| {
+            println!("gen: model backend: through the debug bridge, when a host connects");
+            alloc::boxed::Box::new(l) as alloc::boxed::Box<dyn model::LineLink>
+        }),
+    };
+    let generator = model_link.map(|c| {
+        let link = model::HostLink::over(c);
         let mut generator = generator::Generator::new(
             alloc::boxed::Box::new(model::HostBridge(link.clone())),
             alloc::boxed::Box::new(model::HostToolchain(link)),

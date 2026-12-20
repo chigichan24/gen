@@ -488,7 +488,30 @@ def listen(path, complete):
     serve(conn, complete)
 
 
+def connect(address, complete):
+    """Connect to gen's model stream through adb (docs/debug-bridge.md):
+    `adb forward tcp:7001 localabstract:gen-model` makes it 127.0.0.1:7001.
+    Reconnects when gen restarts or adb drops the stream."""
+    host, _, port = address.rpartition(":")
+    while True:
+        try:
+            conn = socket.create_connection((host, int(port)))
+        except OSError:
+            time.sleep(1)
+            continue
+        print(f"[model bridge] connected to {address}", file=sys.stderr, flush=True)
+        try:
+            serve(conn, complete)
+        except OSError:
+            pass
+        conn.close()
+        time.sleep(1)
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 3:
-        raise SystemExit("usage: model_bridge.py SOCKET_PATH fake|anthropic|manual")
-    listen(sys.argv[1], backend(sys.argv[2]))
+        raise SystemExit("usage: model_bridge.py SOCKET_PATH|tcp:HOST:PORT fake|anthropic|manual")
+    if sys.argv[1].startswith("tcp:"):
+        connect(sys.argv[1][4:], backend(sys.argv[2]))
+    else:
+        listen(sys.argv[1], backend(sys.argv[2]))

@@ -100,6 +100,12 @@ pub trait LineLink {
     fn send_line(&mut self, line: &str);
     /// The next complete line, if one has arrived.
     fn try_line(&mut self) -> Option<String>;
+    /// Is the other end there? A link that can come and go (the debug
+    /// bridge's model stream) says no while it is gone, and requests fail
+    /// instead of waiting forever.
+    fn connected(&self) -> bool {
+        true
+    }
     /// Nothing has arrived: let time pass until something might have.
     fn idle(&mut self) {
         // SAFETY: sleeps until the next interrupt.
@@ -141,11 +147,17 @@ impl HostLink {
     /// Like `request`, but give up after `ticks` timer ticks without a
     /// reply (`timer::TICK_HZ` per second).
     pub fn request_within(&mut self, request: Value, ticks: Option<u64>) -> Result<Value, String> {
+        if !self.console.connected() {
+            return Err(String::from("no model connected"));
+        }
         let id = self.send(request);
         let deadline = ticks.map(|t| crate::timer::ticks() + t);
         loop {
             if let Some(reply) = self.poll(id) {
                 return reply;
+            }
+            if !self.console.connected() {
+                return Err(String::from("the model link went away"));
             }
             if deadline.is_some_and(|d| crate::timer::ticks() >= d) {
                 return Err(String::from("no reply in time"));

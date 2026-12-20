@@ -14,6 +14,12 @@
 //! will be the USB port (docs/debug-bridge.md has the plan). Without a
 //! transport the bridge is off and costs nothing.
 //!
+//! The model link can ride on the bridge too: the host opens the stream
+//! `localabstract:gen-model` (`adb forward tcp:7001
+//! localabstract:gen-model`, then `tools/model_bridge.py
+//! tcp:127.0.0.1:7001 fake`), and gen's Generator sends its JSON lines
+//! there (`model_link`). On the phone that is how gen reaches the model.
+//!
 //! Coordinates are the screenshot's pixels: what `screencap` returns is
 //! what `input tap` takes, on QEMU and on a phone's full-resolution panel.
 //!
@@ -23,6 +29,8 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::rc::Rc;
+use core::cell::RefCell;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -62,6 +70,89 @@ struct Bridge {
     link: Link,
     session: Session,
     events: VecDeque<Event>,
+    model: Rc<RefCell<Pipe>>,
+}
+
+/// The model stream's two directions, shared by the stream (the host's
+/// side) and `ModelLink` (the Generator's side).
+#[derive(Default)]
+struct Pipe {
+    /// Lines from the host, not yet read.
+    inbound: Vec<u8>,
+    /// Lines for the host, not yet sent.
+    outbound: Vec<u8>,
+    /// A host has the stream open.
+    open: bool,
+    /// Bumped on every open; an older stream object is dead.
+    generation: u32,
+}
+
+/// The host's end of the model link: an adb stream that stays open.
+struct ModelStream {
+    pipe: Rc<RefCell<Pipe>>,
+    generation: u32,
+}
+
+impl Stream for ModelStream {
+    fn next(&mut self, max: usize) -> Option<Vec<u8>> {
+        let mut p = self.pipe.borrow_mut();
+        if p.generation != self.generation {
+            return None; // a newer host took over
+        }
+        let n = p.outbound.len().min(max);
+        Some(p.outbound.drain(..n).collect())
+    }
+
+    fn write(&mut self, data: &[u8]) {
+        let mut p = self.pipe.borrow_mut();
+        if p.generation == self.generation {
+            p.inbound.extend_from_slice(data);
+        }
+    }
+}
+
+impl Drop for ModelStream {
+    fn drop(&mut self) {
+        let mut p = self.pipe.borrow_mut();
+        if p.generation == self.generation {
+            p.open = false;
+        }
+    }
+}
+
+/// The Generator's end of the model link (`model::LineLink`).
+pub struct ModelLink(Rc<RefCell<Pipe>>);
+
+/// The model link over the bridge, if there is a bridge.
+pub fn model_link() -> Option<ModelLink> {
+    Some(ModelLink(bridge()?.model.clone()))
+}
+
+impl crate::model::LineLink for ModelLink {
+    fn send_line(&mut self, line: &str) {
+        let mut p = self.0.borrow_mut();
+        p.outbound.extend_from_slice(line.as_bytes());
+        p.outbound.push(b'\n');
+    }
+
+    fn try_line(&mut self) -> Option<String> {
+        let mut p = self.0.borrow_mut();
+        let end = p.inbound.iter().position(|&b| b == b'\n')?;
+        let line: Vec<u8> = p.inbound.drain(..=end).collect();
+        Some(String::from_utf8_lossy(&line[..line.len() - 1]).into_owned())
+    }
+
+    fn connected(&self) -> bool {
+        self.0.borrow().open
+    }
+
+    fn idle(&mut self) {
+        // Send what is queued and take what came; then wait a tick.
+        service();
+        // SAFETY: sleeps until the next interrupt.
+        unsafe { asm!("wfi") };
+        service();
+    }
 }
 
 static mut BRIDGE: Option<Bridge> = None;
@@ -79,7 +170,12 @@ pub fn init() {
     };
     let name: String = crate::board::NAME.chars().map(|c| if c == ' ' { '_' } else { c }).collect();
     let banner = format!("ro.product.name=gen;ro.product.model={name};ro.product.device=gen;features=");
-    let b = Bridge { link: Link::Virtio(console), session: Session::new(&banner), events: VecDeque::new() };
+    let b = Bridge {
+        link: Link::Virtio(console),
+        session: Session::new(&banner),
+        events: VecDeque::new(),
+        model: Rc::new(RefCell::new(Pipe::default())),
+    };
     // SAFETY: see `bridge`; this runs once, before anything polls.
     unsafe { *(&raw mut BRIDGE) = Some(b) };
     crate::println!("debug bridge: on virtio-console (adb connect to the port tools/qemu.py --bridge opened)");
@@ -108,7 +204,7 @@ pub fn service() {
     loop {
         incoming.clear();
         b.link.read(&mut incoming);
-        let mut commands = Commands { events: &mut b.events };
+        let mut commands = Commands { events: &mut b.events, model: &b.model };
         if incoming.is_empty() {
             b.session.pump(&mut out);
         } else {
@@ -122,7 +218,12 @@ pub fn service() {
             // The host has the answer to `reboot`; now do it.
             restart();
         }
-        if !b.session.busy() || counter().0 - start > 2 * freq {
+        // Queued model lines go out on the next pump.
+        let model_waiting = {
+            let m = b.model.borrow();
+            m.open && !m.outbound.is_empty()
+        };
+        if !b.session.busy() && !model_waiting || counter().0 - start > 2 * freq {
             return;
         }
         core::hint::spin_loop();
@@ -136,6 +237,7 @@ pub fn next_event() -> Option<Event> {
 
 struct Commands<'a> {
     events: &'a mut VecDeque<Event>,
+    model: &'a Rc<RefCell<Pipe>>,
 }
 
 fn text(s: impl Into<String>) -> Option<Box<dyn Stream>> {
@@ -165,6 +267,16 @@ impl Services for Commands<'_> {
         if let Some(mode) = service.strip_prefix("reboot:") {
             // `adb reboot [bootloader]`.
             return reboot(mode == "bootloader");
+        }
+        if service == "localabstract:gen-model" {
+            let mut p = self.model.borrow_mut();
+            p.generation = p.generation.wrapping_add(1);
+            p.open = true;
+            // A request half sent to an earlier host is lost; the
+            // Generator's wait for it ends when that host goes away.
+            p.inbound.clear();
+            p.outbound.clear();
+            return Some(Box::new(ModelStream { pipe: self.model.clone(), generation: p.generation }));
         }
         let line = service.strip_prefix("shell:").or_else(|| service.strip_prefix("exec:"))?;
         let args = words(line);

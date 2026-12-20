@@ -105,6 +105,9 @@ pub fn run(
         draw_banner(&mut renderer, &mut gpu, "Generating...");
         if let Err(e) = generator.handle(intent, &mut renderer) {
             crate::println!("gen: generator error: {e}");
+            // On a phone the log is hidden: say it on screen.
+            draw_banner(&mut renderer, &mut gpu, &alloc::format!("Could not generate: {e}"));
+            continue;
         }
         draw(&mut renderer, &mut gpu);
         if let Some(store) = store.as_mut() {

@@ -480,3 +480,61 @@ mod png_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod adb_stream_tests {
+    use super::adb_proto::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// A stream that stays open and echoes what the host writes.
+    struct Pipe(Rc<RefCell<Vec<u8>>>);
+
+    impl Stream for Pipe {
+        fn next(&mut self, max: usize) -> Option<Vec<u8>> {
+            let mut q = self.0.borrow_mut();
+            let n = q.len().min(max);
+            Some(q.drain(..n).collect())
+        }
+        fn write(&mut self, data: &[u8]) {
+            self.0.borrow_mut().extend_from_slice(data);
+        }
+    }
+
+    struct Open(Rc<RefCell<Vec<u8>>>);
+
+    impl Services for Open {
+        fn open(&mut self, _: &str) -> Option<Box<dyn Stream>> {
+            Some(Box::new(Pipe(self.0.clone())))
+        }
+    }
+
+    fn packets(bytes: &[u8]) -> Vec<Packet> {
+        let mut p = Parser::default();
+        p.push(bytes);
+        std::iter::from_fn(|| p.next().unwrap()).collect()
+    }
+
+    #[test]
+    fn host_writes_reach_an_open_stream() {
+        let q = Rc::new(RefCell::new(Vec::new()));
+        let mut services = Open(q.clone());
+        let mut s = Session::new("");
+        let mut send = |cmd, a0, a1, data: &[u8]| {
+            let mut wire = Vec::new();
+            encode(cmd, a0, a1, data, &mut wire);
+            let mut out = Vec::new();
+            s.receive(&wire, &mut services, &mut out);
+            packets(&out)
+        };
+        send(CNXN, VERSION, 4096, b"host::\0");
+        let open = send(OPEN, 5, 0, b"localabstract:gen-model\0");
+        assert_eq!(open.len(), 1, "open and idle: only the OKAY");
+        let local = open[0].arg0;
+        let echo = send(WRTE, 5, local, b"{\"id\":1}\n");
+        assert_eq!((echo[0].command, echo[0].arg0, echo[0].arg1), (OKAY, local, 5));
+        assert_eq!((echo[1].command, echo[1].data.as_slice()), (WRTE, &b"{\"id\":1}\n"[..]));
+        // Idle but open: the session is not busy once the WRTE is acknowledged.
+        assert!(send(OKAY, 5, local, &[]).is_empty());
+    }
+}

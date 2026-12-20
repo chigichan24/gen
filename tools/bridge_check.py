@@ -128,6 +128,50 @@ def virtio_gpu():
         proc.wait()
 
 
+def model_over_bridge():
+    """No model console: the Generator reaches the model through the
+    bridge's model stream, as on the phone. Needs the real adb (forward)."""
+    if not shutil.which("adb"):
+        print("model over bridge: skipped (adb not installed)")
+        return
+    port, fwd = free_port(), free_port()
+    serial = f"127.0.0.1:{port}"
+    qemu = subprocess.Popen([sys.executable, "tools/qemu.py", "--bridge", str(port), "--seconds", "600"],
+                            cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    bridge = None
+    try:
+        d = connect(port)
+        wait_for(d, "gen: nothing is installed")
+        home = png(d.exec_out("screencap", "-p"))
+        d.shell("input", "tap", "180", "104")
+        check("no model yet", wait_for(d, "no model connected"))
+        time.sleep(0.5)
+        home_banner = png(d.exec_out("screencap", "-p"))
+        check("no model banner", home_banner.getpixel((5, 715)) != home.getpixel((5, 715)))
+        d.close()
+        adb = lambda *a: subprocess.run(["adb", "-s", serial, *a], capture_output=True, check=True).stdout  # noqa: E731
+        subprocess.run(["adb", "connect", serial], capture_output=True, check=True)
+        adb("forward", f"tcp:{fwd}", "localabstract:gen-model")
+        bridge = subprocess.Popen([sys.executable, "tools/model_bridge.py", f"tcp:127.0.0.1:{fwd}", "fake"],
+                                  cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(2)
+        adb("shell", "input", "tap", "180", "104")  # What time is it?
+        end, log = time.time() + 30, ""
+        while time.time() < end and "model calls clock#now" not in log:
+            time.sleep(1)
+            log = adb("shell", "dmesg").decode(errors="replace")
+        time.sleep(1)
+        shot = png(adb("exec-out", "screencap", "-p"))
+        check("model over bridge", "model calls clock#now" in log and shot.tobytes() not in (home.tobytes(), home_banner.tobytes()))
+        adb("forward", "--remove-all")
+        subprocess.run(["adb", "disconnect", serial], capture_output=True)
+    finally:
+        if bridge:
+            bridge.kill()
+        qemu.kill()
+        qemu.wait()
+
+
 def framebuffer():
     """The phone's display path: no virtio-gpu, gen scales its surface
     into a 1080 x 2280 panel. Screenshots are the panel; taps are panel
@@ -153,7 +197,7 @@ def framebuffer():
                   and shot.getpixel((540, 10)) == (0, 0, 0))
             out = d.shell("input", "tap", str(180 * 3 + 1), str(104 * 3 + 60 + 1)).decode()
             check("panel tap", "gen surface 180,104" in out, out.strip())
-            check("panel tap acted", wait_for(d, "No model connected") or wait_for(d, "no model backend"))
+            check("panel tap acted", wait_for(d, "no model connected"))
             check("panel tap outside", b"outside" in d.shell("input", "tap", "540", "5"))
             d.close()
         finally:
@@ -163,6 +207,7 @@ def framebuffer():
 
 def main():
     virtio_gpu()
+    model_over_bridge()
     framebuffer()
     if FAILED:
         sys.exit(f"{len(FAILED)} failed: {', '.join(FAILED)}")

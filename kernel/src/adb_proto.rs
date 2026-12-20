@@ -96,6 +96,9 @@ pub trait Stream {
     /// Up to `max` more bytes: `Some(empty)` if none are ready yet, `None`
     /// at the end.
     fn next(&mut self, max: usize) -> Option<Vec<u8>>;
+
+    /// Bytes the host wrote to the stream (most services take none).
+    fn write(&mut self, _data: &[u8]) {}
 }
 
 /// A finished output held in memory.
@@ -162,9 +165,11 @@ impl Session {
         encode(CNXN, VERSION, MAX_PAYLOAD as u32, self.banner.as_bytes(), out);
     }
 
-    /// Is a stream still sending?
+    /// Is a stream in the middle of sending (waiting for the host's OKAY)?
+    /// A stream that stays open with nothing to say, such as the model
+    /// link, is not busy.
     pub fn busy(&self) -> bool {
-        !self.streams.is_empty()
+        self.streams.iter().any(|s| s.waiting)
     }
 
     /// Take bytes from the host; answers go to `out`.
@@ -216,9 +221,9 @@ impl Session {
                 }
             }
             WRTE => {
-                // Input to a stream (a shell's stdin): gen's services take
-                // none, but every WRTE must be acknowledged.
-                if self.streams.iter().any(|s| s.local == p.arg1) {
+                // Input to a stream; every WRTE must be acknowledged.
+                if let Some(s) = self.streams.iter_mut().find(|s| s.local == p.arg1) {
+                    s.stream.write(&p.data);
                     encode(OKAY, p.arg1, p.arg0, &[], out);
                 }
             }
