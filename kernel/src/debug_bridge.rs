@@ -318,7 +318,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   smc [--el2] FID [X1..X4]  call the secure monitor and show x0..x3 (may hang);
                             --el2 makes the call from gen's hypervisor
   pmu-poke ADDR VALUE       write a PMU register through the secure monitor (Pixel 8)
-  ufs init [hs4|pwm4|pwm1]|gpt N|cap N|read N LBA BLOCKS   the Pixel 8's storage, read-only
+  ufs init [hsN|pwmN]|status|gpt N|cap N|read N LBA BLOCKS   the Pixel 8's storage, read-only
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
 
@@ -450,17 +450,22 @@ fn ufs_command(args: &[&str]) -> String {
     match args {
         ["init", speed @ ..] => {
             use crate::ufs::Speed;
+            let gear = |w: &str, p: &str| w.strip_prefix(p).and_then(|g| g.parse::<u32>().ok()).filter(|g| (1..=4).contains(g));
             let speed = match speed {
                 [] | ["auto"] => Speed::Auto,
-                ["hs4"] => Speed::Hs4,
-                ["pwm4"] => Speed::Pwm4,
-                ["pwm1"] => Speed::Pwm1,
-                _ => return String::from("ufs init [auto|hs4|pwm4|pwm1]"),
+                [w] if gear(w, "hs").is_some() => Speed::Hs(gear(w, "hs").unwrap()),
+                [w] if gear(w, "pwm").is_some() => Speed::Pwm(gear(w, "pwm").unwrap()),
+                _ => return String::from("ufs init [auto|hsN|pwmN] (N 1-4)"),
             };
             match crate::ufs::init(speed) {
                 Ok(log) => log.join("\n") + "\nufs: ready",
                 Err((log, e)) => log.join("\n") + "\nufs: failed: " + &e,
             }
+        }
+        ["status"] => {
+            let log = crate::ufs::last_log();
+            let state = if crate::ufs::ready() { "ready" } else { "not ready" };
+            if log.is_empty() { format!("ufs: {state}, never initialized") } else { log.join("\n") + "\nufs: " + state }
         }
         ["gpt", _] => match n(1).map(|l| crate::ufs::gpt(l as u8)) {
             Some(Ok(lines)) => lines.join("\n"),
@@ -484,7 +489,7 @@ fn ufs_command(args: &[&str]) -> String {
             }
             _ => String::from("ufs read LUN LBA BLOCKS (at most 256)"),
         },
-        _ => String::from("ufs init [auto|hs4|pwm4|pwm1] | gpt LUN | cap LUN | read LUN LBA BLOCKS"),
+        _ => String::from("ufs init [auto|hsN|pwmN] | status | gpt LUN | cap LUN | read LUN LBA BLOCKS"),
     }
 }
 

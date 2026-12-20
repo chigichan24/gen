@@ -16,7 +16,7 @@ const FR_RXFE: u32 = 1 << 4; // receive FIFO empty
 pub struct Uart;
 
 /// The last `LOG_SIZE` bytes printed.
-pub const LOG_SIZE: usize = 16 * 1024;
+pub const LOG_SIZE: usize = 48 * 1024;
 static mut LOG: [u8; LOG_SIZE] = [0; LOG_SIZE];
 /// Bytes ever written; the newest is at `(WRITTEN - 1) % LOG_SIZE`.
 static WRITTEN: AtomicUsize = AtomicUsize::new(0);

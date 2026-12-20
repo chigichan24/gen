@@ -18,9 +18,18 @@ const BACKGROUND: u32 = 0x0010_1010;
 /// title and the last lines (a panic message) are red.
 pub fn show(title: &str, alarm: bool) {
     let Some(fb) = board::FRAMEBUFFER else { return };
-    let mut log = [0u8; LOG_SIZE];
+    // The newest SHOWN bytes of the log, more than a screen holds.
+    const SHOWN: usize = 16 * 1024;
+    const _: () = assert!(SHOWN <= LOG_SIZE);
+    let mut log = [0u8; SHOWN];
+    let mut total = 0;
+    uart::with_log(|chunk| total += chunk.len());
+    let mut skip = total.saturating_sub(SHOWN);
     let mut len = 0;
     uart::with_log(|chunk| {
+        let k = skip.min(chunk.len());
+        let chunk = &chunk[k..];
+        skip -= k;
         log[len..len + chunk.len()].copy_from_slice(chunk);
         len += chunk.len();
     });

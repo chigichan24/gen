@@ -61,6 +61,7 @@ const HCS_UTRLRDY: u32 = 1 << 1;
 const HCS_UCRDY: u32 = 1 << 3;
 
 const UIC_DME_GET: u32 = 0x01;
+const UIC_DME_PEER_GET: u32 = 0x03;
 const UIC_DME_SET: u32 = 0x02;
 const UIC_LINK_STARTUP: u32 = 0x16;
 
@@ -237,55 +238,99 @@ fn dme_get(attr: u32) -> Result<u32, String> {
     uic(UIC_DME_GET, mib(attr, 0), 0)
 }
 
+fn dme_peer_get(attr: u32) -> Result<u32, String> {
+    uic(UIC_DME_PEER_GET, mib(attr, 0), 0)
+}
+
 /// The link's speed after start-up.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Speed {
-    /// Try HS-G4 rate B, then PWM-G4, else stay in PWM-G1; a failed
-    /// change leaves the link unusable, so each try starts from a reset.
+    /// Stay in PWM-G1, the one mode that works on the phone so far.
     Auto,
-    Hs4,
-    Pwm4,
-    Pwm1,
+    /// HS-Gn rate B (fails on the phone: power mode status 5).
+    Hs(u32),
+    /// PWM-Gn (G4 fails on the phone: status 4, a capability error).
+    Pwm(u32),
+}
+
+/// The log of the last `init`, for `ufs status`.
+static mut LAST_LOG: Vec<String> = Vec::new();
+
+pub fn last_log() -> Vec<String> {
+    // SAFETY: one core.
+    unsafe { (*(&raw const LAST_LOG)).clone() }
 }
 
 /// Bring the controller, link and device up. Returns what it did, one line
-/// per step.
+/// per step. A failed speed change leaves the link unusable, so after one
+/// gen starts over and stays in PWM-G1.
 pub fn init(speed: Speed) -> Result<Vec<String>, (Vec<String>, String)> {
     let mut log = Vec::new();
-    let tries: &[Speed] = match speed {
-        Speed::Auto => &[Speed::Hs4, Speed::Pwm4, Speed::Pwm1],
-        _ => core::slice::from_ref(&speed),
+    let result = init_at(speed, &mut log);
+    // SAFETY: one core.
+    unsafe { *(&raw mut LAST_LOG) = log.clone() };
+    match result {
+        Ok(()) => Ok(log),
+        Err(e) => Err((log, e)),
+    }
+}
+
+fn init_at(speed: Speed, log: &mut Vec<String>) -> Result<(), String> {
+    init_steps(log)?;
+    capabilities(log);
+    let change = match speed {
+        Speed::Auto | Speed::Pwm(1) => None,
+        Speed::Hs(g) => Some((FAST_MODE, g, format!("HS-G{g} rate B"))),
+        Speed::Pwm(g) => Some((SLOW_MODE, g, format!("PWM-G{g}"))),
     };
-    for (i, &want) in tries.iter().enumerate() {
-        if i > 0 {
-            log.push(String::from("starting over"));
-        }
-        if let Err(e) = init_steps(&mut log) {
-            return Err((log, e));
-        }
-        let result = match want {
-            Speed::Hs4 => power_mode(FAST_MODE, 4),
-            Speed::Pwm4 => power_mode(SLOW_MODE, 4),
-            _ => Ok(()),
-        };
-        match result {
+    if let Some((mode, gear, name)) = change {
+        match power_mode(mode, gear) {
             Ok(()) => {
-                log.push(String::from(match want {
-                    Speed::Hs4 => "link in HS-G4 rate B, 2 lanes",
-                    Speed::Pwm4 => "link in PWM-G4, 2 lanes",
-                    _ => "link in PWM-G1",
-                }));
-                // SAFETY: one core.
-                unsafe { *(&raw mut READY) = true };
-                return Ok(log);
+                log.push(format!("link in {name}, {LANES} lanes"));
+                return ready_now(log);
             }
             Err(e) => {
-                let mode = dme_get(PA_PWRMODE).map(|m| format!("{m:#x}")).unwrap_or_else(|e| e);
-                log.push(format!("{}: {e}; PA_PWRMODE now {mode}", if want == Speed::Hs4 { "HS-G4" } else { "PWM-G4" }));
+                let now = dme_get(PA_PWRMODE).map(|m| format!("{m:#x}")).unwrap_or_else(|e| e);
+                log.push(format!("{name}: {e}; PA_PWRMODE now {now}"));
+                log.push(String::from("starting over"));
+                init_steps(log)?;
             }
         }
     }
-    Err((log, String::from("no usable link")))
+    log.push(String::from("link in PWM-G1"));
+    ready_now(log)
+}
+
+/// Wait until LUN 0 is ready (a device just reset may say NOT READY for a
+/// while), then mark UFS usable.
+fn ready_now(log: &mut Vec<String>) -> Result<(), String> {
+    // SAFETY: one core.
+    unsafe { *(&raw mut READY) = true };
+    match scsi(0, &[0; 6], 0) {
+        Ok(()) => {
+            log.push(String::from("LUN 0 ready"));
+            Ok(())
+        }
+        Err(e) => {
+            // SAFETY: one core.
+            unsafe { *(&raw mut READY) = false };
+            Err(e)
+        }
+    }
+}
+
+/// Log the gears both ends of the link support.
+fn capabilities(log: &mut Vec<String>) {
+    const PA_MAXRXPWMGEAR: u32 = 0x1586;
+    const PA_MAXRXHSGEAR: u32 = 0x1587;
+    let show = |r: Result<u32, String>| r.map(|v| format!("{v}")).unwrap_or_else(|e| e);
+    log.push(format!(
+        "gears: host rx PWM {} HS {}; device rx PWM {} HS {}",
+        show(dme_get(PA_MAXRXPWMGEAR)),
+        show(dme_get(PA_MAXRXHSGEAR)),
+        show(dme_peer_get(PA_MAXRXPWMGEAR)),
+        show(dme_peer_get(PA_MAXRXHSGEAR)),
+    ));
 }
 
 fn init_steps(log: &mut Vec<String>) -> Result<(), String> {
@@ -664,7 +709,7 @@ fn query_flag(opcode: u8, idn: u8) -> Result<u8, String> {
 
 fn scsi(lun: u8, cdb: &[u8], len: usize) -> Result<(), String> {
     let mut last = String::new();
-    for _ in 0..4 {
+    for _ in 0..40 {
         let resp = transfer(Upiu::Scsi(lun, cdb, len))?;
         let (response, status) = (resp[6], resp[7]);
         if response == 0 && status == 0 {
@@ -672,11 +717,13 @@ fn scsi(lun: u8, cdb: &[u8], len: usize) -> Result<(), String> {
         }
         // CHECK CONDITION: sense data after the 32-byte header (length,
         // then fixed-format sense). A unit attention right after reset is
-        // expected once; retry.
+        // expected once; NOT READY while the device starts: wait and retry.
         let key = resp[32 + 2 + 2] & 0xf;
         last = format!("LUN {lun}: response {response:#x} status {status:#x} sense key {key:#x} ASC {:#x}/{:#x}", resp[32 + 2 + 12], resp[32 + 2 + 13]);
-        if !(status == 2 && key == 6) {
-            break;
+        match (status, key) {
+            (2, 6) => {}
+            (2, 2) => delay_us(100_000),
+            _ => break,
         }
     }
     Err(last)
