@@ -673,5 +673,12 @@ pub fn on_tick() -> bool {
     unsafe {
         core::arch::asm!("smc #0", inout("x0") 0x8400_0009u64 => _, options(nostack));
     }
+    // Refused: let the watchdogs fire now rather than after their full
+    // period (the caller also stops petting them).
+    if let crate::board::Watchdog::Samsung(bases) = crate::board::WATCHDOG {
+        for &base in bases {
+            w32(base + 8, 0x100); // WTCNT
+        }
+    }
     false
 }
