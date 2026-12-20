@@ -32,6 +32,33 @@ pub struct VirtioBlk {
     disk: Box<dyn Storage>,
 }
 
+/// The guest disk's traffic, for the debug bridge's `guest stats`:
+/// requests, bytes and counter ticks spent, for reads and for writes.
+#[derive(Default, Clone, Copy)]
+pub struct DiskStats {
+    pub reads: u64,
+    pub read_bytes: u64,
+    pub read_ticks: u64,
+    pub writes: u64,
+    pub write_bytes: u64,
+    pub write_ticks: u64,
+    pub flushes: u64,
+}
+
+static mut STATS: DiskStats = DiskStats { reads: 0, read_bytes: 0, read_ticks: 0, writes: 0, write_bytes: 0, write_ticks: 0, flushes: 0 };
+
+pub fn stats() -> DiskStats {
+    // SAFETY: one core.
+    unsafe { *(&raw const STATS) }
+}
+
+fn now() -> u64 {
+    let c: u64;
+    // SAFETY: reading the physical counter has no side effects.
+    unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) c) };
+    c
+}
+
 impl VirtioBlk {
     pub fn new(disk: Box<dyn Storage>) -> VirtioBlk {
         VirtioBlk { disk }
@@ -59,16 +86,25 @@ impl VirtioBlk {
                             return Some((S_IOERR, written));
                         }
                         let ipa = b.addr + done as u64;
+                        let start = now();
+                        // SAFETY: one core.
+                        let st = unsafe { &mut *(&raw mut STATS) };
                         if kind == T_IN {
+                            st.reads += 1;
+                            st.read_bytes += n as u64;
                             let Ok(bytes) = self.disk.read(sector, n / SECTOR) else { return Some((S_IOERR, written)) };
                             write_guest(ipa, &bytes)?;
                             written += n as u32;
+                            st.read_ticks += now() - start;
                         } else {
+                            st.writes += 1;
+                            st.write_bytes += n as u64;
                             let mut bytes = alloc::vec![0; n];
                             read_guest(ipa, &mut bytes)?;
                             if self.disk.write(sector, &bytes).is_err() {
                                 return Some((S_IOERR, written));
                             }
+                            st.write_ticks += now() - start;
                         }
                         sector += count;
                         done += n;
@@ -76,7 +112,11 @@ impl VirtioBlk {
                 }
                 Some((S_OK, written))
             }
-            T_FLUSH => Some((if self.disk.flush().is_ok() { S_OK } else { S_IOERR }, 0)),
+            T_FLUSH => {
+                // SAFETY: one core.
+                unsafe { (*(&raw mut STATS)).flushes += 1 };
+                Some((if self.disk.flush().is_ok() { S_OK } else { S_IOERR }, 0))
+            }
             T_GET_ID => {
                 let Some(b) = data.first().filter(|b| b.writable) else { return None };
                 let n = ID.len().min(b.len as usize);

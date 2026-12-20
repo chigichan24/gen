@@ -318,6 +318,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   smc [--el2] FID [X1..X4]  call the secure monitor and show x0..x3 (may hang);
                             --el2 makes the call from gen's hypervisor
   pmu-poke ADDR VALUE       write a PMU register through the secure monitor (Pixel 8)
+  guest stats|console [N]|type TEXT   the guest's time, disk, console
   ufs init [hsN|pwmN]|status|gpt N|cap N|read N LBA BLOCKS   the Pixel 8's storage, read-only
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
@@ -433,12 +434,71 @@ impl Services for Commands<'_> {
                 (Some(addr), Some(len)) if len <= 64 * 1024 * 1024 => memdump(addr, len),
                 _ => text("memdump: ADDR and LEN are numbers, LEN at most 64 MiB"),
             },
+            ["guest", rest @ ..] => text(guest_command(rest)),
             #[cfg(feature = "board-pixel8")]
             ["ufs", rest @ ..] => text(ufs_command(rest)),
             ["reboot", rest @ ..] => reboot(rest.first() == Some(&"bootloader")),
             [cmd, ..] => text(format!("{cmd}: not a gen command; run `adb shell help`")),
         }
     }
+}
+
+/// `guest stats`: where the guest's time goes and its disk traffic;
+/// `guest console [N]`: its last N console lines; `guest type TEXT`: a
+/// line for its console (a shell on Android userdebug).
+fn guest_command(args: &[&str]) -> String {
+    let hz = {
+        let f: u64;
+        // SAFETY: reading the counter frequency has no side effects.
+        unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
+        f.max(1)
+    };
+    let ms = |t: u64| t * 1000 / hz;
+    let result = crate::guest::with_guest(|vm| match args {
+        ["stats"] => {
+            let s = &vm.stats;
+            let d = crate::vblk::stats();
+            let mut exits: Vec<String> = s
+                .exits
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| **n > 0)
+                .map(|(ec, n)| format!("{ec:#x}:{n}"))
+                .collect();
+            exits.push(format!("irq:{}", s.irq_exits));
+            format!(
+                "uptime {} ms\nin guest {} ms, in gen for the guest {} ms, waiting (guest WFI) {} ms\nexits {}\ndisk reads {} ({} KiB, {} ms), writes {} ({} KiB, {} ms), flushes {}",
+                ms({
+                    let c: u64;
+                    // SAFETY: reading the physical counter has no side effects.
+                    unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) c) };
+                    c
+                }),
+                ms(s.in_guest),
+                ms(s.in_gen),
+                ms(s.waiting),
+                exits.join(" "),
+                d.reads,
+                d.read_bytes / 1024,
+                ms(d.read_ticks),
+                d.writes,
+                d.write_bytes / 1024,
+                ms(d.write_ticks),
+                d.flushes
+            )
+        }
+        ["console"] | ["console", _] => {
+            let n = args.get(1).and_then(|a| a.parse::<usize>().ok()).unwrap_or(40);
+            let lines = &vm.console[vm.console.len().saturating_sub(n)..];
+            lines.join("\n")
+        }
+        ["type", words @ ..] if !words.is_empty() => {
+            vm.type_line(&words.join(" "));
+            String::from("typed; see `guest console`")
+        }
+        _ => String::from("guest stats | console [N] | type TEXT"),
+    });
+    result.unwrap_or_else(|| String::from("no guest"))
 }
 
 /// `ufs init`, `ufs gpt LUN`, `ufs cap LUN`, `ufs read LUN LBA BLOCKS`

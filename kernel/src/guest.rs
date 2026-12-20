@@ -505,6 +505,14 @@ pub fn offer(mut vm: Vm) {
     unsafe { *(&raw mut GUEST) = Some(vm) };
 }
 
+/// Run `f` on the booted guest, if there is one (the debug bridge's
+/// `guest` commands).
+pub fn with_guest<R>(f: impl FnOnce(&mut Vm) -> R) -> Option<R> {
+    // SAFETY: one core; only gen's main flow touches the guest, and the
+    // bridge runs there, never while the guest runs.
+    unsafe { (*(&raw mut GUEST)).as_mut().map(f) }
+}
+
 /// The provider link to the guest, once (`provider::attach`).
 pub fn take() -> Option<GuestLink> {
     // SAFETY: one core; only touched from gen's main flow.

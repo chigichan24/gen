@@ -75,6 +75,24 @@ pub struct Vm {
     pub console: Vec<String>,
     /// Print console lines as they come, prefixed with this.
     pub echo: Option<&'static str>,
+    /// Bytes for the guest to read from its UART (`type_line`).
+    uart_in: alloc::collections::VecDeque<u8>,
+    pub stats: Stats,
+}
+
+/// Where a guest's time goes, in counter ticks (`cntpct`), for the debug
+/// bridge's `guest stats`.
+#[derive(Clone)]
+pub struct Stats {
+    /// Running guest code (inside `hyp::run`).
+    pub in_guest: u64,
+    /// In `run`, outside the guest: emulation, devices, logs.
+    pub in_gen: u64,
+    /// Waiting on behalf of the guest (its WFI).
+    pub waiting: u64,
+    /// Exits by exception class (ESR_EL2.EC), and for interrupts.
+    pub exits: [u64; 64],
+    pub irq_exits: u64,
 }
 
 impl Vm {
@@ -118,6 +136,8 @@ impl Vm {
             line: Vec::new(),
             console: Vec::new(),
             echo: None,
+            uart_in: alloc::collections::VecDeque::new(),
+            stats: Stats { in_guest: 0, in_gen: 0, waiting: 0, exits: [0; 64], irq_exits: 0 },
         }
     }
 
@@ -181,7 +201,15 @@ impl Vm {
             }
             self.raise_interrupts();
             self.print_logs();
+            let entered = counter();
             let exit = hyp::run(&mut self.ctx);
+            let left = counter();
+            let waited = self.stats.waiting;
+            self.stats.in_guest += left - entered;
+            match exit {
+                Exit::Sync => self.stats.exits[((self.ctx.esr >> 26) & 0x3f) as usize] += 1,
+                _ => self.stats.irq_exits += 1,
+            }
             // A physical interrupt is still pending here, and gen takes it
             // now that it runs with interrupts unmasked again.
             let stop = match exit {
@@ -189,6 +217,8 @@ impl Vm {
                 Exit::SError => Some(Stop::Fault(String::from("SError"))),
                 Exit::Sync => self.on_trap(),
             };
+            // Emulation and devices; the guest's WFI is counted apart.
+            self.stats.in_gen += counter() - left - (self.stats.waiting - waited);
             if let Some(stop) = stop {
                 if !matches!(stop, Stop::OutOfTime | Stop::Line) {
                     self.flush_line();
@@ -244,9 +274,18 @@ impl Vm {
                 asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
                      in(reg) self.ctx.sys[sys::CNTV_CVAL], in(reg) 1u64);
             }
+            let start = counter();
             asm!("wfi");
+            self.stats.waiting += counter() - start;
             asm!("msr cntv_ctl_el0, xzr", "isb");
         }
+    }
+
+    /// Give the guest a line to read on its UART (its console: a shell on
+    /// Android userdebug), with a newline.
+    pub fn type_line(&mut self, line: &str) {
+        self.uart_in.extend(line.bytes());
+        self.uart_in.push_back(b'\r');
     }
 
     fn reg(&self, n: u64) -> u64 {
@@ -387,16 +426,24 @@ impl Vm {
     /// The UART's raw interrupt status: its transmit FIFO is always empty,
     /// so the transmit interrupt (TXRIS) is always asserted.
     const UART_RIS: u64 = 1 << 5;
+    /// Receive interrupt (RXRIS), while gen has typed bytes waiting.
+    const UART_RXRIS: u64 = 1 << 4;
 
-    fn uart_mis(&self) -> u64 {
-        Self::UART_RIS & self.uart_imsc
+    fn uart_ris(&self) -> u64 {
+        Self::UART_RIS | if self.uart_in.is_empty() { 0 } else { Self::UART_RXRIS }
     }
 
-    fn uart_read(&self, offset: u64) -> u64 {
+    fn uart_mis(&self) -> u64 {
+        self.uart_ris() & self.uart_imsc
+    }
+
+    fn uart_read(&mut self, offset: u64) -> u64 {
         match offset {
-            0x018 => 0x90, // FR: transmit FIFO empty, receive FIFO empty
+            0x000 => self.uart_in.pop_front().map_or(0, u64::from),
+            // FR: transmit FIFO empty; receive FIFO empty unless gen typed.
+            0x018 => 0x80 | if self.uart_in.is_empty() { 0x10 } else { 0 },
             0x038 => self.uart_imsc,
-            0x03c => Self::UART_RIS,
+            0x03c => self.uart_ris(),
             0x040 => self.uart_mis(),
             // Peripheral and PrimeCell ids of a PL011, which Linux checks.
             0xfe0 => 0x11,
@@ -435,7 +482,9 @@ impl Vm {
         }
         let line = String::from_utf8_lossy(&self.line).into_owned();
         self.line.clear();
-        if let Some(prefix) = self.echo {
+        // SELinux audit lines (permissive Android) would flush the rest
+        // out of gen's log; `guest console` still shows them.
+        if let Some(prefix) = self.echo.filter(|_| !line.contains(" audit: ")) {
             crate::println!("{prefix}{line}");
         }
         // A long-running guest logs without end: keep the latest lines.
