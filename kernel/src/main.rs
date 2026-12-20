@@ -1,7 +1,7 @@
-//! gen kernel: boot stub.
+//! gen kernel: entry point.
 //!
-//! This is step 0 of the roadmap in `docs/roadmap.md`: boot on QEMU `virt`,
-//! report where we are, and exit. Nothing is generated yet.
+//! See `docs/concepts.md` for the design and `docs/status.md` for what
+//! works where.
 
 #![no_std]
 #![no_main]

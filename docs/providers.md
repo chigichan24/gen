@@ -38,27 +38,27 @@ a provider, gen behaves exactly as it does today.
 The link is a second virtio-console today. Where the other end runs changes
 in stages; the protocol does not:
 
-1. **Now: a process on the host.** QEMU connects the second console to a
+1. **A process on the host.** QEMU connects the second console to a
    Unix socket. `tools/provider_stub.py` (a fake notes app, for tests) or the
    bridge from gen-AppFunctions listens on it. The first real bridge drives
    an Android emulator with `cmd app_function list-app-functions` and
    `execute-app-function`
    ([adb interaction testing](https://developer.android.com/agents/skills/device-ai/appfunctions/references/adb-interaction-testing)),
    so it needs no app of its own.
-2. **Next: a bridge inside the guest.** A service in the Android guest that
+2. **A bridge inside the guest.** A service in the Android guest that
    calls `AppFunctionManager` directly, holding the permission to execute
    AppFunctions, and answers over the same link.
-3. **Later: the guest under gen.** gen's kernel gains an EL2 hypervisor,
+3. **The guest under gen.** gen's kernel gains an EL2 hypervisor,
    like Android's own AVF and pKVM, and runs the Android guest as a
    protected VM. The link becomes a virtqueue between gen and the guest. gen
    then needs nothing from a host, and the guest can reach nothing in gen
    except this link.
 
-Stage 3 is under way ([hypervisor.md](hypervisor.md)): gen's hypervisor
-runs a Linux guest whose provider answers over a virtio console and passes
-the `providers` suite. The Android guest is next. The protocol has not
-changed; the only difference is at the start: a guest needs time to boot,
-so gen repeats `hello` until the guest's boot deadline (60 s).
+All three stages work on QEMU ([hypervisor.md](hypervisor.md)): gen's
+hypervisor runs an Android guest with the bridge inside it, and gen calls a
+real app's AppFunction there. The protocol did not change between stages;
+the only difference is at the start: a guest needs time to boot, so gen
+repeats `hello` until it answers. Stage 3 on the Pixel 8 is next.
 
 ## Protocol: gen-provider/1
 
@@ -209,8 +209,7 @@ tools/qemu.py --model fake --provider stub      # run gen with the stub
 
 ## Later
 
-- The bridge in gen-AppFunctions, against an Android emulator (stage 1).
+- Stage 3 on the Pixel 8 ([hypervisor.md](hypervisor.md#real-hardware)).
 - `searchAppFunctions`-style discovery over gen's and apps' Functions
   together (level F3 in [compatibility.md](compatibility.md)).
 - Ask before destructive app Functions (see Trust).
-- Stages 2 and 3 above.

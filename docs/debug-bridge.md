@@ -110,22 +110,17 @@ model and provider links keep their order with or without the bridge.
 ## Pixel 8: the USB transport
 
 On the phone the bridge uses the USB port, which is the only cable to the
-Mac. There is one USB function for the bridge and the model link
-(`kernel/src/dwc3.rs`, in progress, untested on the phone):
+Mac. One USB function carries both the bridge and the model link
+(`kernel/src/dwc3.rs`):
 
 - gen acts as a USB device with one adb interface: vendor class 0xff,
   subclass 0x42, protocol 0x01, a bulk IN and a bulk OUT endpoint. The
-  Mac's adb finds it like a phone; `adb devices` lists it.
-- The USB device driver (DWC3 at 0x1121_0000, the eUSB2 and USB 3 PHYs at
-  0x1110_0000) gives the bridge a byte pipe (`Link::Usb`). The adb host
+  Mac's adb finds it like a phone; `adb devices` lists `gen-pixel8`.
+- The USB device driver (DWC3 at 0x1121_0000, the eUSB2 PHY at
+  0x1111_0000) gives the bridge a byte pipe (`Link::Usb`). The adb host
   reads each packet's 24-byte header and its data as separate bulk
   transfers, so the driver sends them as two.
 - The model link rides on the same adb connection (see above).
-- Things to check early on the phone: whether the bootloader's USB setup
-  (fastboot ran over the same port just before gen) can be reused rather
-  than redone; and the S2MPU in front of the USB controller's DMA, which
-  may not let it reach gen's RAM at 0x9_0000_0000 (`usbdrd_dwc3` has
-  `iommus` and `s2mpus` in the vendor device tree).
 - `adb reboot bootloader` writes the reboot reason the bootloader reads
   (PMU SYSIP_DAT0 = 0xfc, as on gs101) through the secure monitor
   (TENSOR_SMC_PMU_SEC_REG, since plain stores to the PMU are ignored), then
@@ -133,10 +128,12 @@ Mac. There is one USB function for the bridge and the model link
   clears the reason and the phone boots Android, and the monitor refuses
   the PMU's own SWRESET_SYSTEM. Fallbacks: SYSTEM_RESET, then the
   watchdogs. gen's SMCs go through its hypervisor at EL2
-  (`adb shell smc [--el2] FID ...` tries one by hand). With this, the
-  whole loop runs without anyone holding a button: `adb reboot
-  bootloader`, `fastboot boot gen.img`, `adb wait-for-device`, screenshot,
-  tap.
-- Lesson from getting there: every SMC hung once the touch bring-up had
-  turned off HSI0's automatic clock gating (CMU_HSI0 CONTROLLER_OPTION).
-  `debug_bridge::smc_probe` after each boot stage found it.
+  (`adb shell smc [--el2] FID ...` tries one by hand).
+
+With this, the whole loop runs without anyone holding a button: `adb
+reboot bootloader` (about 15 s), `fastboot boot gen-boot.img`, `adb
+wait-for-device` (about 35 s), screenshot, tap. A round takes about 66 s.
+
+`debug_bridge::smc_probe` asks the monitor for its version after each
+stage of gen's start. It found the one thing that made every SMC hang:
+turning off HSI0's automatic clock gating (see [hardware.md](hardware.md#board-notes)).
