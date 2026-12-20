@@ -12,6 +12,8 @@ mod a2ui;
 mod a2ui_process;
 mod a2ui_schema;
 mod adb_proto;
+#[cfg(feature = "board-pixel8")]
+mod lastlog;
 mod appfunctions;
 mod blk;
 mod board;
@@ -181,6 +183,12 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     // Without a device tree (QEMU booting gen's ELF) gen does not know
     // what RAM there is, so it uses only the memory it always needs.
     let (guest_gibs, initrd) = if device_tree != 0 { check_memory(device_tree) } else { (0, None) };
+    // Why the last boot stopped, if it panicked (Pixel 8, warm reset).
+    #[cfg(feature = "board-pixel8")]
+    // SAFETY: the MMU is off and nothing has used guest RAM yet.
+    unsafe {
+        lastlog::print_saved()
+    };
     // A guest bundle may come as the initial RAM disk (a phone's boot
     // image); copy it into guest RAM while the MMU is still off.
     if let (Some(initrd), true) = (initrd, hyp::available()) {
@@ -518,6 +526,18 @@ fn panic(info: &PanicInfo) -> ! {
     }
     // A phone: keep the reason on screen.
     screen_log::show("gen stopped", true);
+    // The Pixel 8 keeps the log and restarts into the bootloader, so the
+    // host can boot gen again without anyone holding buttons. Only once: a
+    // panic on the way there just stops.
+    #[cfg(feature = "board-pixel8")]
+    {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static PANICKED: AtomicBool = AtomicBool::new(false);
+        if !PANICKED.swap(true, Ordering::Relaxed) {
+            lastlog::save();
+            debug_bridge::restart_after_panic(5);
+        }
+    }
     loop {
         // SAFETY: parks the core.
         unsafe { asm!("wfe") };

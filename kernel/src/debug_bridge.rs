@@ -699,6 +699,25 @@ fn reboot(bootloader: bool) -> Option<Box<dyn Stream>> {
     Some(Box::new(Reboot))
 }
 
+/// After a panic: leave the reason on screen for `seconds`, then restart
+/// into the bootloader (Pixel 8), as `adb reboot bootloader` does.
+#[cfg(feature = "board-pixel8")]
+pub fn restart_after_panic(seconds: u64) {
+    let (freq, start): (u64, u64);
+    // SAFETY: reading the counter has no side effects.
+    unsafe { asm!("mrs {}, cntfrq_el0", "mrs {}, cntpct_el0", out(reg) freq, out(reg) start) };
+    loop {
+        let now: u64;
+        // SAFETY: as above.
+        unsafe { asm!("mrs {}, cntpct_el0", out(reg) now) };
+        if now - start >= seconds * freq {
+            break;
+        }
+    }
+    RESTART_TO_BOOTLOADER.store(true, Ordering::Relaxed);
+    restart();
+}
+
 /// An SMC with x0..x4 as given; returns x0..x3.
 fn smc(x: [u64; 5]) -> [u64; 4] {
     let r: [u64; 4];
