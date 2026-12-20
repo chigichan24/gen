@@ -76,6 +76,50 @@ pub fn guest_gibs() -> u64 {
     unsafe { *(&raw const GUEST_GIBS) }
 }
 
+/// Run `f` with `range` mapped read-only, cacheable and never executable,
+/// then unmap it again. For reading what the bootloader left outside gen's
+/// memory (the initial RAM disk) at cache speed, before any Cell or guest
+/// runs; with the MMU off the same reads are uncached and take a minute.
+/// GiBs that are already mapped (gen's own, devices) are left alone, so the
+/// tables are exactly `isolation::build_tables`' again afterwards.
+pub fn with_mapped_read_only<R>(start: u64, end: u64, f: impl FnOnce() -> R) -> R {
+    const AP_EL1_RO: u64 = 0b10 << 6;
+    let first = start / crate::isolation::BLOCK_1G;
+    let last = (end.max(start + 1) - 1) / crate::isolation::BLOCK_1G;
+    let mut added = [false; 512];
+    // SAFETY: one core, before Cells or guests run; only entries that are
+    // empty are filled, and they are emptied again below.
+    unsafe {
+        let l1 = &mut *(&raw mut LEVEL1);
+        for gib in first..=last.min(511) {
+            if l1.0[gib as usize] == 0 {
+                l1.0[gib as usize] = (gib * crate::isolation::BLOCK_1G)
+                    | crate::isolation::VALID_BLOCK
+                    | crate::isolation::ATTR_NORMAL
+                    | crate::isolation::INNER_SHAREABLE
+                    | AP_EL1_RO
+                    | crate::isolation::ACCESSED
+                    | crate::isolation::PXN
+                    | crate::isolation::UXN;
+                added[gib as usize] = true;
+            }
+        }
+        asm!("dsb ishst", "isb");
+    }
+    let r = f();
+    // SAFETY: as above.
+    unsafe {
+        let l1 = &mut *(&raw mut LEVEL1);
+        for (gib, &a) in added.iter().enumerate() {
+            if a {
+                l1.0[gib] = 0;
+            }
+        }
+        asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb");
+    }
+    r
+}
+
 /// Ask the MMU how it would translate `va` for a kernel read.
 /// Returns the physical address, or `None` if the access would fault.
 pub fn translate(va: u64) -> Option<u64> {

@@ -87,22 +87,17 @@ pub struct Loaded {
 /// (the board's vendor ramdisk) and boot configuration after it, so gen
 /// scans the whole range for the bundle's magic.
 ///
-/// Runs before the MMU is on, so every access is to Device memory: only
-/// aligned loads and stores, done one word at a time. The caches are
-/// cleaned and invalidated around the copy so that neither stale lines of
-/// the bootloader's nor gen's own later cached reads disagree with memory.
+/// Runs with the MMU on and `initrd` mapped (`mmu::with_mapped_read_only`):
+/// with the MMU off every access is uncached, and scanning the Pixel 8's
+/// 50 MiB of ramdisks took about a minute, long enough to upset the board's
+/// firmware.
 ///
 /// # Safety
-/// The MMU must be off, `initrd` must be RAM, and guest RAM (low, and the
-/// `high_gibs` high GiBs) must be free RAM nobody else uses.
+/// `initrd` must be mapped and RAM, and guest RAM (low, and the `high_gibs`
+/// high GiBs) must be free RAM nobody else uses.
 pub unsafe fn load_from_initrd(initrd: crate::fdt_read::Range, high_gibs: u64) -> Result<Option<Loaded>, String> {
     use crate::isolation::{BLOCK_1G, GUEST_HIGH_START, GUEST_RAM_START};
     let (start, end) = (initrd.start, initrd.end());
-    // With the MMU off, instructions are fetched uncached unless SCTLR_EL1.I
-    // is set: the scan would run a hundred times slower than it needs to
-    // (the board's ramdisks come first and can be tens of MiB).
-    // SAFETY: turning on the instruction cache (mmu::init sets it anyway).
-    unsafe { core::arch::asm!("ic iallu", "dsb sy", "mrs {t}, sctlr_el1", "orr {t}, {t}, #(1 << 12)", "msr sctlr_el1, {t}", "isb", t = out(reg) _) };
     let word = |at: u64| -> u64 {
         // SAFETY: the caller guarantees the initrd is RAM; `at` is aligned
         // and at most 7 bytes past its end, inside the same word.
@@ -113,7 +108,6 @@ pub unsafe fn load_from_initrd(initrd: crate::fdt_read::Range, high_gibs: u64) -
         let (base, shift) = (at & !7, (at & 7) * 8);
         if shift == 0 { word(base) } else { (word(base) >> shift) | (word(base + 8) << (64 - shift)) }
     };
-    dc_civac(start, end - start);
     let magic = u64::from_le_bytes(*MAGIC);
     let mut base = start & !7;
     let mut next = word(base);
@@ -154,30 +148,14 @@ pub unsafe fn load_from_initrd(initrd: crate::fdt_read::Range, high_gibs: u64) -
             if to < at + len8 && at < to + len8 {
                 return Err(format!("the ramdisk at {start:#x}..{end:#x} overlaps guest RAM at {to:#x}"));
             }
-            dc_civac(to, len8);
-            for i in (0..len8).step_by(8) {
-                // SAFETY: the caller guarantees guest RAM is free; `to` is
-                // aligned and `to..to + len8` lies in guest RAM.
-                unsafe { core::ptr::write_volatile((to + i) as *mut u64, read(at + i)) };
-            }
-            dc_civac(to, len8);
+            // SAFETY: the caller guarantees guest RAM is free and mapped,
+            // and the initrd mapped; the two do not overlap (checked above).
+            unsafe { core::ptr::copy_nonoverlapping(at as *const u8, to as *mut u8, len as usize) };
             return Ok(Some(Loaded { from: at, to, len }));
         }
         base += 8;
     }
     Ok(None)
-}
-
-/// Clean and invalidate `[addr, addr + len)` to the point of coherency.
-fn dc_civac(addr: u64, len: u64) {
-    let mut line = addr & !63;
-    while line < addr + len {
-        // SAFETY: cache maintenance by address has no other effect.
-        unsafe { core::arch::asm!("dc civac, {}", in(reg) line) };
-        line += 64;
-    }
-    // SAFETY: a barrier.
-    unsafe { core::arch::asm!("dsb sy") };
 }
 
 /// The bundle QEMU loaded, if there is one. Its contents are checked

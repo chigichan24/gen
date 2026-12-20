@@ -189,18 +189,6 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     unsafe {
         lastlog::print_saved()
     };
-    // A guest bundle may come as the initial RAM disk (a phone's boot
-    // image); copy it into guest RAM while the MMU is still off.
-    if let (Some(initrd), true) = (initrd, hyp::available()) {
-        println!("gen: initial RAM disk at {:#x}..{:#x}", initrd.start, initrd.end());
-        // SAFETY: the MMU is off; check_memory checked guest RAM is free
-        // RAM, and the bootloader says the initrd is RAM.
-        match unsafe { guest::load_from_initrd(initrd, guest_gibs) } {
-            Ok(Some(l)) => println!("gen: guest bundle in it at {:#x}, {} bytes, copied to {:#x}", l.from, l.len, l.to),
-            Ok(None) => println!("gen: no guest bundle in it"),
-            Err(e) => println!("gen: cannot load the guest bundle: {e}"),
-        }
-    }
     // On a phone, show progress on screen until the shell draws (the
     // screen log works before the MMU is on).
     if board::FRAMEBUFFER.is_some() {
@@ -210,6 +198,21 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     exceptions::init();
     mmu::init(guest_gibs);
     debug_bridge::smc_probe("the MMU");
+    // A guest bundle may come as the initial RAM disk (a phone's boot
+    // image); copy it into guest RAM before anything else uses that.
+    if let (Some(initrd), true) = (initrd, hyp::available()) {
+        println!("gen: initial RAM disk at {:#x}..{:#x}", initrd.start, initrd.end());
+        let found = mmu::with_mapped_read_only(initrd.start, initrd.end(), || {
+            // SAFETY: the initrd is mapped for the call; check_memory
+            // checked guest RAM is free RAM, which mmu::init mapped.
+            unsafe { guest::load_from_initrd(initrd, guest_gibs) }
+        });
+        match found {
+            Ok(Some(l)) => println!("gen: guest bundle in it at {:#x}, {} bytes, copied to {:#x}", l.from, l.len, l.to),
+            Ok(None) => println!("gen: no guest bundle in it"),
+            Err(e) => println!("gen: cannot load the guest bundle: {e}"),
+        }
+    }
     println!(
         "gen: MMU on, user window {:#x} ({} KiB)",
         mmu::USER_WINDOW,
