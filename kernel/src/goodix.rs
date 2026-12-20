@@ -119,15 +119,19 @@ impl Touch {
     /// Bring-up screen: show every raw event the IC posts until a volume
     /// key is pressed (or `seconds` pass), so a tap can be checked by eye.
     pub fn show_events(&mut self, seconds: u64) {
-        println!("touch test: tap the screen; volume key to continue");
+        println!("touch test: tap the screen 8 times (or a volume key after 20 s)");
         progress();
         let (up, down) = (zuma::KEY_VOLUME_UP, zuma::KEY_VOLUME_DOWN);
         zuma::wait_for(5_000_000, || !zuma::pressed(up) && !zuma::pressed(down));
         let len = proto::event_len(&self.info);
         let mut shown = 0u32;
         let mut polls = 0u32;
+        // Keys only end the test after 20 s, so a long press that
+        // continued past the log does not skip it; 8 events also end it.
+        let mut quiet_polls = 0u32;
         zuma::wait_for(seconds * 1_000_000, || {
-            if zuma::pressed(up) || zuma::pressed(down) {
+            quiet_polls += 1;
+            if shown >= 8 || (quiet_polls > 2000 && (zuma::pressed(up) || zuma::pressed(down))) {
                 return true;
             }
             polls += 1;
