@@ -76,6 +76,10 @@ pub struct Memory {
     /// `/reserved-memory` children with a `reg`, and the header's memory
     /// reservation block: what must not be touched.
     pub reserved: Ranges,
+    /// `/chosen` `linux,initrd-start` and `-end`: where the bootloader put
+    /// the initial RAM disk, if it loaded one. On a phone this is how a
+    /// guest bundle arrives (`guest::load_from_initrd`).
+    pub initrd: Option<Range>,
 }
 
 fn be32(b: &[u8], at: usize) -> Option<u32> {
@@ -120,7 +124,8 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
     let strings = be32(blob, 12).ok_or(BAD)? as usize;
     let rsvmap = be32(blob, 16).ok_or(BAD)? as usize;
 
-    let mut out = Memory { ram: Ranges::new(), reserved: Ranges::new() };
+    let mut out = Memory { ram: Ranges::new(), reserved: Ranges::new(), initrd: None };
+    let (mut initrd_start, mut initrd_end) = (None, None);
     let mut at = rsvmap;
     loop {
         let start = be64(blob, at).ok_or(BAD)?;
@@ -140,6 +145,7 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
         Memory,
         ReservedMemory,
         Reserved,
+        Chosen,
     }
     const DEPTH: usize = 32;
     let mut stack = [Node::Other; DEPTH];
@@ -160,6 +166,7 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
                 let kind = match (depth, base, parent) {
                     (1, b"memory", _) => Node::Memory,
                     (1, b"reserved-memory", _) => Node::ReservedMemory,
+                    (1, b"chosen", _) => Node::Chosen,
                     (2, _, Node::ReservedMemory) => Node::Reserved,
                     _ => Node::Other,
                 };
@@ -207,12 +214,20 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
                             }
                         }
                     }
+                    // Either one or two cells, whatever #address-cells says.
+                    b"linux,initrd-start" if stack[node] == Node::Chosen => initrd_start = Some(cells(value, 0, len as u32 / 4).ok_or(BAD)?),
+                    b"linux,initrd-end" if stack[node] == Node::Chosen => initrd_end = Some(cells(value, 0, len as u32 / 4).ok_or(BAD)?),
                     _ => {}
                 }
             }
             NOP => {}
             END => break,
             _ => return Err(BAD),
+        }
+    }
+    if let (Some(start), Some(end)) = (initrd_start, initrd_end) {
+        if end > start {
+            out.initrd = Some(Range { start, size: end - start });
         }
     }
     Ok(out)

@@ -72,6 +72,109 @@ fn guest_slice(ipa: u64, len: u64) -> Option<&'static mut [u8]> {
     Some(unsafe { core::slice::from_raw_parts_mut(pa as *mut u8, len as usize) })
 }
 
+/// Where a bundle from the initial RAM disk was copied, and how big it is.
+pub struct Loaded {
+    pub from: u64,
+    pub to: u64,
+    pub len: u64,
+}
+
+/// Find a guest bundle in the initial RAM disk the bootloader loaded and
+/// copy it to where `find` looks: `BUNDLE_IPA` if it fits in 64 MiB, else
+/// the start of high guest RAM (`high_gibs` GiB of it). This is how a guest
+/// reaches a phone: `tools/pixel8_bootimg.py --guest` puts the bundle in the
+/// boot image's ramdisk. The bootloader may put other ramdisks before it
+/// (the board's vendor ramdisk) and boot configuration after it, so gen
+/// scans the whole range for the bundle's magic.
+///
+/// Runs before the MMU is on, so every access is to Device memory: only
+/// aligned loads and stores, done one word at a time. The caches are
+/// cleaned and invalidated around the copy so that neither stale lines of
+/// the bootloader's nor gen's own later cached reads disagree with memory.
+///
+/// # Safety
+/// The MMU must be off, `initrd` must be RAM, and guest RAM (low, and the
+/// `high_gibs` high GiBs) must be free RAM nobody else uses.
+pub unsafe fn load_from_initrd(initrd: crate::fdt_read::Range, high_gibs: u64) -> Result<Option<Loaded>, String> {
+    use crate::isolation::{BLOCK_1G, GUEST_HIGH_START, GUEST_RAM_START};
+    let (start, end) = (initrd.start, initrd.end());
+    let word = |at: u64| -> u64 {
+        // SAFETY: the caller guarantees the initrd is RAM; `at` is aligned
+        // and at most 7 bytes past its end, inside the same word.
+        unsafe { core::ptr::read_volatile(at as *const u64) }
+    };
+    // Bytes `at..at + 8`, from aligned words.
+    let read = |at: u64| -> u64 {
+        let (base, shift) = (at & !7, (at & 7) * 8);
+        if shift == 0 { word(base) } else { (word(base) >> shift) | (word(base + 8) << (64 - shift)) }
+    };
+    dc_civac(start, end - start);
+    let magic = u64::from_le_bytes(*MAGIC);
+    let mut base = start & !7;
+    let mut next = word(base);
+    while base + 16 <= end {
+        let (w0, w1) = (next, word(base + 8));
+        next = w1;
+        for shift in 0..8u64 {
+            let at = base + shift;
+            let candidate = if shift == 0 { w0 } else { (w0 >> (shift * 8)) | (w1 << (64 - shift * 8)) };
+            if candidate != magic || at < start || at + HEADER > end {
+                continue;
+            }
+            let mut header = [0u8; HEADER as usize];
+            for (i, chunk) in header.chunks_mut(8).enumerate() {
+                chunk.copy_from_slice(&read(at + 8 * i as u64).to_le_bytes()[..chunk.len()]);
+            }
+            if u32::from_le_bytes(header[8..12].try_into().unwrap()) != 1 {
+                continue;
+            }
+            let len = [16, 32]
+                .iter()
+                .map(|&f| read_u64(&header, f).saturating_add(read_u64(&header, f + 8)))
+                .max()
+                .unwrap()
+                .max(HEADER);
+            if len > end - at {
+                return Err(format!("guest bundle at {at:#x}: {len} bytes, but the ramdisk ends {} bytes after it", end - at));
+            }
+            let low_room = GUEST_IPA_END - BUNDLE_IPA;
+            let to = if len <= low_room {
+                GUEST_RAM_START + (BUNDLE_IPA - GUEST_IPA_BASE)
+            } else if len <= high_gibs * BLOCK_1G {
+                GUEST_HIGH_START
+            } else {
+                return Err(format!("guest bundle of {len} bytes does not fit in guest RAM"));
+            };
+            let len8 = (len + 7) & !7;
+            if to < at + len8 && at < to + len8 {
+                return Err(format!("the ramdisk at {start:#x}..{end:#x} overlaps guest RAM at {to:#x}"));
+            }
+            dc_civac(to, len8);
+            for i in (0..len8).step_by(8) {
+                // SAFETY: the caller guarantees guest RAM is free; `to` is
+                // aligned and `to..to + len8` lies in guest RAM.
+                unsafe { core::ptr::write_volatile((to + i) as *mut u64, read(at + i)) };
+            }
+            dc_civac(to, len8);
+            return Ok(Some(Loaded { from: at, to, len }));
+        }
+        base += 8;
+    }
+    Ok(None)
+}
+
+/// Clean and invalidate `[addr, addr + len)` to the point of coherency.
+fn dc_civac(addr: u64, len: u64) {
+    let mut line = addr & !63;
+    while line < addr + len {
+        // SAFETY: cache maintenance by address has no other effect.
+        unsafe { core::arch::asm!("dc civac, {}", in(reg) line) };
+        line += 64;
+    }
+    // SAFETY: a barrier.
+    unsafe { core::arch::asm!("dsb sy") };
+}
+
 /// The bundle QEMU loaded, if there is one. Its contents are checked
 /// before anything is copied.
 pub fn find() -> Result<Option<Bundle>, String> {
