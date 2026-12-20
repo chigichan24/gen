@@ -98,6 +98,11 @@ pub struct Loaded {
 pub unsafe fn load_from_initrd(initrd: crate::fdt_read::Range, high_gibs: u64) -> Result<Option<Loaded>, String> {
     use crate::isolation::{BLOCK_1G, GUEST_HIGH_START, GUEST_RAM_START};
     let (start, end) = (initrd.start, initrd.end());
+    // With the MMU off, instructions are fetched uncached unless SCTLR_EL1.I
+    // is set: the scan would run a hundred times slower than it needs to
+    // (the board's ramdisks come first and can be tens of MiB).
+    // SAFETY: turning on the instruction cache (mmu::init sets it anyway).
+    unsafe { core::arch::asm!("ic iallu", "dsb sy", "mrs {t}, sctlr_el1", "orr {t}, {t}, #(1 << 12)", "msr sctlr_el1, {t}", "isb", t = out(reg) _) };
     let word = |at: u64| -> u64 {
         // SAFETY: the caller guarantees the initrd is RAM; `at` is aligned
         // and at most 7 bytes past its end, inside the same word.

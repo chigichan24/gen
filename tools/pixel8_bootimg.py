@@ -61,7 +61,10 @@ def repack(stock, kernel, out, guest=None):
     if avb:
         # A big guest may not fit the 64 MiB partition; `fastboot boot`
         # never writes the partition, so the footer moves past it.
-        size = max(len(data), (len(image) + len(avb[1]) + (8 << 20)) // (4 << 20) * (4 << 20))
+        # Without a guest the image must still fit the stock partition.
+        size = len(data)
+        if guest:
+            size = max(size, (len(image) + len(avb[1]) + (8 << 20)) // (4 << 20) * (4 << 20))
         try:
             image = bootimg.with_avb_footer(image, *avb, partition_size=size)
         except ValueError as e:
