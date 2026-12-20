@@ -180,7 +180,19 @@ extern "C" fn kmain(device_tree: usize) -> ! {
     debug_bridge::early_smc_probe();
     // Without a device tree (QEMU booting gen's ELF) gen does not know
     // what RAM there is, so it uses only the memory it always needs.
-    let guest_gibs = if device_tree != 0 { check_memory(device_tree) } else { 0 };
+    let (guest_gibs, initrd) = if device_tree != 0 { check_memory(device_tree) } else { (0, None) };
+    // A guest bundle may come as the initial RAM disk (a phone's boot
+    // image); copy it into guest RAM while the MMU is still off.
+    if let (Some(initrd), true) = (initrd, hyp::available()) {
+        println!("gen: initial RAM disk at {:#x}..{:#x}", initrd.start, initrd.end());
+        // SAFETY: the MMU is off; check_memory checked guest RAM is free
+        // RAM, and the bootloader says the initrd is RAM.
+        match unsafe { guest::load_from_initrd(initrd, guest_gibs) } {
+            Ok(Some(l)) => println!("gen: guest bundle in it at {:#x}, {} bytes, copied to {:#x}", l.from, l.len, l.to),
+            Ok(None) => println!("gen: no guest bundle in it"),
+            Err(e) => println!("gen: cannot load the guest bundle: {e}"),
+        }
+    }
     // On a phone, show progress on screen until the shell draws (the
     // screen log works before the MMU is on).
     if board::FRAMEBUFFER.is_some() {
@@ -379,8 +391,9 @@ fn boot_guest() {
 ///
 /// Returns how many GiBs of high guest RAM (`isolation::GUEST_HIGH_START`)
 /// the board has free for the hypervisor: whole GiBs of RAM with nothing
-/// reserved, counted from the first, up to `GUEST_HIGH_GIBS_MAX`.
-fn check_memory(device_tree: usize) -> u64 {
+/// reserved, counted from the first, up to `GUEST_HIGH_GIBS_MAX`; and where
+/// the initial RAM disk is, if the bootloader loaded one.
+fn check_memory(device_tree: usize) -> (u64, Option<fdt_read::Range>) {
     use fdt_read::{CheckError, Range};
     // SAFETY: the bootloader passes a device tree here; its header is read
     // first and only `total_size` bytes after it.
@@ -425,7 +438,7 @@ fn check_memory(device_tree: usize) -> u64 {
         }
         gibs += 1;
     }
-    gibs
+    (gibs, memory.initrd)
 }
 
 /// Run Cells that break the rules and check that each one is stopped the

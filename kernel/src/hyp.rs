@@ -109,15 +109,30 @@ pub const HCR_FMO: u64 = 1 << 3; // physical FIQ, IRQ, SError go to EL2
 pub const HCR_IMO: u64 = 1 << 4;
 pub const HCR_AMO: u64 = 1 << 5;
 pub const HCR_TWI: u64 = 1 << 13; // WFI traps
+pub const HCR_TID3: u64 = 1 << 18; // ID register reads trap (vm::id_register)
 pub const HCR_TSC: u64 = 1 << 19; // SMC traps
 pub const HCR_RW: u64 = 1 << 31; // EL1 is AArch64
+pub const HCR_APK: u64 = 1 << 40; // pointer authentication key registers do not trap
+pub const HCR_API: u64 = 1 << 41; // pointer authentication instructions do not trap
 
 /// What gen runs with: no traps, no stage 2. Interrupts stay with gen.
 const HOST_HCR: u64 = HCR_RW;
 /// What a guest runs with. Every physical interrupt exits to gen, so a guest
-/// cannot keep the CPU; WFI exits too, and so does SMC.
-pub const GUEST_HCR: u64 =
-    HCR_VM | HCR_SWIO | HCR_FMO | HCR_IMO | HCR_AMO | HCR_TWI | HCR_TSC | HCR_RW;
+/// cannot keep the CPU; WFI exits too, and so does SMC. Reading an ID
+/// register exits, so gen can hide the CPU features it does not give a
+/// guest (`vm::id_register`). Pointer authentication is the guest's: gen
+/// itself does not use it, so the guest's keys need no switching.
+pub const GUEST_HCR: u64 = HCR_VM
+    | HCR_SWIO
+    | HCR_FMO
+    | HCR_IMO
+    | HCR_AMO
+    | HCR_TWI
+    | HCR_TID3
+    | HCR_TSC
+    | HCR_RW
+    | HCR_APK
+    | HCR_API;
 /// CNTHCTL_EL2: gen may use the EL1 physical timer and counter.
 const HOST_CNTHCTL: u64 = 0b11;
 /// A guest may read the physical counter but not touch gen's physical

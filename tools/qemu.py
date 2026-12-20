@@ -149,6 +149,8 @@ def main():
                     help="start the kernel at EL2, as a phone's bootloader does on pKVM devices")
     ap.add_argument("--guest",
                     help="a guest bundle for gen's hypervisor (implies --el2; built in gen-AppFunctions)")
+    ap.add_argument("--guest-initrd", metavar="BUNDLE",
+                    help="pass a guest bundle as the initial RAM disk, as a phone's bootloader does (implies --el2)")
     ap.add_argument("--guest-gib", type=int, default=0, metavar="N",
                     help="give the guest N GiB more RAM (1-4; QEMU gets 1 GiB + N GiB)")
     ap.add_argument("--guest-disk", metavar="FILE",
@@ -158,7 +160,7 @@ def main():
     ap.add_argument("--bridge", type=int, metavar="PORT",
                     help="serve gen's debug bridge (adb) on 127.0.0.1:PORT")
     args = ap.parse_args()
-    if args.guest:
+    if args.guest or args.guest_initrd:
         args.el2 = True
     if args.provider and not args.model:
         ap.error("--provider needs --model: the provider link is the second console")
@@ -168,8 +170,11 @@ def main():
     if args.guest_gib:
         args.el2 = True
         memory = f"{1 + args.guest_gib}G"
-        # gen learns how much RAM there is from the device tree, which QEMU
-        # passes to an Image, not to an ELF.
+    else:
+        memory = "384M" if args.el2 else "128M"
+    if args.guest_gib or args.guest_initrd:
+        # gen learns how much RAM there is, and where the initrd is, from
+        # the device tree, which QEMU passes to an Image, not to an ELF.
         with open(args.kernel, "rb") as f:
             kernel = f.read()
         if kernel[:4] == b"\x7fELF":
@@ -177,8 +182,6 @@ def main():
             args.kernel = os.path.join(tempfile.mkdtemp(), "Image")
             with open(args.kernel, "wb") as f:
                 f.write(raw_image(kernel))
-    else:
-        memory = "384M" if args.el2 else "128M"
     bundle_at = 0x80000000 if args.guest_gib else 0x54000000
     tmp = tempfile.mkdtemp()
     sock = os.path.join(tmp, "qmp.sock")
@@ -214,6 +217,7 @@ def main():
            "-device", "virtio-blk-device,drive=guestdisk,serial=gen-guest"] if args.guest_disk else []),
         "-qmp", f"unix:{sock},server=on,wait=off",
         "-kernel", args.kernel,
+        *(["-initrd", args.guest_initrd] if args.guest_initrd else []),
     ]
     if args.model:
         cmd += [

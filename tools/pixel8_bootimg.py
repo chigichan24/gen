@@ -16,7 +16,13 @@ unlocked bootloader reports (orange state) and accepts. `fastboot boot`
 runs the image once from RAM; rebooting returns to Android. See
 docs/hardware.md for the whole procedure.
 
-  tools/pixel8_bootimg.py --stock boot.img [--out gen-boot.img] [--debug]
+  tools/pixel8_bootimg.py --stock boot.img [--out gen-boot.img] [--debug] [--guest BUNDLE]
+
+With --guest, the boot image's ramdisk is a guest bundle (built in
+gen-AppFunctions). The bootloader loads it with the board's own ramdisks
+and tells gen where in the device tree (/chosen linux,initrd-start); gen
+finds the bundle there and boots it under its hypervisor
+(kernel/src/guest.rs: load_from_initrd).
 
 Builds the kernel with --features board-pixel8 (release unless --debug).
 tools/pixel8_bootimg_check.py checks the result against AOSP's mkbootimg.
@@ -30,8 +36,9 @@ import bootimg
 import pixel4_bootimg
 
 
-def repack(stock, kernel, out):
-    """Write `stock` with its kernel replaced by the raw Image `kernel`."""
+def repack(stock, kernel, out, guest=None):
+    """Write `stock` with its kernel replaced by the raw Image `kernel`, and,
+    with `guest`, its ramdisk replaced by that guest bundle."""
     with open(stock, "rb") as f:
         data = f.read()
     try:
@@ -45,10 +52,18 @@ def repack(stock, kernel, out):
         parts["kernel"] = f.read()
     if parts["kernel"][56:60] != b"ARM\x64":
         raise SystemExit(f"{kernel}: not an arm64 Image")
+    if guest:
+        with open(guest, "rb") as f:
+            parts["ramdisk"] = f.read()
+        if parts["ramdisk"][:8] != b"GENGUEST":
+            raise SystemExit(f"{guest}: not a guest bundle")
     image = bootimg.build(header, parts)
     if avb:
+        # A big guest may not fit the 64 MiB partition; `fastboot boot`
+        # never writes the partition, so the footer moves past it.
+        size = max(len(data), (len(image) + len(avb[1]) + (8 << 20)) // (4 << 20) * (4 << 20))
         try:
-            image = bootimg.with_avb_footer(image, *avb, partition_size=len(data))
+            image = bootimg.with_avb_footer(image, *avb, partition_size=size)
         except ValueError as e:
             raise SystemExit(f"{stock}: {e}")
     with open(out, "wb") as f:
@@ -61,9 +76,10 @@ def main():
     ap.add_argument("--out", default="gen-boot.img")
     ap.add_argument("--kernel", help="use this raw Image instead of building one")
     ap.add_argument("--debug", action="store_true", help="build the kernel without optimizations")
+    ap.add_argument("--guest", metavar="BUNDLE", help="carry this guest bundle as the boot image's ramdisk")
     args = ap.parse_args()
     kernel = args.kernel or pixel4_bootimg.build_kernel(args.debug, board="pixel8")
-    repack(args.stock, kernel, args.out)
+    repack(args.stock, kernel, args.out, args.guest)
     print(f"{args.out}: ready. With the phone in fastboot mode: fastboot boot {args.out}")
 
 

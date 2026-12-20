@@ -279,14 +279,18 @@ impl Vm {
                 self.psci()
             }
             0x18 => {
-                // A trapped system register. ICC_SGI1R_EL1 (GICv3): the
+                // A trapped system register. An ID register (HCR_EL2.TID3):
+                // the CPU's own value, without what gen does not give a
+                // guest (`id_register`). ICC_SGI1R_EL1 (GICv3): the
                 // guest sends itself an SGI. Anything else is one gen
                 // keeps for itself (the EL1 physical timer): reads as
                 // zero, writes are ignored.
                 const ICC_SGI1R_EL1: u64 = (3 << 20) | (5 << 17) | (12 << 10) | (11 << 1);
                 let rt = (esr >> 5) & 0x1f;
                 let write = esr & 1 == 0;
-                if esr & 0x3f_fc1e == ICC_SGI1R_EL1 && write {
+                if let (Some(value), false) = (id_register(esr), write) {
+                    self.set_reg(rt, value);
+                } else if esr & 0x3f_fc1e == ICC_SGI1R_EL1 && write {
                     let id = ((self.reg(rt) >> 24) & 0xf) as u32;
                     if let Some(gic) = self.gic.as_mut() {
                         gic.sgi(&mut self.ctx, id);
@@ -479,6 +483,71 @@ fn clean_to_poc(addr: u64, len: u64) {
     }
     // SAFETY: a barrier.
     unsafe { asm!("dsb ish") };
+}
+
+/// What a guest reads from the ID register a trapped access (`esr`, class
+/// 0x18) names, if it names one: op0 3, op1 0, CRn 0, CRm 1 to 7.
+///
+/// The value is this CPU's own, with the features gen does not give a
+/// guest taken out, so that a kernel built for the CPU (Android's GKI on a
+/// Pixel 8, an Armv9 CPU) does not try to use them and trap:
+/// - SVE and SME: CPTR_EL2 traps them, and gen does not switch their state;
+/// - MTE: HCR_EL2.ATA is clear, so tag accesses trap, and gen's guest RAM
+///   is not mapped as Tagged;
+/// - the PMU, statistical profiling, trace, AMU, MPAM and RME: gen neither
+///   shares nor emulates them.
+/// Pointer authentication stays: HCR_EL2.API and APK let a guest use it.
+/// On QEMU's Cortex-A72 (Armv8.0) none of these exist, so nothing changes.
+pub fn id_register(esr: u64) -> Option<u64> {
+    let (op0, op2, op1, crn, crm) = ((esr >> 20) & 3, (esr >> 17) & 7, (esr >> 14) & 7, (esr >> 10) & 0xf, (esr >> 1) & 0xf);
+    if op0 != 3 || op1 != 0 || crn != 0 || !(1..=7).contains(&crm) {
+        return None;
+    }
+    let value = read_id(crm, op2);
+    let field = |shift: u64| 0xfu64 << shift;
+    Some(match (crm, op2) {
+        // ID_AA64PFR0_EL1: SVE, SEL2, MPAM, AMU, RME.
+        (4, 0) => value & !(field(32) | field(36) | field(40) | field(44) | field(52)),
+        // ID_AA64PFR1_EL1: keep BT, SSBS and CSV2_frac only (no MTE, SME,
+        // MPAM_frac, RAS_frac, NMI, ...).
+        (4, 1) => value & (field(0) | field(4) | field(32)),
+        // ID_AA64ZFR0_EL1 (SVE), ID_AA64SMFR0_EL1 (SME).
+        (4, 4) | (4, 5) => 0,
+        // ID_AA64DFR0_EL1: keep DebugVer, BRPs, WRPs, CTX_CMPs, DoubleLock
+        // (no trace, PMU, SPE, trace buffer, BRBE, ...).
+        (5, 0) => value & (field(0) | field(12) | field(20) | field(28) | field(36)),
+        // ID_AA64DFR1_EL1, ID_AA64AFR0/1_EL1.
+        (5, 1) | (5, 4) | (5, 5) => 0,
+        _ => value,
+    })
+}
+
+/// This CPU's ID register `S3_0_C0_C<crm>_<op2>`, as gen at EL1 reads it
+/// (gen's own HCR_EL2 traps none). Unallocated encodings in this space
+/// read as zero.
+fn read_id(crm: u64, op2: u64) -> u64 {
+    macro_rules! id {
+        ($($crm:literal, $op2:literal);* $(;)?) => {
+            match (crm, op2) {
+                $(($crm, $op2) => {
+                    let v: u64;
+                    // SAFETY: reading an ID register has no side effects.
+                    unsafe { asm!(concat!("mrs {}, S3_0_C0_C", $crm, "_", $op2), out(reg) v) };
+                    v
+                })*
+                _ => 0,
+            }
+        };
+    }
+    id!(
+        1,0; 1,1; 1,2; 1,3; 1,4; 1,5; 1,6; 1,7;
+        2,0; 2,1; 2,2; 2,3; 2,4; 2,5; 2,6; 2,7;
+        3,0; 3,1; 3,2; 3,3; 3,4; 3,5; 3,6; 3,7;
+        4,0; 4,1; 4,2; 4,3; 4,4; 4,5; 4,6; 4,7;
+        5,0; 5,1; 5,2; 5,3; 5,4; 5,5; 5,6; 5,7;
+        6,0; 6,1; 6,2; 6,3; 6,4; 6,5; 6,6; 6,7;
+        7,0; 7,1; 7,2; 7,3; 7,4; 7,5; 7,6; 7,7;
+    )
 }
 
 // ------------------------------------------------------------- self-test
