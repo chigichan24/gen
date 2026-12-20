@@ -288,7 +288,7 @@ pub fn set_args(args: crate::fdt_read::Args) {
     unsafe { *(&raw mut ARGS) = args };
 }
 
-fn args() -> crate::fdt_read::Args {
+pub fn args() -> crate::fdt_read::Args {
     // SAFETY: one core.
     unsafe { *(&raw const ARGS) }
 }

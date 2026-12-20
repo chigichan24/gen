@@ -256,6 +256,19 @@ pub enum Speed {
     Pwm(u32),
 }
 
+impl Speed {
+    /// `auto`, `hsN` or `pwmN` (N 1-4), as the debug bridge's `ufs init`
+    /// and the boot argument `gen.ufs_speed` take it; Auto if absent.
+    pub fn from_arg(arg: Option<&str>) -> Speed {
+        let gear = |p: &str| arg?.strip_prefix(p)?.parse::<u32>().ok().filter(|g| (1..=4).contains(g));
+        match (gear("hs"), gear("pwm")) {
+            (Some(g), _) => Speed::Hs(g),
+            (_, Some(g)) => Speed::Pwm(g),
+            _ => Speed::Auto,
+        }
+    }
+}
+
 /// The log of the last `init`, for `ufs status`.
 static mut LAST_LOG: Vec<String> = Vec::new();
 
@@ -853,7 +866,7 @@ impl Partition {
     /// are); initializes UFS first if needed.
     pub fn find(name: &str) -> Result<Partition, String> {
         if !ready() {
-            init(Speed::Auto).map_err(|(_, e)| e)?;
+            init(Speed::from_arg(crate::guest::args().get("ufs_speed"))).map_err(|(_, e)| e)?;
         }
         let e = partitions(0)?
             .into_iter()
