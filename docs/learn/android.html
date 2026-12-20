@@ -18,6 +18,7 @@
     <a href="isolation.html">4 Isolation</a>
     <a href="proofs.html">5 Proofs</a>
     <a href="android.html" class="on">6 Android inside</a>
+    <a href="hardware.html">7 On a phone</a>
   </nav>
 </div></header>
 
@@ -201,7 +202,7 @@
 
 <section>
   <h2>The honest story: booting Android the slow way</h2>
-  <p>This is being developed in a cloud container that has no hardware virtualization. So
+  <p>This was developed in a cloud container that has no hardware virtualization. So
     QEMU emulates an Arm phone CPU in software, one instruction at a time, including EL2;
     gen runs on that emulated CPU; and Android runs as a VM under gen. Everything Android
     does is emulated, then trapped to gen, then emulated again. A boot that takes well under
@@ -221,10 +222,10 @@
       <circle cx="30" cy="216" r="7" fill="#1a7f37"/><text x="50" y="220" class="head">system_server starts and scans its apps</text>
       <text x="420" y="214" class="small">needed: Android's timeouts × 20; sensors with no host sensors;</text>
       <text x="420" y="230" class="small">an OEM-lock host stand-in; host-only HALs stopped</text>
-      <circle cx="30" cy="260" r="7" fill="#fff" stroke="#b26a00" stroke-width="2"/><text x="50" y="264" class="head">Boot completed</text>
-      <text x="420" y="264" class="small">in progress</text>
-      <circle cx="30" cy="298" r="7" fill="#fff" stroke="#b26a00" stroke-width="2"/><text x="50" y="302" class="head">The bridge answers gen from inside Android</text>
-      <text x="420" y="302" class="small">next</text>
+      <circle cx="30" cy="260" r="7" fill="#1a7f37"/><text x="50" y="264" class="head">Boot completed (about 33 min guest time)</text>
+      <text x="420" y="264" class="small">needed: a GPU-less display path (SwiftShader), an frp partition</text>
+      <circle cx="30" cy="298" r="7" fill="#1a7f37"/><text x="50" y="302" class="head">The bridge answers gen from inside Android</text>
+      <text x="420" y="302" class="small">needed: apps compiled ahead of time, the right Android user</text>
     </svg>
   </figure>
   <p>Cuttlefish normally runs next to a set of <em>host services</em> on a Linux PC, and
@@ -249,23 +250,30 @@
     Neither showed up with the small Linux guest; it took a system as busy as Android.</p>
 
   <div class="aside">
-    <h4>Where it stands (14 December 2026)</h4>
-    <p>Android's system server gets through its startup under gen, with all of the above.
-      A full boot to "boot completed" and the bridge answering from inside Android have not
-      been confirmed yet. This box will be updated when they are.</p>
+    <h4>Where it stands</h4>
+    <p>On QEMU, Android boots to completion under gen and the bridge answers from inside it.
+      With a sample notes app installed in the guest, a request typed into gen made the model
+      call the app's <code>createNote</code>; gen asked the user on its own permission screen,
+      and after Allow the app inside Android added the note.</p>
   </div>
+  <figure class="shots"><figure style="flex-basis:220px">
+    <img src="../images/android-guest-note.png" alt="gen's screen: メモを追加しました: 牛乳を買う (note added: buy milk)" loading="lazy">
+    <figcaption>gen's screen after the notes app inside the Android guest added the note.</figcaption>
+  </figure></figure>
 
   <h3>On a real phone</h3>
   <p>None of the slowness is inherent. On hardware the CPU does stage 2 and the world switch
     itself. The hypervisor uses only what the Arm architecture defines for EL2 and a GICv3,
-    which phones have. What it needs is a phone that hands the OS control at EL2: a Pixel 6 or
-    later (Google Tensor), not the Pixel 4 that gen's first real-hardware port targets, which
-    starts the OS at EL1.</p>
+    which phones have, and it needs a phone that hands the OS control at EL2. The Pixel 8 does,
+    and gen already runs there (<a href="hardware.html">next chapter</a>). Running Android on
+    it is the work in progress: the phone's CPU is newer than the one QEMU emulates (Armv9,
+    with pointer authentication, SVE2 and MTE), so gen has to decide which of those features a
+    guest may see, and Android's disk images have to come from the phone's own storage.</p>
 </section>
 
 <nav class="pager">
   <a href="proofs.html"><span>Previous</span>← 5. Proofs: Kani, Lean and contracts</a>
-  <a href="../#demo"><span>Now</span>Try the demo →</a>
+  <a href="hardware.html"><span>Next</span>7. On a real phone →</a>
 </nav>
 </main>
 

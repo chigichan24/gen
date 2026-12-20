@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>gen — an OS that generates what you need</title>
-<meta name="description" content="Play with gen, a mobile operating system that ships almost nothing and generates screens and capabilities on demand. The kernel's own Generator, Store and renderer run in your browser.">
+<meta name="description" content="gen is an experimental mobile operating system that ships almost nothing and generates screens and capabilities on demand. It runs on QEMU and a real Pixel 8, and its core runs in your browser.">
 <link rel="stylesheet" href="demo/style.css">
 </head>
 <body>
@@ -15,8 +15,11 @@
     <p class="lede">A mobile OS that ships almost nothing. When you ask for something, it
       generates the screen and the capability that moment needs, keeps what proved useful,
       and lets the rest go.</p>
+    <p class="lede">A new kernel, written from scratch in Rust. It runs on a real Pixel 8,
+      and its core runs right here in your browser.</p>
     <p class="hero-links">
       <a class="button primary" href="#demo">Try it below</a>
+      <a class="button" href="#today">What it does</a>
       <a class="button" href="#how">How it works</a>
       <a class="button" href="learn/">Learn the ideas</a>
       <a class="button" href="https://github.com/chigichan24/gen">Source on GitHub</a>
@@ -25,6 +28,50 @@
 </header>
 
 <main>
+<section id="today" class="wrap prose">
+  <h2>What gen does today</h2>
+  <div class="two">
+    <div>
+      <ul>
+        <li><strong>Generates apps as you use it.</strong> A tap or a typed line goes to a
+          model, which answers with the next screen. A capability that does not exist yet is
+          written as native code, test-run in a box, repaired when it fails, and kept.</li>
+        <li><strong>Runs on a real phone.</strong> On a Pixel 8, gen boots from RAM (nothing
+          is installed), draws on the panel, reads touch and keys, and talks to a computer
+          over USB. A tap on the phone has generated a working app there.</li>
+        <li><strong>Lets an agent test it alone.</strong> gen speaks the adb protocol, so
+          Claude can take screenshots, tap, read memory and reboot the phone into a new build,
+          with nobody touching it.</li>
+      </ul>
+    </div>
+    <figure style="margin:0">
+      <img src="images/pixel8-home.jpg" alt="gen's home screen on a Pixel 8: Nothing is installed. Say what you need." loading="lazy">
+    </figure>
+  </div>
+  <ul>
+    <li><strong>Keeps generated code in a box,</strong> with the isolation rules proved for
+      every input (Kani), and for some Functions a machine-checked proof (Lean) that the code
+      does what was asked.</li>
+    <li><strong>Leaves permissions to you.</strong> Apps run only after you allow them, on a
+      screen that gen draws itself and the model cannot imitate.</li>
+    <li><strong>Calls real Android apps.</strong> gen's own hypervisor runs Android as a
+      virtual machine and calls the AppFunctions of the apps inside it (on QEMU today).</li>
+    <li><strong>Gets Chinese, Japanese and Korean right,</strong> each with its own glyphs,
+      and stays compatible with A2UI and AppFunctions, checked on every push.</li>
+  </ul>
+  <h3>Where it is going</h3>
+  <ul>
+    <li><strong>Android on the phone:</strong> the Android guest that boots under gen on QEMU,
+      running on the Pixel 8.</li>
+    <li><strong>A model on the device:</strong> today the model runs on a computer, behind one
+      small interface that an on-device model can take over.</li>
+    <li><strong>The rest of a phone,</strong> each piece built when something needs it.</li>
+  </ul>
+  <p>Details: <a href="https://github.com/chigichan24/gen/blob/main/docs/status.md">what works
+    where</a>. To understand the ideas from the ground up, read
+    <a href="learn/">Learn how gen works</a>.</p>
+</section>
+
 <section id="demo" class="wrap">
   <h2>Try it</h2>
   <p class="intro">This is not a mock-up. The kernel's own Rust code for the
@@ -208,20 +255,21 @@
 
   <h3>What is real on this page</h3>
   <table>
-    <thead><tr><th>Part</th><th>On the device (QEMU, AArch64)</th><th>On this page</th></tr></thead>
+    <thead><tr><th>Part</th><th>On the device (QEMU or Pixel 8)</th><th>On this page</th></tr></thead>
     <tbody>
       <tr><td>Generator, registry, Store, A2UI renderer, fonts</td><td>Rust, in the kernel</td><td>The same files, compiled to WebAssembly</td></tr>
       <tr><td>Cells</td><td>Native code at EL0, isolated by the MMU</td><td>The same bytes, in an AArch64 interpreter with the same window and system calls</td></tr>
-      <tr><td>Assembler</td><td>clang on the host, through the bridge</td><td>Bytes assembled by clang when the site was built; Cells from a live model go through a small AArch64 assembler in JavaScript whose output is checked against clang</td></tr>
-      <tr><td>Model</td><td>Fake, manual or Claude, through the host bridge</td><td>The fake model in JavaScript, or Claude with your key</td></tr>
-      <tr><td>Disk</td><td>virtio-blk</td><td>localStorage</td></tr>
-      <tr><td>Display</td><td>virtio-gpu framebuffer</td><td>The same pixels, on a canvas</td></tr>
+      <tr><td>Assembler</td><td>clang on the host, through the model bridge</td><td>Bytes assembled by clang when the site was built; Cells from a live model go through a small AArch64 assembler in JavaScript whose output is checked against clang</td></tr>
+      <tr><td>Model</td><td>Fake, manual or Claude, on a computer, reached over virtio-console or USB</td><td>The fake model in JavaScript, or Claude with your key</td></tr>
+      <tr><td>Disk</td><td>virtio-blk (QEMU)</td><td>localStorage</td></tr>
+      <tr><td>Display</td><td>virtio-gpu, or the phone's framebuffer</td><td>The same pixels, on a canvas</td></tr>
     </tbody>
   </table>
 
   <p class="more">Go deeper in <a href="learn/">Learn how gen works</a>, or read the repository:
     <a href="https://github.com/chigichan24/gen/blob/main/docs/concepts.md">concepts</a>,
-    <a href="https://github.com/chigichan24/gen/blob/main/docs/roadmap.md">roadmap</a>,
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/status.md">status</a>,
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/hardware.md">Pixel 8</a>,
     <a href="https://github.com/chigichan24/gen/blob/main/docs/compatibility.md">compatibility</a>,
     <a href="https://github.com/chigichan24/gen/blob/main/docs/text.md">text</a>. This page is
     built from <a href="https://github.com/chigichan24/gen/tree/main/site"><code>site/</code></a>.</p>

@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7. On a real phone — Learn gen</title>
+<meta name="description" content="How an operating system written from scratch gets onto a Pixel 8: booting from RAM, the screen the bootloader leaves, drivers for touch and USB, and a debug bridge that lets an agent test the phone alone.">
+<link rel="stylesheet" href="../demo/style.css">
+</head>
+<body class="learn">
+<header class="topbar"><div class="wrap">
+  <a class="home" href="../">gen</a>
+  <nav>
+    <a href="./">Learn</a>
+    <a href="idea.html">1 The idea</a>
+    <a href="a2ui.html">2 Screens</a>
+    <a href="appfunctions.html">3 Capabilities</a>
+    <a href="isolation.html">4 Isolation</a>
+    <a href="proofs.html">5 Proofs</a>
+    <a href="android.html">6 Android inside</a>
+    <a href="hardware.html" class="on">7 On a phone</a>
+  </nav>
+</div></header>
+
+<main class="wrap prose">
+<div class="chapter-head">
+  <h1>7. On a real phone</h1>
+  <p class="lede">Everything so far ran on QEMU, a machine made of software. A phone is
+    different: nobody documents it for you, and every device needs a driver. This chapter is
+    about getting gen onto a Google Pixel 8, and about letting an agent test it there.</p>
+</div>
+
+<section>
+  <h2>Booting without installing</h2>
+  <p>When a phone starts, a chain of firmware runs before any operating system: the boot ROM,
+    then bootloaders, the last of which on a Pixel is called ABL. ABL loads a <em>boot
+    image</em>, a file holding the kernel, and jumps to it. Normally the boot image comes from
+    the phone's storage. With the bootloader unlocked, ABL can also take one over USB and run
+    it from RAM, without writing anything: <code>fastboot boot</code>.</p>
+  <p>That is how gen runs on the phone. A tool takes the phone's own stock boot image and
+    replaces only the kernel inside it with gen, so ABL sees a boot image in exactly the format
+    it expects. Restart the phone and it is Android again, as if nothing happened.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 120" role="img" aria-label="Boot chain: boot ROM, bootloaders, ABL, then gen, loaded over USB into RAM">
+      <rect class="box" x="10" y="30" width="130" height="50" rx="6"/><text x="75" y="60" text-anchor="middle">boot ROM</text>
+      <rect class="box" x="170" y="30" width="150" height="50" rx="6"/><text x="245" y="60" text-anchor="middle">bootloaders</text>
+      <rect class="box" x="350" y="30" width="150" height="50" rx="6"/><text x="425" y="52" text-anchor="middle">ABL</text><text x="425" y="70" text-anchor="middle" class="small">fastboot over USB</text>
+      <rect class="gen" x="560" y="30" width="290" height="50" rx="6"/><text x="705" y="52" text-anchor="middle" class="head">gen, in RAM</text><text x="705" y="70" text-anchor="middle" class="small">nothing written to storage</text>
+      <path class="line" d="M140,55 H166 M320,55 H346 M500,55 H556"/>
+      <text x="530" y="104" text-anchor="middle" class="small">fastboot boot gen-boot.img</text>
+    </svg>
+  </figure>
+  <p>The Pixel 8 matters for one more reason: it starts the operating system at EL2, the
+    level a hypervisor needs (chapter 6). Many phones keep EL2 for the vendor's own code.</p>
+</section>
+
+<section>
+  <h2>What the phone gives you, and what it does not</h2>
+  <p>On QEMU every device is a simple, documented virtual one. On the phone gen found three
+    kinds of hardware:</p>
+  <table>
+    <thead><tr><th>Kind</th><th>Example</th><th>What gen does</th></tr></thead>
+    <tbody>
+      <tr><td>Left running by the bootloader</td><td>The screen: ABL draws its warning into a
+        framebuffer in memory and leaves the panel on.</td><td>Draws into that same memory, and
+        tells the panel to refresh after each frame, because this panel only shows memory when
+        told to.</td></tr>
+      <tr><td>Must be kept happy</td><td>Two watchdogs that restart the phone if nobody
+        touches them for 30 s.</td><td>Pets them on every timer tick.</td></tr>
+      <tr><td>Needs a real driver</td><td>The touch controller on an SPI bus; the USB
+        controller and its PHY; the power and volume keys.</td><td>Drives them itself, with
+        the register sequences that mainline Linux uses on the same chip as a guide.</td></tr>
+    </tbody>
+  </table>
+  <p>The Pixel 8's chip is not documented in public. Its addresses come from community device
+    trees and were confirmed on the phone one by one. A wrong guess usually looks the same: a
+    black screen, or the phone restarting into Android. So each step was checked first on QEMU
+    or in an emulator (the same display path, the same boot image format, the same memory
+    layout with its isolation proofs), and only the last unknowns were left for the phone.</p>
+</section>
+
+<section>
+  <h2>A generated app on the phone</h2>
+  <figure class="shots"><figure style="flex-basis:320px">
+    <img src="../images/pixel8-home.jpg" alt="gen's home screen on a Pixel 8: Nothing is installed. Say what you need." loading="lazy">
+    <figcaption>gen's home screen on a Pixel 8.</figcaption>
+  </figure></figure>
+  <p>The model does not run on the phone yet. Instead the phone reaches it over the USB cable:
+    a tap goes from the touch screen to gen's Generator, over USB to a model on a computer, and
+    the answer comes back as A2UI that gen draws. A tap on the home screen generated a working
+    tap counter this way. Nothing in gen changed for that: the Generator does not care how far
+    away the model is (chapter 1).</p>
+</section>
+
+<section>
+  <h2>Letting an agent test it alone</h2>
+  <p>Working on a phone used to mean a person in the loop: hold a button to reach the
+    bootloader, boot the new build, look at the screen, tap, describe what happened. gen
+    removes the person. It speaks the protocol of <em>adb</em>, the Android Debug Bridge, over
+    USB, so the stock <code>adb</code> tool on a computer treats it like an Android phone:</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 860 150" role="img" aria-label="The test loop: reboot to bootloader, fastboot boot, wait for adb, screenshot, tap, then again">
+      <rect class="box" x="10" y="40" width="150" height="56" rx="6"/><text x="85" y="62" text-anchor="middle" class="mono">adb reboot</text><text x="85" y="80" text-anchor="middle" class="mono">bootloader</text>
+      <rect class="box" x="190" y="40" width="150" height="56" rx="6"/><text x="265" y="62" text-anchor="middle" class="mono">fastboot boot</text><text x="265" y="80" text-anchor="middle" class="small">the new build</text>
+      <rect class="box" x="370" y="40" width="150" height="56" rx="6"/><text x="445" y="62" text-anchor="middle" class="mono">screencap</text><text x="445" y="80" text-anchor="middle" class="small">look at the screen</text>
+      <rect class="box" x="550" y="40" width="150" height="56" rx="6"/><text x="625" y="62" text-anchor="middle" class="mono">input tap</text><text x="625" y="80" text-anchor="middle" class="small">act on it</text>
+      <rect class="gen" x="730" y="40" width="120" height="56" rx="6"/><text x="790" y="62" text-anchor="middle">fix the code</text><text x="790" y="80" text-anchor="middle" class="small">and go again</text>
+      <path class="line" d="M160,68 H186 M340,68 H366 M520,68 H546 M700,68 H726"/>
+      <path class="line dash" d="M790,96 V126 H85 V100"/>
+      <text x="440" y="142" text-anchor="middle" class="small">about 66 s per round, nobody at the phone</text>
+    </svg>
+  </figure>
+  <p>That is enough for Claude to run the whole loop by itself: build, boot, look, tap, read
+    the kernel log or a piece of memory, and boot again. The same bridge works on QEMU, so a
+    test can be written once and run in both places.</p>
+  <div class="aside">
+    <h4>Why this is safe enough</h4>
+    <p>A bridge that reads and writes any memory breaks every isolation guarantee from
+      chapter 4. It is a development tool: on QEMU it is off unless asked for, and it is meant
+      to stay out of any build a person uses as their phone.</p>
+  </div>
+</section>
+
+<section>
+  <h2>What is next</h2>
+  <ul>
+    <li><strong>Android on the phone.</strong> The guest from chapter 6, under gen's
+      hypervisor on the Pixel 8, where the CPU does in hardware what QEMU spent half an hour
+      emulating.</li>
+    <li><strong>A model on the phone,</strong> so gen no longer needs a computer at the other
+      end of the cable.</li>
+    <li><strong>The rest of a phone:</strong> storage, so generated Cells survive a restart
+      here too; typing on the phone; the network. Each one built when something needs it.</li>
+  </ul>
+</section>
+
+<nav class="pager">
+  <a href="android.html"><span>Previous</span>← 6. Running Android inside gen</a>
+  <a href="../#demo"><span>Now</span>Try the demo →</a>
+</nav>
+</main>
+
+<footer class="wrap">
+  <p>More in the repository: <a href="https://github.com/chigichan24/gen/blob/main/docs/hardware.md">running gen on a Pixel 8</a>,
+    <a href="https://github.com/chigichan24/gen/blob/main/docs/debug-bridge.md">the debug bridge</a>.</p>
+</footer>
+</body>
+</html>
