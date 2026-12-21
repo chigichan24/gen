@@ -356,7 +356,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   functions                 the Functions gen holds, and the provider's state
   guest stats|console [N]|type TEXT   the guest's time, disk, console
   ufs init [hsN|pwmN]|status|gpt N|cap N|read N LBA BLOCKS   the Pixel 8's storage, read-only
-  i2c BUS up|state|scan|read ADDR REG[/16] N|write ADDR REG[/16] BYTE..   the Pixel 8's I2C buses
+  i2c BUS up|state|scan|read ADDR REG[/16] N|write ADDR REG[/16] BYTE..|w16|w8 ADDR (REG VAL|d US)..   the Pixel 8's I2C buses
   campower state|pmic|sensor wide|main|front   the Pixel 8's camera power (S2MPG15 LDO12S/GPIOs, SLG51002 on i2c14)
   pmic read BUS BLOCK REG|update BUS BLOCK REG VALUE MASK   PMIC registers via ACPM (bus 0 S2MPG14, 1 S2MPG15)
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
