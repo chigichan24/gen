@@ -66,6 +66,11 @@ ISP_CONFIG = lambda ch: 0x40 + 0x10 * ch
 ISP_RESOL = lambda ch: 0x44 + 0x10 * ch
 FRM_CNT = lambda ch: 0x500 + 4 * ch
 LRTE_CONFIG, DBG_OPTION = 0x600, 0x690
+# LRTE_CONFIG: stock's value, or the packet-delimiter (EPD) enable with both
+# spacer fields at their reset value. A C-PHY sensor that ends its packets
+# with LRTE delimiters (the GN2 does) gives frame starts and nothing else
+# without it (omamobile google,lrte-packet-delimiters).
+LRTE_DEFAULT, LRTE_EPD = 0x7FFF, 0xFFFF_7FFF
 INT0_ERRORS = 0x7F | (0xFFF << 12)
 INT1_FS, INT1_FE, INT1_ERRORS = 1 << 2, 1 << 1, 0xF << 3
 
@@ -214,7 +219,7 @@ def phy_all_on(sections, rate, cphy=False):
             run_block(ops, cols, 1, clk + LANE * (i + 1))
 
 
-def link_on(link, lanes, width, height, cphy=False):
+def link_on(link, lanes, width, height, cphy=False, epd=False):
     b = link_base(link)
     poke(b + CMN_CTRL, peek(b + CMN_CTRL) | 2)  # soft reset
     time.sleep(0.002)
@@ -228,7 +233,7 @@ def link_on(link, lanes, width, height, cphy=False):
         vc = 0 if used else 15
         poke(b + ISP_CONFIG(ch), (dt << 2) | (3 << 12) | (vc << 16))
         poke(b + ISP_RESOL(ch), (height << 16 | width) if used else 0)
-    poke(b + LRTE_CONFIG, 0x7FFF)
+    poke(b + LRTE_CONFIG, LRTE_EPD if epd else LRTE_DEFAULT)
     poke(b + UPD_SDW, 0xF)
     poke(b + INT_MSK0, INT0_ERRORS)
     poke(b + INT_MSK1, INT1_FS | INT1_FE | INT1_ERRORS)
@@ -330,6 +335,8 @@ def main():
     ap.add_argument("--link", type=int, default=0)
     ap.add_argument("--all", action="store_true", help="every PHY slave and all 12 links at once")
     ap.add_argument("--cphy", action="store_true", help="C-PHY: --lanes are trios (at most 3), --rate in Msps (with --all)")
+    ap.add_argument("--lrte-epd", action="store_true",
+                    help="expect LRTE packet delimiters (C-PHY sensors such as the GN2)")
     ap.add_argument("--lanes", type=int, default=4)
     ap.add_argument("--rate", type=int, default=1440, help="Mbps a lane")
     ap.add_argument("--width", type=int, default=4080)
@@ -363,7 +370,7 @@ def main():
         lanes = min(args.lanes, 3) if args.cphy else args.lanes
         phy_all_on(load_phy(args.phy), args.rate, args.cphy)
         for n in range(12):
-            link_on(n, lanes, args.width, args.height, args.cphy)
+            link_on(n, lanes, args.width, args.height, args.cphy, args.lrte_epd)
         print("all slaves and links on")
         return
     if args.state_only:
@@ -372,7 +379,7 @@ def main():
     if args.link not in LAYOUT or not args.phy:
         sys.exit(f"--phy is needed, and --link one of {sorted(LAYOUT)}")
     phy_on(load_phy(args.phy), args.link, args.lanes, args.rate)
-    link_on(args.link, args.lanes, args.width, args.height)
+    link_on(args.link, args.lanes, args.width, args.height, epd=args.lrte_epd)
     state(args.link)
 
 
