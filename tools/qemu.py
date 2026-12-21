@@ -17,6 +17,8 @@ Examples:
                                                   # provider (docs/providers.md)
   tools/qemu.py --model fake --provider /tmp/p.sock  # with a provider that
                                                   # listens on that socket
+  tools/qemu.py --model fake --registry ../gen-registry  # offer Functions
+                                                  # from a registry (docs/registry.md)
   tools/qemu.py --bridge 5555 --interactive       # with the debug bridge:
                                                   # adb connect 127.0.0.1:5555
                                                   # (docs/debug-bridge.md)
@@ -166,11 +168,17 @@ def main():
                     help="a frame source for camera#capture (docs/camera.md): 'stub' for "
                          "tools/camera_stub.py's test card, or the Unix socket a gen-camera "
                          "source listens on")
+    ap.add_argument("--registry", metavar="DIR|URL",
+                    help="offer Functions from this registry on a function fault (docs/registry.md)")
     ap.add_argument("--bridge", type=int, metavar="PORT",
                     help="serve gen's debug bridge (adb) on 127.0.0.1:PORT")
     args = ap.parse_args()
     if args.guest or args.guest_initrd:
         args.el2 = True
+    if args.registry:
+        if not args.model:
+            ap.error("--registry needs --model: registries are reached through the model bridge")
+        model_bridge.REGISTRY = args.registry
     if args.provider and not args.model:
         ap.error("--provider needs --model: the provider link is the second console")
 

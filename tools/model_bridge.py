@@ -4,10 +4,15 @@
 The kernel sends one JSON line per request over virtio-console:
   {"type": "complete", "id": 1, "system": "...", "messages": [{"role", "content"}]}
   {"type": "assemble", "id": 2, "source": "...AArch64 assembly..."}
+  {"type": "registry_find", "id": 3, "function": "dice#roll"}
 and gets back:
   {"type": "completion", "id": 1, "text": "..."}
   {"type": "assembled", "id": 2, "code": "<hex machine code>"}
+  {"type": "bundles", "id": 3, "bundles": [...signed bundles, newest first...]}
   {"type": "error", "id": N, "error": "..."}
+
+A Function registry (docs/registry.md) is offered when GEN_REGISTRY names
+one, a directory or an https URL; tools/qemu.py sets it from --registry.
 
 Assembling needs clang (any recent one targets AArch64) or GNU
 aarch64-linux-gnu-as. The assembler lives on the host for now; it is a
@@ -32,6 +37,12 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pcc  # noqa: E402  proof-carrying Cells
+import registry  # noqa: E402  Function registries
+
+# Where registry_find looks: a registry directory or URL, or None.
+REGISTRY = os.environ.get("GEN_REGISTRY") or None
+# GEN_BRIDGE_LOG=1 prints every request and reply type on stderr.
+LOG = bool(os.environ.get("GEN_BRIDGE_LOG"))
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -434,10 +445,16 @@ def serve(conn, complete):
             if not line.strip():
                 continue
             req = json.loads(line)
+            if LOG:
+                print(f"[model bridge] <- {req['type']} {req['id']}", file=sys.stderr, flush=True)
             try:
                 if req["type"] == "assemble":
                     code = assemble(req["source"])
                     reply = {"type": "assembled", "id": req["id"], "code": code.hex()}
+                elif req["type"] == "registry_find":
+                    # Only fetches: gen checks every bundle (kernel/src/registry.rs).
+                    bundles = registry.find(REGISTRY, req["function"]) if REGISTRY else []
+                    reply = {"type": "bundles", "id": req["id"], "bundles": bundles}
                 elif req["type"] == "specs":
                     reply = {"type": "specs", "id": req["id"], "specs": pcc.descriptions()}
                 elif req["type"] == "spec":
@@ -459,6 +476,8 @@ def serve(conn, complete):
             except Exception as e:  # report every failure to the kernel
                 reply = {"type": "error", "id": req["id"], "error": str(e)}
             conn.sendall((json.dumps(reply) + "\n").encode())
+            if LOG:
+                print(f"[model bridge] -> {reply['type']} {reply['id']}", file=sys.stderr, flush=True)
 
 
 def make_manual_complete(directory):
