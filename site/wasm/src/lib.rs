@@ -50,6 +50,8 @@ mod isolation;
 mod permission;
 #[path = "../../../kernel/src/photo.rs"]
 mod photo;
+#[path = "../../../kernel/src/registry.rs"]
+mod registry;
 #[path = "../../../kernel/src/store.rs"]
 mod store;
 

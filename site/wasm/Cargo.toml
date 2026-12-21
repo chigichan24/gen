@@ -17,6 +17,8 @@ libm = "0.2"
 ttf-parser = { version = "0.25", default-features = false, features = ["no-std-float"] }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false }
+ed25519-compact = { version = "2", default-features = false }
 
 [profile.release]
 opt-level = "s"

@@ -25,6 +25,12 @@ pub trait Toolchain {
         None
     }
 
+    /// Bundles a Function registry offers for `id` (docs/registry.md). The
+    /// demo has no registry.
+    fn registry_find(&mut self, _id: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Functions that have a spec, with a one-line description each, so the
     /// Generator can call them with the right arguments before they exist.
     fn specs(&mut self) -> Vec<(String, String)> {
