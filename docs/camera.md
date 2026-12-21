@@ -199,14 +199,34 @@ Steps, each checked on the phone over adb (`adb shell i2c ...`,
      (7.5 a second at 450 Msps), and the PHY and links stay set between
      sessions: the next one only starts the sensor again.
 
-   Left: the stock rate (INT DVFS and the front end's clock), and the front
-   and ultra wide cameras.
+   - The front 3J1 is on CSIS link 6: D-PHY, four lanes on PHY slave
+     0x3100 with slave 0x3600's clock lane (reset bits 5 and 6), found by
+     setting every link and watching which counts frames. Its HAL mode
+     1920x1368 (2x2 binned) runs at 1665 Mbps a lane stock; with the
+     output clock halved (0x0312 = 2, 0x0342 doubled) and the link at
+     832 Mbps it arrives without an error. Unlike the GN2's C-PHY link,
+     its link takes no frame after the sensor stops and starts again
+     until the PHY and link are set afresh.
+   - The 3J1's tables come from the Pixel 8's HAL with omamobile's
+     `tools/extract-camera-data --sensor s5k3j1`, changed for the zuma
+     HAL: it is built without PAC/BTI (the model-ID function is a bare
+     `mov w0, #0x30a1; ret`, the selectors forward through x1, not x16),
+     its settings object is found from its virtual table rather than its
+     callers, its mode records are 1256 bytes (pixel rate at 0x148), and
+     one mode's record names 60 fps where the registers give 59.3. The
+     init list is the one the HAL's 0x948660 returns (370 writes).
+
+   Left: the stock rate (INT DVFS and the front end's clock), and the ultra
+   wide camera.
 5. Done: gen develops the frame and `camera#capture` uses the main camera
-   when no frame source is connected (`kernel/src/zuma_csis.rs`,
+   (and the front one, `"camera": "front"`) when no frame source is
+   connected (`kernel/src/zuma_csis.rs`,
    `kernel/src/develop.rs`). The tables stay off the repository and out of
    gen's image: after each boot, `tools/camtable.py DIR` hands them over
-   the debug bridge (`gn2-init.txt`, `gn2-mode.txt`, `zuma-dcphy.bin`),
-   and until then the camera is not offered. `adb shell camera shoot`
+   the debug bridge (`gn2-init.txt`, `gn2-mode.txt`, `3j1-init.txt`,
+   `3j1-mode.txt`, `zuma-dcphy.bin`), and until then a camera is not
+   offered. `adb shell camera shoot front` takes one with the front camera
+   (about 0.2 s, fixed focus). `adb shell camera shoot`
    takes a photo into the album; on the first one gen powers the sensor
    and loads its lists (a few seconds), then sets the PHY and link 1,
    lets LoCH 0 write one frame to 0x941000000, and develops it: one pixel
@@ -228,7 +248,7 @@ Steps, each checked on the phone over adb (`adb shell i2c ...`,
 
 ## Next
 
-- The Pixel 8's main camera at its stock rate, and the other two cameras
+- The Pixel 8's cameras at their stock rates, and the ultra wide camera
   (step 4's "Left").
 - Lean, where gen-camera's Functions are published: Cells that use the
   camera go to gen-registry like any other, with their proofs (see the
