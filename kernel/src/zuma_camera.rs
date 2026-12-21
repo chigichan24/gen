@@ -17,7 +17,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::zuma::{delay_us, Acpm, Pin, Pmic};
+use crate::zuma::{delay_us, Acpm, Dvfs, Pin, Pmic};
 
 fn r32(addr: usize) -> u32 {
     // SAFETY: CMU_TOP is a device block in the mapped GiB.
@@ -383,6 +383,32 @@ pub fn pmic_command(args: &[&str]) -> String {
         (Some(&"update"), &[bus, block, reg, value, mask]) if bus < 16 && block < 16 && reg < 256 && value < 256 && mask < 256 => {
             let ok = p.update_in(bus, block, reg as u8, value as u8, mask as u8);
             format!("{} -> {}", if ok { "ok" } else { "refused" }, hex(p.read_in(bus, block, reg as u8)))
+        }
+        _ => String::from(usage),
+    }
+}
+
+/// `dvfs get DOMAIN` / `dvfs set DOMAIN KHZ`: an ACPM DVFS domain's rate
+/// (zuma: MIF 0, INT 1, INTCAM 10, CAM 12; see `zuma::Dvfs`). `set` asks
+/// the firmware for a new operating point, voltage included.
+pub fn dvfs_command(args: &[&str]) -> String {
+    let num = |s: &str| match s.strip_prefix("0x") {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    };
+    let usage = "dvfs get DOMAIN [DOMAIN..] | dvfs set DOMAIN KHZ";
+    let nums: Option<Vec<u32>> = args.iter().skip(1).map(|a| num(a)).collect();
+    let Some(n) = nums else { return String::from(usage) };
+    let Some(acpm) = Acpm::dvfs() else { return String::from("dvfs: no usable ACPM DVFS channel") };
+    let mut d = Dvfs(acpm);
+    let khz = |v: Option<u32>| v.map_or(String::from("no answer"), |k| format!("{k} kHz"));
+    match (args.first(), n.as_slice()) {
+        (Some(&"get"), domains) if !domains.is_empty() && domains.iter().all(|&x| x < 17) => {
+            domains.iter().map(|&x| format!("domain {x}: {}", khz(d.get(x)))).collect::<Vec<_>>().join("\n")
+        }
+        (Some(&"set"), &[domain, rate]) if domain < 17 => {
+            let answer = d.set(domain, rate).map_or(String::from("no answer"), |w| format!("{w:#x}"));
+            format!("domain {domain} <- {rate} kHz: answer {answer}, now {}", khz(d.get(domain)))
         }
         _ => String::from(usage),
     }

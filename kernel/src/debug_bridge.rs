@@ -362,6 +362,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   i2c BUS up|state|scan|read ADDR REG[/16] N|write ADDR REG[/16] BYTE..|w16|w8 ADDR (REG VAL|d US)..   the Pixel 8's I2C buses
   campower state|pmic|sensor wide|main|front   the Pixel 8's camera power (S2MPG15 LDO12S/GPIOs, SLG51002 on i2c14)
   pmic read BUS BLOCK REG|update BUS BLOCK REG VALUE MASK   PMIC registers via ACPM (bus 0 S2MPG14, 1 S2MPG15)
+  dvfs get DOMAIN..|set DOMAIN KHZ   ACPM DVFS rates (MIF 0, INT 1, INTCAM 10, CAM 12; set changes a voltage)
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
 
@@ -494,6 +495,7 @@ impl Services for Commands<'_> {
             ["i2c", rest @ ..] => text(i2c_command(rest)),
             ["campower", rest @ ..] => text(campower_command(rest)),
             ["pmic", rest @ ..] => text(pmic_command(rest)),
+            ["dvfs", rest @ ..] => text(dvfs_command(rest)),
             ["reboot", rest @ ..] => reboot(rest.first() == Some(&"bootloader")),
             [cmd, ..] => text(format!("{cmd}: not a gen command; run `adb shell help`")),
         }
@@ -635,6 +637,17 @@ fn pmic_command(args: &[&str]) -> String {
 #[cfg(not(feature = "board-pixel8"))]
 fn pmic_command(_: &[&str]) -> String {
     String::from("pmic: only on the Pixel 8")
+}
+
+/// `dvfs ...`: ACPM DVFS domain rates (`zuma_camera`).
+#[cfg(feature = "board-pixel8")]
+fn dvfs_command(args: &[&str]) -> String {
+    crate::zuma_camera::dvfs_command(args)
+}
+
+#[cfg(not(feature = "board-pixel8"))]
+fn dvfs_command(_: &[&str]) -> String {
+    String::from("dvfs: only on the Pixel 8")
 }
 
 /// `ufs init`, `ufs gpt LUN`, `ufs cap LUN`, `ufs read LUN LBA BLOCKS`
