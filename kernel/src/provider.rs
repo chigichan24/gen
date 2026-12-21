@@ -23,6 +23,7 @@
 //! hello, gen runs exactly as before.
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -231,6 +232,17 @@ fn instructions(f: &appfunctions::AppFunction, components: Option<&appfunctions:
         _ => alloc::format!("Returns {returns}."),
     };
     if description.is_empty() { returned } else { alloc::format!("{description} {returned}") }
+}
+
+/// One line on the external provider, for the debug bridge.
+pub fn status() -> String {
+    // SAFETY: as in `provider`.
+    let pending = unsafe { (*(&raw const PENDING)).is_some() };
+    match provider() {
+        Some(p) => format!("provider: {}{}, attached", p.name, if p.guest { " (in the guest)" } else { "" }),
+        None if pending => String::from("provider: in the guest, not up yet (gen says hello every 10 s)"),
+        None => String::from("provider: none"),
+    }
 }
 
 /// Execute `id` in `package` on the provider. `args` is a JSON object.

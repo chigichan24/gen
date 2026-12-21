@@ -318,6 +318,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   smc [--el2] FID [X1..X4]  call the secure monitor and show x0..x3 (may hang);
                             --el2 makes the call from gen's hypervisor
   pmu-poke ADDR VALUE       write a PMU register through the secure monitor (Pixel 8)
+  functions                 the Functions gen holds, and the provider's state
   guest stats|console [N]|type TEXT   the guest's time, disk, console
   ufs init [hsN|pwmN]|status|gpt N|cap N|read N LBA BLOCKS   the Pixel 8's storage, read-only
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
@@ -435,12 +436,29 @@ impl Services for Commands<'_> {
                 _ => text("memdump: ADDR and LEN are numbers, LEN at most 64 MiB"),
             },
             ["guest", rest @ ..] => text(guest_command(rest)),
+            ["functions"] => text(functions_text()),
             #[cfg(feature = "board-pixel8")]
             ["ufs", rest @ ..] => text(ufs_command(rest)),
             ["reboot", rest @ ..] => reboot(rest.first() == Some(&"bootloader")),
             [cmd, ..] => text(format!("{cmd}: not a gen command; run `adb shell help`")),
         }
     }
+}
+
+/// `functions`: every Function gen holds, and the external provider.
+fn functions_text() -> String {
+    let mut lines: Vec<String> = crate::function::registry()
+        .iter()
+        .map(|f| {
+            let from = match &f.implementation {
+                crate::function::Implementation::External { package } => package.as_str(),
+                _ => "gen",
+            };
+            format!("{} ({from}{})", f.id, if f.enabled { "" } else { ", disabled" })
+        })
+        .collect();
+    lines.push(crate::provider::status());
+    lines.join("\n")
 }
 
 /// `guest stats`: where the guest's time goes and its disk traffic;

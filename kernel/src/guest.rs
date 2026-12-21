@@ -329,6 +329,12 @@ fn guest_disk() -> Option<alloc::boxed::Box<dyn crate::overlay::Storage>> {
 /// priority warning or above, or from the services that tell how far
 /// Android's boot has come.
 fn android_log_worth_printing(line: &str) -> bool {
+    // The HALs a phone has and gen's guest does not (NFC, radio, UWB,
+    // Bluetooth, Thread) are looked up again every second: not worth gen's
+    // log.
+    if line.contains("Could not find") || line.contains("is not supported") {
+        return false;
+    }
     let mut fields = line.split_whitespace().skip(4);
     let priority = fields.next().unwrap_or("");
     let tag = fields.next().unwrap_or("");
