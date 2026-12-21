@@ -49,8 +49,15 @@ const EXECUTE_TICKS: u64 = 30 * TICK_HZ;
 /// The first call of an app in an emulated guest starts its process and
 /// verifies its code as it runs, which took about a minute on QEMU.
 const GUEST_EXECUTE_TICKS: u64 = 120 * TICK_HZ;
-/// How long a guest provider may take to boot and answer its first hello.
+/// How long gen waits at boot for a guest provider's first hello before
+/// it goes on and keeps asking while idle. On QEMU the small Linux guest
+/// answers within this (tests count on it); on the Pixel 8 the Android
+/// guest needs minutes, and the phone's USB (adb) only comes up after
+/// this wait, so it is short there.
+#[cfg(not(feature = "board-pixel8"))]
 const GUEST_BOOT_TICKS: u64 = 60 * TICK_HZ;
+#[cfg(feature = "board-pixel8")]
+const GUEST_BOOT_TICKS: u64 = 5 * TICK_HZ;
 
 struct Provider {
     name: String,

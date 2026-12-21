@@ -314,15 +314,17 @@ On the Pixel 8 gen enters at EL2, and its SMCs already pass through
    (`tools/pixel8_bootimg.py --args`) gives the guest that partition of
    LUN 0 as its virtio disk; its writes stay in gen's RAM (`overlay.rs`),
    so the phone is never changed. The busybox guest reads the phone's
-   `super` partition this way, with the link at HS-G4 (about 4.5 MB/s
-   for the guest so far).
+   `super` partition this way, with the link at HS-G4. gen copies each
+   transfer out of its DMA buffer through a cached view
+   (`mmu::with_cached_view`): read as device memory the same copy cost
+   about 1 ms per 8 KiB and capped the guest at 4.5 MB/s.
 5. **Android, then a real app's AppFunction.** Done. The Cuttlefish disk
    (`cf_disk.py`, as an Android sparse image) is flashed to the phone's
    `userdata` partition, which erases the phone's own Android data, and
    gen boots with `gen.guest_disk=userdata`: the one partition gen may
    write (`ufs::WRITABLE`). Android boots to `sys.boot_completed`, the
-   bridge attaches (about 8 minutes from `fastboot boot`, most of it disk
-   reads at about 4.5 MB/s), and "メモを追加して" on the phone goes
+   bridge attaches (about 3.5 minutes from `fastboot boot`; the guest's
+   own CPU time is most of it, its disk reads take about 6 s), and "メモを追加して" on the phone goes
    through gen's permission screen to `createNote` in the sample notes app
    inside Android. The first boot after flashing took longer than an hour
    (first-boot work on one CPU). Android runs headless; gen keeps the

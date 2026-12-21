@@ -27,8 +27,8 @@ the phone, and it is driven from a Mac over the USB cable.
 - **Storage, read-only.** gen brings up the phone's UFS flash itself and
   reads it with SCSI READ (10); it never writes it. A guest gets a
   partition as its disk (`gen.guest_disk=super`), with its writes kept in
-  gen's RAM. The link runs at HS-G4 rate B on two lanes; a guest reads
-  about 4.5 MB/s so far (gen's side is the limit, not the link).
+  gen's RAM. The link runs at HS-G4 rate B on two lanes; Android's boot
+  reads about 900 MiB in 6 s.
 
 - **Android inside gen.** Cuttlefish Android runs as a guest under gen's
   hypervisor, from the phone's `userdata` partition, and a request on the
