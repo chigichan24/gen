@@ -68,8 +68,13 @@ const AUTO_READ: u32 = 1 << 16;
 const AUTO_STOP: u32 = 1 << 17;
 const AUTO_RUN: u32 = 1 << 31;
 const TIMEOUT_EN: u32 = 1 << 31;
-const TRANS_NO_DEV_ACK: u32 = 1 << 2;
-const TRANS_NO_DEV: u32 = 1 << 3;
+/// INT_STATUS: the target did not acknowledge (`HSI2C_INT_NODEV`), and
+/// the error bits the kernel checks (`HSI2C_INT_CHK_TRANS_STATE`).
+const INT_NODEV: u32 = 1 << 10;
+const INT_CHK_TRANS_STATE: u32 = 0xf << 8;
+/// TRANS_STATUS low nibble: the master's state; 0xb is "no ack".
+const MASTER_ST_MASK: u32 = 0xf;
+const MASTER_ST_NO_ACK: u32 = 0xb;
 const TRAILING_COUNT: u32 = 0xff_ffff;
 const FIFO_DEPTH: u32 = 16;
 
@@ -279,12 +284,14 @@ impl Bus {
         a |= 0x7 << 24 | (addr as u32 & 0x7f) << 10;
         w32(b + ADDR, a);
         w32(b + CTL, ctl);
-        w32(b + INT_ENABLE, INT_TRANSFER_DONE);
+        // The interrupt is not routed (polled); enabling the error
+        // sources makes them show in INT_STATUS.
+        w32(b + INT_ENABLE, INT_TRANSFER_DONE | INT_CHK_TRANS_STATE);
         auto = (auto & !0xffff) | data.len() as u32;
         w32(b + AUTO_CONF, auto);
         w32(b + AUTO_CONF, r32(b + AUTO_CONF) | AUTO_RUN);
 
-        let nack = || r32(b + TRANS_STATUS) & (TRANS_NO_DEV | TRANS_NO_DEV_ACK) != 0;
+        let nack = || r32(b + INT_STATUS) & INT_NODEV != 0 || r32(b + TRANS_STATUS) & MASTER_ST_MASK == MASTER_ST_NO_ACK;
         let budget = 20_000 + data.len() as u64 * 100;
         let mut done = 0;
         if read {
@@ -296,10 +303,10 @@ impl Bus {
                 done == data.len() || nack()
             });
             if nack() {
-                return Err(format!("no ack from {addr:#04x} (trans {:#x})", r32(b + TRANS_STATUS)));
+                return Err(format!("no ack from {addr:#04x} (int {:#x} trans {:#x})", r32(b + INT_STATUS), r32(b + TRANS_STATUS)));
             }
             if !ok {
-                return Err(format!("read timeout after {done} bytes (trans {:#x})", r32(b + TRANS_STATUS)));
+                return Err(format!("read timeout after {done} bytes (int {:#x} trans {:#x})", r32(b + INT_STATUS), r32(b + TRANS_STATUS)));
             }
         } else {
             let ok = wait_for(budget, || {
@@ -313,10 +320,10 @@ impl Bus {
                     || nack()
             });
             if nack() {
-                return Err(format!("no ack from {addr:#04x} (trans {:#x})", r32(b + TRANS_STATUS)));
+                return Err(format!("no ack from {addr:#04x} (int {:#x} trans {:#x})", r32(b + INT_STATUS), r32(b + TRANS_STATUS)));
             }
             if !ok {
-                return Err(format!("write timeout (trans {:#x})", r32(b + TRANS_STATUS)));
+                return Err(format!("write timeout (int {:#x} trans {:#x})", r32(b + INT_STATUS), r32(b + TRANS_STATUS)));
             }
             w32(b + INT_STATUS, r32(b + INT_STATUS));
         }
