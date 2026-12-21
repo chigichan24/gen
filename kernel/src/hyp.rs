@@ -334,6 +334,14 @@ global_asm!(
 .macro LOAD_EL1
     ldr     x2, [x0, #CTX_HCR]
     msr     hcr_el2, x2
+    // MPIDR as EL1 reads it: a guest (stage 2 on) has one vCPU, CPU 0
+    // (affinity 0, matching the virtual redistributor's GICR_TYPER),
+    // whatever core gen runs on; gen sees the real one, which its GIC
+    // setup needs to find this core's redistributor.
+    mrs     x3, mpidr_el1
+    tbz     x2, #0, 1f
+    mov     x3, #0x80000000
+1:  msr     vmpidr_el2, x3
     ldr     x2, [x0, #(CTX_HCR + 8)]
     msr     vttbr_el2, x2
     ldr     x2, [x0, #(CTX_HCR + 16)]
@@ -668,10 +676,9 @@ hyp_boot:
     msr     tpidr_el2, xzr
     mrs     x1, midr_el1
     msr     vpidr_el2, x1
-    // The guest has one vCPU: it is CPU 0 (affinity 0, uniprocessor bit
-    // clear), matching the virtual redistributor's GICR_TYPER, whichever
-    // physical core gen runs on (on the Pixel 8 that is cpu@800).
-    mov     x1, #0x80000000
+    // gen at EL1 reads MPIDR_EL1 from VMPIDR_EL2: show it the real one
+    // (LOAD_EL1 gives a guest its own).
+    mrs     x1, mpidr_el1
     msr     vmpidr_el2, x1
     // Stage 2 for guests: 4 KiB granule, 39-bit IPA starting at level 1,
     // 40-bit PA, write-back inner shareable walks.
