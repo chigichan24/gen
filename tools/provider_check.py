@@ -148,6 +148,31 @@ def check(path):
                 break
         results.append(("execute_missing_required_parameter", why))
 
+        # Optional: a provider that forwards notifications says so in its
+        # hello. Its first answer is only a cursor; a later one lists what
+        # came after `since`, each with a larger seq.
+        if hello.get("notifications") is True:
+            first = link.request({"type": "notifications"})
+            cursor = first.get("cursor")
+            why = None
+            if first.get("type") != "notifications" or not isinstance(cursor, int) or isinstance(cursor, bool):
+                why = f"the first notifications reply has no integer cursor: {json.dumps(first)[:120]}"
+            elif first.get("notifications") != []:
+                why = "the first notifications reply lists notifications from before gen asked"
+            else:
+                later = link.request({"type": "notifications", "since": cursor})
+                items = later.get("notifications")
+                if not isinstance(items, list) or not isinstance(later.get("cursor"), int):
+                    why = "a notifications reply has no notifications list or cursor"
+                else:
+                    for n in items:
+                        if not (isinstance(n, dict) and isinstance(n.get("seq"), int) and n["seq"] > cursor
+                                and isinstance(n.get("app"), str) and isinstance(n.get("title", ""), str)
+                                and isinstance(n.get("text", ""), str)):
+                            why = f"bad notification {json.dumps(n)[:120]}"
+                            break
+            results.append(("notifications", why))
+
         unknown = link.request({"type": "gen.check.unknown"})
         results.append(("unknown_request", None if unknown.get("type") == "error"
                         and isinstance(unknown.get("error"), str)

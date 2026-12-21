@@ -93,6 +93,7 @@ pub fn run(
         }
         let Some(intent) = intent else {
             // Nothing asked: gen may propose something from what came in.
+            crate::provider::poll_notifications();
             if let Some(generator) = generator.as_mut().filter(|_| crate::signals::fresh()) {
                 match generator.anticipate(&mut renderer) {
                     Ok(true) => draw(&mut renderer, &mut gpu),

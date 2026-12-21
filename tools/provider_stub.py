@@ -151,10 +151,40 @@ def error(code, message):
     return {"errorCode": code, "errorMessage": message}
 
 
+class Notifications:
+    """Notifications of the stub's apps, for gen's `notifications` request:
+    each line appended to FILE ({"app", "title", "text"}) is one, and its
+    line number is its seq. Without a file there are none."""
+
+    def __init__(self, path=None):
+        self.path = path
+
+    def all(self):
+        if not self.path or not os.path.exists(self.path):
+            return []
+        with open(self.path) as f:
+            lines = [json.loads(line) for line in f if line.strip()]
+        return [dict(n, seq=i + 1) for i, n in enumerate(lines)]
+
+    def answer(self, req):
+        posted = self.all()
+        cursor = len(posted)
+        since = req.get("since")
+        if since is None:
+            return {"type": "notifications", "cursor": cursor, "notifications": []}
+        return {"type": "notifications", "cursor": cursor,
+                "notifications": [n for n in posted if n["seq"] > since]}
+
+
+NOTIFICATIONS = Notifications(os.environ.get("GEN_STUB_NOTIFICATIONS"))
+
+
 def answer(app, req):
     kind = req.get("type")
     if kind == "hello":
-        return {"type": "hello", "protocol": PROTOCOL, "provider": "stub"}
+        return {"type": "hello", "protocol": PROTOCOL, "provider": "stub", "notifications": True}
+    if kind == "notifications":
+        return NOTIFICATIONS.answer(req)
     if kind == "list":
         return {"type": "list", "packages": app.packages()}
     if kind == "execute":
@@ -201,7 +231,11 @@ def listen(path, app=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--socket", required=True, help="Unix socket to listen on")
+    ap.add_argument("--notifications", metavar="FILE",
+                    help="notifications to forward: one JSON line each, appended while running")
     args = ap.parse_args()
+    if args.notifications:
+        NOTIFICATIONS.path = args.notifications
     if os.path.exists(args.socket):
         os.unlink(args.socket)
     listen(args.socket)

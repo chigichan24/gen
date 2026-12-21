@@ -112,6 +112,27 @@ cases use. A failure of the app is an `AppFunctionException`: its
 seconds (120 for a provider in a guest under gen's hypervisor, whose
 first call of an app starts that app on an emulated CPU).
 
+### notifications (optional)
+
+A provider that forwards its apps' notifications says so in its hello
+(`"notifications": true`). gen then asks every 3 seconds while idle, without
+waiting for the answer, and never while the user has denied notifications:
+
+```json
+{"id": 5, "type": "notifications"}
+{"id": 5, "type": "notifications", "cursor": 41, "notifications": []}
+{"id": 9, "type": "notifications", "since": 41}
+{"id": 9, "type": "notifications", "cursor": 42, "notifications": [
+  {"seq": 42, "app": "com.example.notes", "title": "買い物", "text": "牛乳が切れました"}]}
+```
+
+The first answer gives only where the provider stands, so nothing posted
+before gen asked is ever proposed from. A later one lists the
+notifications posted or changed after `since`, each with a larger `seq`.
+Ongoing ones (music, downloads, foreground services) are left out. They go
+to gen's inbox, which only the user's permission opens, and may lead to a
+proposal ([anticipation.md](anticipation.md)).
+
 ### error
 
 ```json

@@ -15,6 +15,20 @@
 //!                                            or {"errorCode", "errorMessage"}}
 //!   provider: {"type": "error", "error": text}  (the request itself failed)
 //!
+//! A provider that also forwards its apps' notifications says so in its
+//! hello (`"notifications": true`); gen then asks while idle:
+//!
+//!   gen:      {"type": "notifications"}            (first: where things stand)
+//!   gen:      {"type": "notifications", "since": cursor}
+//!   provider: {"type": "notifications", "cursor": n,
+//!              "notifications": [{"seq": n, "app": package, "title": text, "text": text}]}
+//!
+//! The first answer gives only the cursor, so what was there before gen
+//! asked is never proposed from. Each later answer holds the notifications
+//! posted or changed after `since`. They go to gen's inbox
+//! (kernel/src/signals.rs), which only the user's permission opens; while
+//! the user has denied notifications, gen does not ask at all.
+//!
 //! A `document` is AppFunctions metadata in the JSON form of
 //! `app_functions_v2.xml` (see `appfunctions`). The full definition, and why
 //! the provider sits outside gen, is in `docs/providers.md`.
@@ -66,7 +80,25 @@ struct Provider {
     link: Rc<RefCell<HostLink>>,
     /// Runs in a guest under gen's hypervisor (slower deadlines).
     guest: bool,
+    /// Forwards its apps' notifications.
+    notifications: bool,
 }
+
+/// Where gen is in a provider's notifications.
+struct Feed {
+    /// The provider's cursor; `None` until the first answer.
+    cursor: Option<u64>,
+    /// A request sent and not answered yet, and when to give up on it.
+    waiting: Option<(u64, u64)>,
+    /// When to ask next.
+    next: u64,
+}
+
+static mut FEED: Feed = Feed { cursor: None, waiting: None, next: 0 };
+
+/// How often gen asks for notifications while idle, and how long it waits.
+const FEED_EVERY_TICKS: u64 = 3 * TICK_HZ;
+const FEED_WAIT_TICKS: u64 = 20 * TICK_HZ;
 
 static mut PROVIDER: Option<Provider> = None;
 
@@ -164,6 +196,7 @@ pub fn poll() {
 /// The provider answered `hello`: list its Functions and register them.
 fn finish(link: Rc<RefCell<HostLink>>, hello: Result<Value, String>, registry: &mut Registry, guest: bool) -> usize {
     let list_ticks = if guest { GUEST_LIST_TICKS } else { LIST_TICKS };
+    let notifications = hello.as_ref().is_ok_and(|reply| reply["notifications"] == true);
     let name = match hello {
         Ok(reply) if reply["protocol"] == PROTOCOL => String::from(reply["provider"].as_str().unwrap_or("unnamed")),
         Ok(reply) => {
@@ -196,8 +229,11 @@ fn finish(link: Rc<RefCell<HostLink>>, hello: Result<Value, String>, registry: &
         }
     }
     crate::println!("gen: provider {name}: {count} AppFunctions from {} packages", packages.len());
+    if notifications {
+        crate::println!("gen: provider {name} forwards its apps' notifications");
+    }
     // SAFETY: as in `provider`; set once at boot.
-    unsafe { *(&raw mut PROVIDER) = Some(Provider { name, link, guest }) };
+    unsafe { *(&raw mut PROVIDER) = Some(Provider { name, link, guest, notifications }) };
     count
 }
 
@@ -248,6 +284,56 @@ fn instructions(f: &appfunctions::AppFunction, components: Option<&appfunctions:
         _ => alloc::format!("Returns {returns}."),
     };
     if description.is_empty() { returned } else { alloc::format!("{description} {returned}") }
+}
+
+/// gen is idle: ask the provider for new notifications now and then, and
+/// put what came into the inbox. Never waits. Does nothing while the user
+/// has denied notifications.
+pub fn poll_notifications() {
+    let Some(provider) = provider().filter(|p| p.notifications) else { return };
+    let package = String::from(crate::signals::PACKAGE);
+    if crate::function::registry().permissions.entry(&package) == crate::permission::Entry::Denied {
+        return;
+    }
+    // SAFETY: as in `provider`.
+    let feed = unsafe { &mut *(&raw mut FEED) };
+    let now = crate::timer::ticks();
+    if let Some((id, give_up)) = feed.waiting {
+        match provider.link.borrow_mut().poll(id) {
+            Some(Ok(reply)) => {
+                feed.waiting = None;
+                for n in reply["notifications"].as_array().into_iter().flatten() {
+                    let app = n["app"].as_str().unwrap_or("");
+                    let text = match (n["title"].as_str().unwrap_or(""), n["text"].as_str().unwrap_or("")) {
+                        ("", text) => String::from(text),
+                        (title, "") => String::from(title),
+                        (title, text) => format!("{title}: {text}"),
+                    };
+                    if !app.is_empty() && !text.is_empty() {
+                        crate::signals::post(app, &text);
+                    }
+                }
+                feed.cursor = reply["cursor"].as_u64().or(feed.cursor);
+            }
+            Some(Err(e)) => {
+                crate::println!("gen: provider {}: notifications: {e}", provider.name);
+                feed.waiting = None;
+            }
+            None if now >= give_up => feed.waiting = None,
+            None => {}
+        }
+        return;
+    }
+    if now < feed.next {
+        return;
+    }
+    feed.next = now + FEED_EVERY_TICKS;
+    let request = match feed.cursor {
+        Some(since) => json!({ "type": "notifications", "since": since }),
+        None => json!({ "type": "notifications" }),
+    };
+    let id = provider.link.borrow_mut().send(request);
+    feed.waiting = Some((id, now + FEED_WAIT_TICKS));
 }
 
 /// One line on the external provider, for the debug bridge.

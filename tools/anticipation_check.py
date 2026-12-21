@@ -6,16 +6,20 @@ of an app and the user: a notification comes in (`adb shell notify`), gen
 asks once whether it may read notifications, proposes an Intent, and runs
 it only when the user taps the proposal. Also: a notification that calls
 for nothing proposes nothing, "Not now" runs nothing, and after "Don't
-allow" gen never reads or asks again.
+allow" gen never reads or asks again. Last, notifications of an app
+behind the stub provider (`--provider stub`), as an Android guest's apps
+would send them: what was there before gen asked is never proposed from.
 
   cargo build --manifest-path kernel/Cargo.toml
   tools/anticipation_check.py [--shots DIR]
 """
 
 import argparse
+import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,10 +31,11 @@ ALLOW, DENY = (180, 178), (180, 278)
 FIRST_PROPOSAL, NOT_NOW = (180, 78), (180, 186)
 
 
-def boot():
+def boot(*extra, env=None):
     port = b.free_port()
     proc = subprocess.Popen([sys.executable, "tools/qemu.py", "--model", "fake", "--bridge", str(port),
-                             "--seconds", "300"], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             "--seconds", "300", *extra], cwd=ROOT, env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     d = b.connect(port)
     b.wait_for(d, "gen: nothing is installed", 60)
     return proc, d
@@ -97,6 +102,32 @@ def main():
     finally:
         proc.kill()
         proc.wait()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        feed = os.path.join(tmp, "notifications.jsonl")
+
+        def app_posts(title, text):
+            with open(feed, "a") as f:
+                f.write(json.dumps({"app": "com.example.notes", "title": title, "text": text},
+                                   ensure_ascii=False) + "\n")
+
+        app_posts("買い物", "牛乳を買う (posted before gen asked)")
+        proc, d = boot("--provider", "stub", env=dict(os.environ, GEN_STUB_NOTIFICATIONS=feed))
+        try:
+            b.check("provider forwards notifications", b.wait_for(d, "forwards its apps' notifications"))
+            time.sleep(8)
+            b.check("old notifications are not proposed from", "gen: notification" not in log(d))
+            app_posts("買い物", "牛乳が切れました")
+            b.check("an app's notification reaches the inbox",
+                    b.wait_for(d, "gen: notification 1 from com.example.notes"))
+            b.check("asks before reading it", b.wait_for(d, "asking the user whether gen may read notifications"))
+            shot(d, "4-app-ask")
+            tap(d, ALLOW)
+            b.check("proposes from the app's notification", b.wait_for(d, "anticipation: 1 signal(s), 1 proposal(s)"))
+            shot(d, "5-app-proposals")
+        finally:
+            proc.kill()
+            proc.wait()
 
     if b.FAILED:
         print("FAILED:", ", ".join(b.FAILED))

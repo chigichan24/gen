@@ -102,8 +102,11 @@ app ──notify──▶ inbox (signals.rs) ──notifications#list──▶ G
   notifications. Nothing runs until you tap one." and "Not now". Typing
   instead of tapping closes it and is handled as usual.
 - **Where notifications come from**: the debug bridge, `adb shell notify
-  APP TEXT`, on QEMU and on the phone. Notifications of Android apps in the
-  guest are the next source (below).
+  APP TEXT`, on QEMU and on the phone; and the external provider's apps,
+  through the optional `notifications` request of `gen-provider/1`
+  ([providers.md](providers.md#notifications-optional)). In the Android
+  guest the bridge reads them from Android's notification service, so
+  real apps feed anticipation.
 
 ## Trying it
 
@@ -120,15 +123,15 @@ The fake model proposes a shopping list for notifications about milk or
 buying something, a photo when one is asked for, and nothing otherwise.
 
 Checks: `tools/anticipation_check.py` (the flow above, "Not now", and
-"Don't allow" on a fresh boot), `cargo test` in `verify/` (proposal
+"Don't allow" on a fresh boot, an app's notification through the stub
+provider), `tools/provider_check.py` (the provider's side), `cargo test` in `verify/` (proposal
 parsing), and `tools/conformance.py -k notifications` (who may read the
 inbox).
 
 ## Next steps
 
-1. **Android apps' notifications.** A `NotificationListenerService` in the
-   gen-AppFunctions provider forwards the guest's notifications to gen's
-   inbox, so real apps on the Pixel 8 feed anticipation.
+1. **Android apps' notifications on the Pixel 8**: built (gen-AppFunctions
+   reads `dumpsys notification`); not yet tried on the phone.
 2. **Mail and calendar** as their own sources (their own packages and
    permissions), through an app's AppFunctions or a connector.
 3. **Learning from "Not now"**, kept on the device: what the user declines
