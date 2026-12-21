@@ -19,6 +19,7 @@ What gen can do, where it runs, and what comes next. The design is in
 | Proof-carrying Cells (Lean) and contracts | yes | not tried | no |
 | Debug bridge (adb: screenshots, taps, memory, reboot) | TCP | USB | no |
 | EL2 hypervisor and guest VMs | Linux and Android guests | Linux and Android guests (3 GiB; Android's disk on the phone's userdata) | no |
+| Function registries: pull signed, Lean-checked Functions ([registry.md](registry.md)) | through the host bridge | not yet | no |
 | AppFunctions of real apps (external provider) | host process or Android guest | Android guest (sample notes app) | no |
 
 Every part above is checked without a phone: `tools/conformance.py`

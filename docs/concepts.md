@@ -125,6 +125,13 @@ exist, the call **faults**, much like a page fault in a classic kernel:
    to the model with the details, for up to three attempts.
 4. The Function is registered and the original call is retried.
 
+Before step 2, a **Function registry** may offer the Function: a
+signed bundle that another device generated or a person wrote. gen checks
+it (signature, and Lean again for a proved Cell) and the user decides on
+gen's own screen whether to use it or build it here
+([registry.md](registry.md)). Without a registry, or if the user prefers,
+every Function is generated on the device.
+
 This **function fault** is the heart of gen. It is how the system starts
 empty and still does what the user asks.
 
@@ -149,7 +156,9 @@ The Store keeps surfaces' data models, Cells, and the provenance of each
 evicted, as unused pages are, so the device converges on what its user needs.
 The first version keeps Cells (code, grants, instructions, use count, last
 use on a logical clock) and the top surface with its data model, as one JSON
-document on a virtio-blk disk. Provenance is still to come.
+document on a virtio-blk disk. Each Cell keeps its provenance: the registry
+bundle it came from, if any, the example it was tested with and, for a
+proved Cell, its proof, so it can be published.
 
 ## Layers
 
