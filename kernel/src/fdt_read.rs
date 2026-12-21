@@ -84,8 +84,9 @@ pub struct Memory {
     /// line on a phone, QEMU's `-append`), for settings such as
     /// `gen.guest_disk=super`.
     pub args: Args,
-    /// The MPIDR of the first "arm,cortex-x*" core in `/cpus`: the
-    /// fastest core of a phone's big.LITTLE cluster (the Pixel 8's X4).
+    /// The MPIDR of the first "arm,cortex-x*" core in `/cpus`, or else of
+    /// the core with the largest `capacity-dmips-mhz`: the fastest core of
+    /// a phone's big.LITTLE cluster (the Pixel 8's X4, cpu@800).
     pub fast_cpu: Option<u64>,
 }
 
@@ -196,9 +197,12 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
         Cpus,
         Cpu,
     }
-    // The `/cpus/cpu@...` node being read: its reg, and whether it is a
-    // Cortex-X core.
-    let (mut cpu_reg, mut cpu_fast) = (None, false);
+    // The `/cpus/cpu@...` node being read: its reg, whether it is a
+    // Cortex-X core, and its capacity-dmips-mhz. Some trees (the Pixel 8's)
+    // call every core "arm,armv9"; there the core with the largest capacity
+    // is the fast one.
+    let (mut cpu_reg, mut cpu_fast, mut cpu_cap) = (None, false, 0u32);
+    let mut biggest: Option<(u32, u64)> = None;
     const DEPTH: usize = 32;
     let mut stack = [Node::Other; DEPTH];
     // #address-cells and #size-cells that apply to a node's children.
@@ -229,15 +233,22 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
                 }
                 stack[depth] = kind;
                 if kind == Node::Cpu {
-                    (cpu_reg, cpu_fast) = (None, false);
+                    (cpu_reg, cpu_fast, cpu_cap) = (None, false, 0);
                 }
                 child_cells[depth] = (2, 1); // defaults from the spec
                 depth += 1;
             }
             END_NODE => {
                 depth = depth.checked_sub(1).ok_or(BAD)?;
-                if stack[depth] == Node::Cpu && cpu_fast && out.fast_cpu.is_none() {
-                    out.fast_cpu = cpu_reg;
+                if stack[depth] == Node::Cpu {
+                    if cpu_fast && out.fast_cpu.is_none() {
+                        out.fast_cpu = cpu_reg;
+                    }
+                    if let Some(reg) = cpu_reg {
+                        if cpu_cap > biggest.map_or(0, |(cap, _)| cap) {
+                            biggest = Some((cpu_cap, reg));
+                        }
+                    }
                 }
             }
             PROP => {
@@ -279,6 +290,7 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
                     b"linux,initrd-end" if stack[node] == Node::Chosen => initrd_end = Some(cells(value, 0, len as u32 / 4).ok_or(BAD)?),
                     b"bootargs" if stack[node] == Node::Chosen => out.args = Args::from_cmdline(value),
                     b"reg" if stack[node] == Node::Cpu => cpu_reg = cells(value, 0, len as u32 / 4),
+                    b"capacity-dmips-mhz" if stack[node] == Node::Cpu => cpu_cap = be32(value, 0).unwrap_or(0),
                     b"compatible" if stack[node] == Node::Cpu => {
                         cpu_fast = value.split(|&c| c == 0).any(|c| c.starts_with(b"arm,cortex-x"));
                     }
@@ -289,6 +301,9 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
             END => break,
             _ => return Err(BAD),
         }
+    }
+    if out.fast_cpu.is_none() {
+        out.fast_cpu = biggest.map(|(_, reg)| reg);
     }
     if let (Some(start), Some(end)) = (initrd_start, initrd_end) {
         if end > start {

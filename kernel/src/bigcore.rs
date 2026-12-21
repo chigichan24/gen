@@ -6,7 +6,8 @@
 //! fastest core is the one to be on. Right after it has read the device
 //! tree, gen asks the firmware (PSCI CPU_ON, from EL2 so the new core
 //! starts at EL2 too) to start the core the device tree lists as a
-//! Cortex-X at gen's entry point, and the first core switches itself off.
+//! Cortex-X (or, as on the Pixel 8 where every core is "arm,armv9", the one
+//! with the largest capacity-dmips-mhz) at gen's entry point, and the first core switches itself off.
 //! The new core runs gen's boot from the start (relocation is a no-op by
 //! then; `.bss` is cleared again), and finds the bootloader's arguments
 //! here, in `.data`, which the MMU-off boot leaves alone.
@@ -49,7 +50,7 @@ pub fn arrived(device_tree: usize, loaded_at: usize) -> (usize, usize, bool) {
 /// gen stays on this core.
 pub fn move_to(fast: Option<u64>, device_tree: usize, loaded_at: usize) {
     let Some(fast) = fast else {
-        crate::println!("gen: the device tree names no Cortex-X core; staying on {:#x}", mpidr());
+        crate::println!("gen: the device tree names no fast core; staying on {:#x}", mpidr());
         return;
     };
     if affinity(fast) == affinity(mpidr()) {

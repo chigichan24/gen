@@ -591,6 +591,10 @@ fn props() -> Vec<(String, String)> {
     add("ro.build.version.release", env!("CARGO_PKG_VERSION").into());
     add("ro.adb.secure", "0".into());
     add("gen.early_smc", format!("{:#x}", EARLY_SMC.load(Ordering::Relaxed)));
+    let (mpidr, midr): (u64, u64);
+    // SAFETY: reading this core's identity registers has no side effects.
+    unsafe { core::arch::asm!("mrs {}, mpidr_el1", "mrs {}, midr_el1", out(reg) mpidr, out(reg) midr) };
+    add("gen.core", format!("mpidr={:#x} midr={:#x}", mpidr & 0xff_00ff_ffff, midr));
     if let Some(s) = screen() {
         add("gen.screen.size", format!("{}x{}", s.width(), s.height()));
     }
