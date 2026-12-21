@@ -13,7 +13,10 @@ use alloc::vec::Vec;
 use crate::isolation::GUEST_RAM_END;
 
 const MAGIC: u64 = u64::from_le_bytes(*b"GENLAST1");
-const AREA: u64 = GUEST_RAM_END - 64 * 1024;
+/// Bytes at the top of guest RAM kept for the log; the guest's device tree
+/// leaves them out of its memory, so a running guest does not touch them.
+pub const AREA_SIZE: u64 = 64 * 1024;
+const AREA: u64 = GUEST_RAM_END - AREA_SIZE;
 /// How much of the log is kept: the whole log ring.
 const KEEP: usize = crate::uart::LOG_SIZE;
 const _: () = assert!(16 + KEEP as u64 <= 64 * 1024);
@@ -36,6 +39,19 @@ pub fn save() {
         (AREA as *mut u64).write_volatile(MAGIC);
     }
     clean(AREA, 16 + len as u64);
+}
+
+/// Save the log about once a second while a guest runs, so a reset that
+/// no panic handler sees (a hang the watchdog ends) still leaves the end
+/// of the log for the next boot, if DRAM keeps it.
+pub fn save_now_and_then() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::zuma::counter();
+    if now.wrapping_sub(LAST.load(Ordering::Relaxed)) >= crate::zuma::frequency() {
+        LAST.store(now, Ordering::Relaxed);
+        save();
+    }
 }
 
 /// Print what `save` left, if anything, and forget it. Runs before the MMU

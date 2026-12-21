@@ -383,11 +383,16 @@ pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>, gic3: bool) -> Vec
 
     dt.begin("memory@40000000");
     dt.str("device_type", "memory");
+    // On the Pixel 8 the top of guest RAM keeps gen's log across resets.
+    #[cfg(feature = "board-pixel8")]
+    let low = GUEST_RAM_SIZE - crate::lastlog::AREA_SIZE;
+    #[cfg(not(feature = "board-pixel8"))]
+    let low = GUEST_RAM_SIZE;
     let high = crate::mmu::guest_gibs() * crate::isolation::BLOCK_1G;
     if high > 0 {
-        dt.u64s("reg", &[GUEST_IPA_BASE, GUEST_RAM_SIZE, stage2::GUEST_HIGH_IPA, high]);
+        dt.u64s("reg", &[GUEST_IPA_BASE, low, stage2::GUEST_HIGH_IPA, high]);
     } else {
-        dt.u64s("reg", &[GUEST_IPA_BASE, GUEST_RAM_SIZE]);
+        dt.u64s("reg", &[GUEST_IPA_BASE, low]);
     }
     dt.end();
 
@@ -547,11 +552,20 @@ fn run_guest(until_line: bool) {
         vm.yield_on_line = until_line;
         vm.run(1)
     });
+    #[cfg(feature = "board-pixel8")]
+    if vm_ran(&stop) {
+        crate::lastlog::save_now_and_then();
+    }
     if !matches!(stop, Some(Stop::OutOfTime | Stop::Line)) {
         // No guest, or one that has stopped: nothing to run.
         // SAFETY: sleeps until the next interrupt.
         unsafe { core::arch::asm!("wfi") };
     }
+}
+
+#[cfg(feature = "board-pixel8")]
+fn vm_ran(stop: &Option<Stop>) -> bool {
+    stop.is_some()
 }
 
 /// gen has nothing to do until the next interrupt: give the time to the

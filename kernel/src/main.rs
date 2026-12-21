@@ -314,7 +314,12 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
         vm::self_test();
     debug_bridge::smc_probe("the guest self test");
         gic::enable(vm::TIMER_IRQ);
-        boot_guest();
+        // `gen.guest=off`: everything but the guest (for bisecting).
+        if guest::args().get("guest") != Some("off") {
+            boot_guest();
+        } else {
+            println!("gen: gen.guest=off, not booting the guest");
+        }
     debug_bridge::smc_probe("boot_guest");
     }
 

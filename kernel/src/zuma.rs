@@ -39,7 +39,7 @@ pub fn counter() -> u64 {
     c
 }
 
-fn frequency() -> u64 {
+pub fn frequency() -> u64 {
     let f: u64;
     // SAFETY: no side effects.
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) f) };
