@@ -141,11 +141,56 @@ Steps, each checked on the phone over adb (`adb shell i2c ...`,
 
    Also on those buses: EEPROMs (i2c3 0x50, i2c2 0x51) and the main
    camera's lens or OIS parts (i2c1 0x0c, i2c3 0x0f).
-4. Stream: the MIPI CSI-2 receiver (CSIS) writes RAW frames to memory.
-   Prior art: omamobile's mainline Linux for the Pixel 7 Pro
-   (`drivers/media/platform/samsung/gs201-csis`, CSIS + WDMA to memory
-   without the ISP; `drivers/media/i2c/s5kgn1.c`, which also knows the
-   S5K3J1).
+4. Partly done: the MIPI CSI-2 receiver (CSIS) writes RAW frames from the
+   main camera to memory (first frame 2026-12-21, 1024x768 RAW10 cropped,
+   at half the stock link rate). Prior art: omamobile's mainline Linux for
+   the Pixel 7 Pro and 9a (`drivers/media/platform/samsung/gs201-csis`,
+   CSIS + WDMA to memory without the ISP; `drivers/media/i2c/s5kgn1.c`).
+   The sensor's register tables and the D-PHY/C-PHY settings come from the
+   phone's camera HAL (omamobile's `tools/extract-camera-data`); they are
+   Google's and stay outside this repository. With them,
+   `tools/i2c_table.py` loads the sensor and `tools/csis_bringup.py` sets
+   up the receive side. What was found on the way:
+
+   - The GN2 is on CSIS link 1 (DC-PHY slave 0x1700), C-PHY, 3 trios,
+     1800 Msps (`--cphy --lanes 3 --rate 1800`; 0x0114 = 0x0301). The
+     DC-PHY's isolation (PMU 0x15463EBC bit 0) is released through the
+     secure monitor, as the tool does.
+   - The GN2 ends its C-PHY packets with LRTE delimiters. Without the
+     link's EPD enable (LRTE_CONFIG 0xffff7fff, `--lrte-epd`; omamobile's
+     `google,lrte-packet-delimiters`) the link sees frame starts and
+     nothing else (INT_SRC1 LOST_FE, VRESOL_MISMATCH).
+   - The sensor's embedded-data lines (0x0118 = 0x0104 in the HAL's mode)
+     raise the link's ERR_WRONG_CONFIG: the channel takes only DT 0x2b.
+     Writing 0x0118 = 0 (and PDAF 0x0720 = 0) leaves only image lines.
+     Single registers such as 0x0100 (stream) are 8-bit: `i2c ... write`
+     one byte, not `w16`, which also writes the next register.
+   - At 1800 Msps the ISP front end overruns (link ERR_DESKEW_OVER; LoCH
+     ERR_ISR 0x414, SENSOR_RESOL_MISMATCH + LATE_CONFIG + STREAM_ERROR;
+     the WDMA writes part of the first line). ABL leaves its NOC clock at
+     a sixth of SHARED3 (663.552 MHz / 6 = 110.6 MHz; mux 0x260410bc = 1,
+     divider 0x260418b4 = 5). It is the speed of each line's burst that
+     matters, not the data rate: a smaller crop, a longer frame, longer
+     lines or 2 trios at 1800 Msps all still overrun. omamobile raises the
+     INT DVFS domain to 533 MHz and then this clock to 331.776 MHz;
+     a faster clock alone (divider 2) makes it worse. `adb shell dvfs get`
+     reads the ACPM DVFS domains; at boot MIF 421, INT 356, INTCAM 111,
+     CAM 111 MHz. Raising INT (`dvfs set`) is untried.
+   - Without a voltage change: the sensor's output clock post-divider
+     0x0312 = 1 with the line length doubled (0x0342 = 0x3160), and the
+     link at 900 Msps, leaves no overrun (INT_SRC0 0, LoCH ERR_ISR only
+     LATE_CONFIG_ERROR) and whole frames reach memory.
+   - The WDMA is not coherent with the CPU's cache, and `memdump` reads
+     through it: `adb shell dcinval ADDR LEN` before streaming and again
+     before `memdump`, or the buffer shows what it held before. Only
+     0x940000000 and up is mapped for this; gen itself has written to the
+     start of it, so a buffer further in (0x940300000) is safer.
+   - The HAL's mode exposes for 20 lines (0x0202 = 0x0014): the picture is
+     black level (64) until the exposure goes up (0x0202 = 0x2800 here).
+
+   Left: re-arming the WDMA per frame (one frame per start now), the full
+   4080x3072 mode, the frame rate at the slower link, and the front and
+   ultra wide cameras.
 5. Develop RAW to RGB in gen and hand it to `camera#capture` as a frame
    source inside gen.
 
