@@ -357,6 +357,8 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   guest stats|console [N]|type TEXT   the guest's time, disk, console
   ufs init [hsN|pwmN]|status|gpt N|cap N|read N LBA BLOCKS   the Pixel 8's storage, read-only
   i2c BUS up|state|scan|read ADDR REG[/16] N|write ADDR REG[/16] BYTE..   the Pixel 8's I2C buses
+  campower state|pmic   the Pixel 8's camera power (S2MPG15 LDO12S/GPIOs, SLG51002 on i2c14)
+  pmic read BUS BLOCK REG|update BUS BLOCK REG VALUE MASK   PMIC registers via ACPM (bus 0 S2MPG14, 1 S2MPG15)
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
 
@@ -482,6 +484,8 @@ impl Services for Commands<'_> {
             #[cfg(feature = "board-pixel8")]
             ["ufs", rest @ ..] => text(ufs_command(rest)),
             ["i2c", rest @ ..] => text(i2c_command(rest)),
+            ["campower", rest @ ..] => text(campower_command(rest)),
+            ["pmic", rest @ ..] => text(pmic_command(rest)),
             ["reboot", rest @ ..] => reboot(rest.first() == Some(&"bootloader")),
             [cmd, ..] => text(format!("{cmd}: not a gen command; run `adb shell help`")),
         }
@@ -601,6 +605,28 @@ fn i2c_command(args: &[&str]) -> String {
 #[cfg(not(feature = "board-pixel8"))]
 fn i2c_command(_: &[&str]) -> String {
     String::from("i2c: only on the Pixel 8")
+}
+
+/// `campower ...`: the Pixel 8's camera power, step by step (`zuma_camera`).
+#[cfg(feature = "board-pixel8")]
+fn campower_command(args: &[&str]) -> String {
+    crate::zuma_camera::command(args)
+}
+
+#[cfg(not(feature = "board-pixel8"))]
+fn campower_command(_: &[&str]) -> String {
+    String::from("campower: only on the Pixel 8")
+}
+
+/// `pmic ...`: any PMIC register through ACPM (`zuma_camera`).
+#[cfg(feature = "board-pixel8")]
+fn pmic_command(args: &[&str]) -> String {
+    crate::zuma_camera::pmic_command(args)
+}
+
+#[cfg(not(feature = "board-pixel8"))]
+fn pmic_command(_: &[&str]) -> String {
+    String::from("pmic: only on the Pixel 8")
 }
 
 /// `ufs init`, `ufs gpt LUN`, `ufs cap LUN`, `ufs read LUN LBA BLOCKS`

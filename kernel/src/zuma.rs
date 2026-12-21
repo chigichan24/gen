@@ -424,8 +424,8 @@ impl Acpm {
     }
 }
 
-/// The main PMIC (S2MPG14) through ACPM: bus channel 0, register block
-/// type 1 (the regulators).
+/// The PMICs through ACPM. `read`/`update` reach the main PMIC (S2MPG14):
+/// bus channel 0, register block type 1 (the regulators).
 pub struct Pmic(pub Acpm);
 
 const PMIC_BUS: u32 = 0;
@@ -434,20 +434,32 @@ pub const LDO25M: u8 = 0x43; // touch logic, 1.8 V
 pub const LDO4M: u8 = 0x2E; // touch analog, 3.3 V
 
 impl Pmic {
-    fn word0(reg: u8) -> u32 {
-        reg as u32 | (PMIC_TYPE << 8) | (PMIC_BUS << 12)
+    /// ACPM's first word: register, block ("type", the chip's I2C
+    /// sub-address: 0 top, 1 regulators, 0x0C GPIO) and bus ("speedy"
+    /// channel: 0 S2MPG14, 1 S2MPG15).
+    fn word0(bus: u32, block: u32, reg: u8) -> u32 {
+        reg as u32 | (block << 8) | (bus << 12)
     }
 
     pub fn read(&mut self, reg: u8) -> Option<u8> {
-        let r = self.0.call([Self::word0(reg), 0, 0, 0])?;
-        ((r[1] >> 24) & 0xff == 0).then_some((r[1] >> 8) as u8)
+        self.read_in(PMIC_BUS, PMIC_TYPE, reg)
     }
 
     /// Change only the bits in `mask` (the firmware does the
     /// read-modify-write).
     pub fn update(&mut self, reg: u8, value: u8, mask: u8) -> bool {
+        self.update_in(PMIC_BUS, PMIC_TYPE, reg, value, mask)
+    }
+
+    /// Read a register of any PMIC on the ACPM channel.
+    pub fn read_in(&mut self, bus: u32, block: u32, reg: u8) -> Option<u8> {
+        let r = self.0.call([Self::word0(bus, block, reg), 0, 0, 0])?;
+        ((r[1] >> 24) & 0xff == 0).then_some((r[1] >> 8) as u8)
+    }
+
+    pub fn update_in(&mut self, bus: u32, block: u32, reg: u8, value: u8, mask: u8) -> bool {
         let cmd1 = 0x02 | (value as u32) << 8 | (mask as u32) << 16;
-        self.0.call([Self::word0(reg), cmd1, 0, 0]).is_some_and(|r| (r[1] >> 24) & 0xff == 0)
+        self.0.call([Self::word0(bus, block, reg), cmd1, 0, 0]).is_some_and(|r| (r[1] >> 24) & 0xff == 0)
     }
 
     /// Set an LDO's voltage selector (bits 5:0) and turn it on (bit 7).

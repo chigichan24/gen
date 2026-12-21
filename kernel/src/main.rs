@@ -84,6 +84,8 @@ mod ufs;
 mod zuma;
 #[cfg(feature = "board-pixel8")]
 mod zuma_i2c;
+#[cfg(feature = "board-pixel8")]
+mod zuma_camera;
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;

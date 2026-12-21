@@ -1,0 +1,186 @@
+//! Power for the Pixel 8's cameras, step by step (docs/camera.md,
+//! "Pixel 8: the phone's own cameras").
+//!
+//! The image sensors are fed by a camera power chip, Dialog's SLG51002 on
+//! I2C bus 14 at 0x75, whose own power and enable lines come from the
+//! second PMIC (S2MPG15): its LDO12S ("CAMIO", 1.85 V) and its GPIOs 1
+//! ("bb"), 3 ("buck") and 0 ("cs"). S2MPG15 is reached through the same
+//! ACPM channel as the main PMIC, on bus 1 instead of 0. The order and the
+//! waits follow Google's gs kernel: drivers/mfd/slg51002-core.c (probe),
+//! drivers/mfd/s2mpg1415-gpio.c (direction_output) and
+//! drivers/regulator/s2mpg15-regulator.c (LDO12S).
+//!
+//! Nothing here runs at boot: `adb shell campower ...` drives it, so each
+//! step can be checked on the phone before the next one is written.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::zuma::{delay_us, Acpm, Pmic};
+
+fn r32(addr: usize) -> u32 {
+    // SAFETY: CMU_TOP is a device block in the mapped GiB.
+    unsafe { (addr as *const u32).read_volatile() }
+}
+
+/// S2MPG15 through ACPM.
+const S2MPG15: u32 = 1;
+const BLOCK_REGULATORS: u32 = 0x01;
+const BLOCK_GPIO: u32 = 0x0C;
+
+/// LDO12S: bits 5:0 select 0.7 V + 25 mV x n, bit 7 enables.
+const L12S_CTRL: u8 = 0x3A;
+const L12S_1V85: u8 = 46;
+
+/// GPIOn_SET = 0x08 + n: MODE 1:0, DRV_STR 2, PD 3, PU 4, OUT 5, OEN 6.
+const GPIO0_SET: u8 = 0x08;
+const GPIO_STATUS1: u8 = 0x06;
+const GPIO_OUT: u8 = 1 << 5;
+const GPIO_OEN: u8 = 1 << 6;
+const GPIO_CS: u8 = 0;
+const GPIO_BB: u8 = 1;
+const GPIO_BUCK: u8 = 3;
+
+/// SLG51002: 16-bit register addresses, 8-bit values.
+const SLG_BUS: &str = "14";
+const SLG_ADDR: u8 = 0x75;
+const SLG_ID: u16 = 0x1105; // three bytes: 0xAFDA01 rev AA, 0xB13103 rev AB
+const SLG_LDO_ENABLE: u16 = 0x110D; // bit n-1 = LDOn
+const SLG_VSEL: [u16; 8] = [0x2000, 0x2200, 0x2300, 0x2500, 0x2700, 0x2900, 0x3100, 0x3200];
+
+/// CMU_TOP's camera clocks CIS_CLK0..3: mux (parent in 2:0; 0 = 26 MHz
+/// oscillator), divider (ratio + 1 in 4:0), gate (bit 20 manual, 21 on).
+const CMU_TOP: usize = 0x2604_0000;
+const CIS_MUX: usize = 0x1010;
+const CIS_DIV: usize = 0x1810;
+const CIS_GATE: usize = 0x2038;
+
+fn pmic() -> Result<Pmic, String> {
+    Acpm::pmic().map(Pmic).ok_or_else(|| String::from("campower: no usable ACPM channel"))
+}
+
+fn hex(v: Option<u8>) -> String {
+    v.map(|v| format!("{v:#04x}")).unwrap_or_else(|| String::from("?"))
+}
+
+fn slg_read(reg: u16, n: usize) -> Result<Vec<u8>, String> {
+    let bus = crate::zuma_i2c::bus(SLG_BUS).ok_or("no i2c14")?;
+    bus.write_read(SLG_ADDR, &[(reg >> 8) as u8, reg as u8], n)
+}
+
+/// What the camera power looks like now; reads only.
+pub fn state() -> String {
+    let mut out = Vec::new();
+    match pmic() {
+        Ok(mut p) => {
+            out.push(format!("s2mpg15 L12S_CTRL {}", hex(p.read_in(S2MPG15, BLOCK_REGULATORS, L12S_CTRL))));
+            for n in 0..4u8 {
+                out.push(format!("s2mpg15 GPIO{n}_SET {}", hex(p.read_in(S2MPG15, BLOCK_GPIO, GPIO0_SET + n))));
+            }
+            out.push(format!("s2mpg15 GPIO STATUS1 {}", hex(p.read_in(S2MPG15, BLOCK_GPIO, GPIO_STATUS1))));
+        }
+        Err(e) => out.push(e),
+    }
+    for n in [0usize, 1, 3] {
+        let at = |base: usize| r32(CMU_TOP + base + 4 * n);
+        out.push(format!("CIS_CLK{n}: mux {:#x} div {:#x} gate {:#x}", at(CIS_MUX), at(CIS_DIV), at(CIS_GATE)));
+    }
+    match slg_read(SLG_ID, 3) {
+        Ok(id) => {
+            out.push(format!("slg51002 id {:02x}{:02x}{:02x}", id[0], id[1], id[2]));
+            if let Ok(en) = slg_read(SLG_LDO_ENABLE, 1) {
+                out.push(format!("slg51002 LDO enable {:#04x}", en[0]));
+            }
+            for (i, &vsel) in SLG_VSEL.iter().enumerate() {
+                let v = slg_read(vsel, 1).ok().map(|b| b[0]);
+                let m = slg_read(vsel + 0x60, 2).ok();
+                out.push(format!(
+                    "slg51002 LDO{} vsel {} minv/maxv {}",
+                    i + 1,
+                    hex(v),
+                    m.map(|m| format!("{:#04x}/{:#04x}", m[0], m[1])).unwrap_or_else(|| String::from("?"))
+                ));
+            }
+        }
+        Err(e) => out.push(format!("slg51002: {e}")),
+    }
+    out.join("\n")
+}
+
+fn gpio_high(p: &mut Pmic, n: u8) -> Result<(), String> {
+    let reg = GPIO0_SET + n;
+    let now = p.read_in(S2MPG15, BLOCK_GPIO, reg).ok_or(format!("GPIO{n}: no answer"))?;
+    if now & 3 != 0 {
+        // Linux never writes MODE; anything but 0 may hand the pin to
+        // hardware control, so stop rather than fight it.
+        return Err(format!("GPIO{n}_SET is {now:#04x}: MODE is not 0, not touching it"));
+    }
+    let both = GPIO_OUT | GPIO_OEN;
+    if !p.update_in(S2MPG15, BLOCK_GPIO, reg, GPIO_OUT, GPIO_OUT) || !p.update_in(S2MPG15, BLOCK_GPIO, reg, both, both) {
+        return Err(format!("GPIO{n}: refused"));
+    }
+    Ok(())
+}
+
+/// Bring the SLG51002 up the way its Linux driver does and read its id.
+pub fn power_pmic() -> String {
+    let mut log = Vec::new();
+    let result = (|| -> Result<(), String> {
+        let mut p = pmic()?;
+        let ok = p.update_in(S2MPG15, BLOCK_REGULATORS, L12S_CTRL, L12S_1V85, 0x3f)
+            && p.update_in(S2MPG15, BLOCK_REGULATORS, L12S_CTRL, 0x80, 0x80);
+        log.push(format!("L12S {} -> {}", if ok { "on" } else { "refused" }, hex(p.read_in(S2MPG15, BLOCK_REGULATORS, L12S_CTRL))));
+        if !ok {
+            return Err(String::from("LDO12S refused"));
+        }
+        for (name, n, wait) in [("bb", GPIO_BB, 2000), ("buck", GPIO_BUCK, 2000), ("cs", GPIO_CS, 10_000)] {
+            gpio_high(&mut p, n)?;
+            delay_us(wait);
+            log.push(format!("GPIO{n} ({name}) high -> {}", hex(p.read_in(S2MPG15, BLOCK_GPIO, GPIO0_SET + n))));
+        }
+        log.push(format!("GPIO STATUS1 {}", hex(p.read_in(S2MPG15, BLOCK_GPIO, GPIO_STATUS1))));
+        let bus = crate::zuma_i2c::bus(SLG_BUS).ok_or("no i2c14")?;
+        bus.power_up();
+        let id = slg_read(SLG_ID, 3)?;
+        log.push(format!("slg51002 id {:02x}{:02x}{:02x}", id[0], id[1], id[2]));
+        Ok(())
+    })();
+    if let Err(e) = result {
+        log.push(format!("campower: {e}"));
+    }
+    log.join("\n")
+}
+
+/// `adb shell campower ...` and `adb shell pmic ...`.
+pub fn command(args: &[&str]) -> String {
+    match args {
+        ["state"] | [] => state(),
+        ["pmic"] => power_pmic(),
+        _ => String::from("campower state|pmic"),
+    }
+}
+
+/// `pmic read BUS BLOCK REG` / `pmic update BUS BLOCK REG VALUE MASK`:
+/// any PMIC register through ACPM (bus 0 S2MPG14, 1 S2MPG15).
+pub fn pmic_command(args: &[&str]) -> String {
+    let num = |s: &str| match s.strip_prefix("0x") {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    };
+    let usage = "pmic read BUS BLOCK REG | pmic update BUS BLOCK REG VALUE MASK";
+    let nums: Option<Vec<u32>> = args.iter().skip(1).map(|a| num(a)).collect();
+    let Some(n) = nums else { return String::from(usage) };
+    let mut p = match pmic() {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match (args.first(), n.as_slice()) {
+        (Some(&"read"), &[bus, block, reg]) if bus < 16 && block < 16 && reg < 256 => hex(p.read_in(bus, block, reg as u8)),
+        (Some(&"update"), &[bus, block, reg, value, mask]) if bus < 16 && block < 16 && reg < 256 && value < 256 && mask < 256 => {
+            let ok = p.update_in(bus, block, reg as u8, value as u8, mask as u8);
+            format!("{} -> {}", if ok { "ok" } else { "refused" }, hex(p.read_in(bus, block, reg as u8)))
+        }
+        _ => String::from(usage),
+    }
+}
