@@ -366,7 +366,7 @@ pub fn command(args: &[&str]) -> String {
             None => s.parse().ok(),
         }
     };
-    let usage = "i2c BUS up|state|scan | i2c BUS read ADDR REG[/16] N | i2c BUS write ADDR REG[/16] BYTE..  (buses 1 2 3 11 14)";
+    let usage = "i2c BUS up|state|scan | i2c BUS read ADDR REG[/16] N | i2c BUS write ADDR REG[/16] BYTE.. | i2c BUS w16|w8 ADDR (REG VAL | d US).. (buses 1 2 3 11 14)";
     let Some(bus) = args.first().and_then(|n| bus(n)) else { return String::from(usage) };
     // REG or REG/16 for a 16-bit register address (camera sensors).
     let reg = |s: &str| -> Option<Vec<u8>> {
@@ -408,6 +408,44 @@ pub fn command(args: &[&str]) -> String {
                 Ok(_) => String::from("ok"),
                 Err(e) => format!("i2c{}: {e}\n{}", bus.name, bus.state()),
             }
+        }
+        // A register list in one call: `w16 ADDR REG VAL ...` (16-bit
+        // register addresses and values, big endian on the wire, as the
+        // Samsung sensors) or `w8` (16-bit addresses, 8-bit values, as the
+        // Sony ones); `d US` waits. Stops at the first error.
+        [w @ ("w16" | "w8"), addr, list @ ..] if !list.is_empty() => {
+            let Some(addr) = num(addr).filter(|a| *a < 0x80) else { return String::from(usage) };
+            let wide = *w == "w16";
+            let (mut i, mut done) = (0, 0);
+            while i + 1 < list.len() {
+                let (Some(a), Some(b)) = (num(list[i]), num(list[i + 1])) else {
+                    if list[i] == "d" {
+                        if let Some(us) = num(list[i + 1]).filter(|u| *u <= 1_000_000) {
+                            delay_us(us as u64);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    return format!("{w}: bad item {} after {done} writes", list[i]);
+                };
+                if a > 0xffff || b > if wide { 0xffff } else { 0xff } {
+                    return format!("{w}: {a:#x}={b:#x} out of range after {done} writes");
+                }
+                let mut out = alloc::vec![(a >> 8) as u8, a as u8];
+                if wide {
+                    out.push((b >> 8) as u8);
+                }
+                out.push(b as u8);
+                if let Err(e) = bus.write_read(addr as u8, &out, 0) {
+                    return format!("i2c{}: {a:#06x}: {e} after {done} writes", bus.name);
+                }
+                done += 1;
+                i += 2;
+            }
+            if i != list.len() {
+                return format!("{w}: odd item count after {done} writes");
+            }
+            format!("ok {done}")
         }
         _ => String::from(usage),
     }
