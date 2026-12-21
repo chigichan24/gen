@@ -322,6 +322,8 @@ const SRAM_SIZE: u32 = 0x5_8000;
 const FRAMEWORK: usize = SRAM + 0xA000;
 /// The channel the kernel uses for the PMICs.
 const PMIC_CHANNEL: u32 = 2;
+/// The channel for DVFS requests (omamobile's clk-acpm: mbox channel 0).
+const DVFS_CHANNEL: u32 = 0;
 
 /// One ACPM IPC channel: a request queue to the firmware and a response
 /// queue back, in its SRAM; slot indices and bases are SRAM offsets.
@@ -345,6 +347,16 @@ fn sram_offset(off: u32) -> Option<usize> {
 impl Acpm {
     /// Find the PMIC channel; None unless everything about it looks sane.
     pub fn pmic() -> Option<Acpm> {
+        Self::channel(PMIC_CHANNEL)
+    }
+
+    /// Find the DVFS channel.
+    pub fn dvfs() -> Option<Acpm> {
+        Self::channel(DVFS_CHANNEL)
+    }
+
+    /// Find channel `id`; None unless everything about it looks sane.
+    pub fn channel(id: u32) -> Option<Acpm> {
         let channels = r32(FRAMEWORK + 0x08);
         let count = r32(FRAMEWORK + 0x0C);
         let ap = r32(FRAMEWORK + 0x18);
@@ -353,14 +365,14 @@ impl Acpm {
         if count == 0 || count > 64 {
             return None;
         }
-        let d = (0..count as usize).map(|i| table + i * 0x48).find(|&d| r32(d) == PMIC_CHANNEL)?;
+        let d = (0..count as usize).map(|i| table + i * 0x48).find(|&d| r32(d) == id)?;
         let (len, size) = (r32(d + 0x34), r32(d + 0x38));
-        println!("acpm: channel {PMIC_CHANNEL}: {len} slots of {size} bytes, poll {}", r32(d + 0x44));
+        println!("acpm: channel {id}: {len} slots of {size} bytes, poll {}", r32(d + 0x44));
         if !(3..=64).contains(&len) || !(16..=64).contains(&size) || size % 4 != 0 {
             return None;
         }
         Some(Acpm {
-            id: PMIC_CHANNEL,
+            id,
             len,
             size,
             tx_rear: sram_offset(r32(d + 0x10))?,
@@ -465,6 +477,30 @@ impl Pmic {
     /// Set an LDO's voltage selector (bits 5:0) and turn it on (bit 7).
     pub fn ldo_on(&mut self, reg: u8, selector: u8) -> bool {
         self.update(reg, selector, 0x3f) && self.update(reg, 0x80, 0x80)
+    }
+}
+
+/// The ACPM firmware's DVFS domains (zuma: Google's enum acpm_dvfs_id, as
+/// omamobile's google,zuma-acpm.h numbers them): MIF 0, INT 1, CPUCL0-2
+/// 2-4, DSU 5, BCI 6, G3D 7, G3DL2 8, TPU 9, INTCAM 10, TNR 11, CAM 12,
+/// MFC 13, DISP 14, AOC 15, BW 16.
+pub struct Dvfs(pub Acpm);
+
+const DVFS_FREQ_REQ: u32 = 0;
+const DVFS_FREQ_GET: u32 = 1;
+
+impl Dvfs {
+    /// A domain's current rate in kHz, as the firmware reports it.
+    pub fn get(&mut self, domain: u32) -> Option<u32> {
+        let r = self.0.call([domain & 0xfff, 0, DVFS_FREQ_GET, 0])?;
+        Some(r[1])
+    }
+
+    /// Ask the firmware for a domain's rate in kHz (it picks the level and
+    /// its voltage); the first answer word, as it came back.
+    pub fn set(&mut self, domain: u32, khz: u32) -> Option<u32> {
+        let r = self.0.call([domain & 0xfff, khz, DVFS_FREQ_REQ, 0])?;
+        Some(r[1])
     }
 }
 
