@@ -17,11 +17,16 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::zuma::{delay_us, Acpm, Pmic};
+use crate::zuma::{delay_us, Acpm, Pin, Pmic};
 
 fn r32(addr: usize) -> u32 {
     // SAFETY: CMU_TOP is a device block in the mapped GiB.
     unsafe { (addr as *const u32).read_volatile() }
+}
+
+fn w32(addr: usize, value: u32) {
+    // SAFETY: as for r32.
+    unsafe { (addr as *mut u32).write_volatile(value) };
 }
 
 /// S2MPG15 through ACPM.
@@ -48,6 +53,22 @@ const SLG_ADDR: u8 = 0x75;
 const SLG_ID: u16 = 0x1105; // three bytes: 0xAFDA01 rev AA, 0xB13103 rev AB
 const SLG_LDO_ENABLE: u16 = 0x110D; // bit n-1 = LDOn
 const SLG_VSEL: [u16; 8] = [0x2000, 0x2200, 0x2300, 0x2500, 0x2700, 0x2900, 0x3100, 0x3200];
+/// LDOn's status is VSEL + 0xC1; bit 1 = output in range.
+const SLG_STATUS: u16 = 0xC1;
+const SLG_VOUT_OK: u8 = 1 << 1;
+/// The voltages the phone's device tree asks for, in mV (dtbo SHIBA MP).
+const SLG_MV: [u32; 8] = [2250, 2800, 3000, 2950, 2900, 1100, 1100, 970];
+
+/// The selector for `mv` on LDO `n` (1-based): 1.2 V + 10 mV x sel on
+/// LDO1-5, 0.4 V + 5 mV x sel on LDO6-8 (selectors are absolute; the
+/// part's MINV/MAXV only bound them).
+fn slg_selector(n: usize, mv: u32) -> u8 {
+    if n <= 5 {
+        ((mv - 1200) / 10) as u8
+    } else {
+        ((mv - 400) / 5) as u8
+    }
+}
 
 /// CMU_TOP's camera clocks CIS_CLK0..3: mux (parent in 2:0; 0 = 26 MHz
 /// oscillator), divider (ratio + 1 in 4:0), gate (bit 20 manual, 21 on).
@@ -67,6 +88,35 @@ fn hex(v: Option<u8>) -> String {
 fn slg_read(reg: u16, n: usize) -> Result<Vec<u8>, String> {
     let bus = crate::zuma_i2c::bus(SLG_BUS).ok_or("no i2c14")?;
     bus.write_read(SLG_ADDR, &[(reg >> 8) as u8, reg as u8], n)
+}
+
+fn slg_write(reg: u16, value: u8) -> Result<(), String> {
+    let bus = crate::zuma_i2c::bus(SLG_BUS).ok_or("no i2c14")?;
+    bus.write_read(SLG_ADDR, &[(reg >> 8) as u8, reg as u8, value], 0).map(|_| ())
+}
+
+/// Set SLG51002 LDO `n` (1-based) to the device tree's voltage, check it
+/// against the part's MINV/MAXV, turn it on and wait for VOUT_OK.
+fn slg_ldo_on(n: usize) -> Result<String, String> {
+    let vsel = SLG_VSEL[n - 1];
+    let sel = slg_selector(n, SLG_MV[n - 1]);
+    let range = slg_read(vsel + 0x60, 2)?;
+    if sel < range[0] || sel > range[1] {
+        return Err(format!("LDO{n}: selector {sel:#04x} outside {:#04x}..{:#04x}", range[0], range[1]));
+    }
+    slg_write(vsel, sel)?;
+    let en = slg_read(SLG_LDO_ENABLE, 1)?[0];
+    slg_write(SLG_LDO_ENABLE, en | 1 << (n - 1))?;
+    let mut status = 0;
+    for _ in 0..20 {
+        delay_us(100);
+        status = slg_read(vsel + SLG_STATUS, 1)?[0];
+        if status & SLG_VOUT_OK != 0 {
+            break;
+        }
+    }
+    let ok = if status & SLG_VOUT_OK != 0 { "ok" } else { "NOT ok" };
+    Ok(format!("slg LDO{n} {} mV (sel {sel:#04x}) status {status:#04x} {ok}", SLG_MV[n - 1]))
 }
 
 /// What the camera power looks like now; reads only.
@@ -152,12 +202,164 @@ pub fn power_pmic() -> String {
     log.join("\n")
 }
 
+// --- one sensor --------------------------------------------------------------
+
+/// PERIC0's GPIO banks: gppN at 0x10840000 + 0x20 x N.
+const fn gpp(bank: usize, pin: u32) -> Pin {
+    Pin { bank: 0x1084_0000 + 0x20 * bank, pin }
+}
+
+/// A step of a sensor's power-up (the order of LWIS's
+/// `power-up-seqs` in the device tree), followed by a wait in us.
+#[derive(Clone, Copy)]
+enum Step {
+    Slg(usize),
+    Gpio15(u8),
+    CamIo,
+    Mclk,
+    Reset,
+}
+
+struct Sensor {
+    name: &'static str,
+    bus: &'static str,
+    addr: u8,
+    /// CIS_CLKn feeding the sensor, and the pin it leaves the SoC on
+    /// (function 2 = clock out).
+    clock: usize,
+    mclk: Pin,
+    reset: Pin,
+    steps: &'static [(Step, u64)],
+}
+
+const SENSORS: [Sensor; 3] = [
+    Sensor {
+        // Ultra-wide ("sandworm"): 8-bit values, likely Sony (model id at 0x0016).
+        name: "wide",
+        bus: "3",
+        addr: 0x1a,
+        clock: 0,
+        mclk: gpp(3, 0),
+        reset: gpp(6, 3),
+        steps: &[
+            (Step::Slg(1), 500),
+            (Step::Slg(8), 750),
+            (Step::CamIo, 0),
+            (Step::Slg(6), 0),
+            (Step::Slg(4), 0),
+            (Step::Slg(2), 100),
+            (Step::Mclk, 1000),
+            (Step::Reset, 10_000),
+        ],
+    },
+    Sensor {
+        // Main ("boitata"): Samsung, chip id at 0x0000.
+        name: "main",
+        bus: "1",
+        addr: 0x3d,
+        clock: 3,
+        mclk: gpp(9, 0),
+        reset: gpp(2, 2),
+        steps: &[
+            (Step::Slg(1), 500),
+            (Step::Gpio15(2), 10),
+            (Step::Slg(8), 750),
+            (Step::CamIo, 0),
+            (Step::Slg(4), 2000),
+            (Step::Reset, 1000),
+            (Step::Mclk, 9000),
+        ],
+    },
+    Sensor {
+        // Front ("dokkaebi"): Samsung, chip id at 0x0000.
+        name: "front",
+        bus: "2",
+        addr: 0x10,
+        clock: 1,
+        mclk: gpp(5, 0),
+        reset: gpp(4, 2),
+        steps: &[
+            (Step::Slg(1), 1000),
+            (Step::Slg(8), 1000),
+            (Step::CamIo, 1000),
+            (Step::Slg(3), 1000),
+            (Step::Slg(7), 1000),
+            (Step::Mclk, 1000),
+            (Step::Reset, 10_000),
+        ],
+    },
+];
+
+/// CIS_CLKn on: gate forced on (manual), mux and divider as the boot left
+/// them (26 MHz oscillator, divider 1, as read on the phone).
+fn clock_on(n: usize) -> String {
+    let gate = CMU_TOP + CIS_GATE + 4 * n;
+    w32(gate, r32(gate) | 3 << 20);
+    format!(
+        "CIS_CLK{n}: mux {:#x} div {:#x} gate {:#x}",
+        r32(CMU_TOP + CIS_MUX + 4 * n),
+        r32(CMU_TOP + CIS_DIV + 4 * n),
+        r32(gate)
+    )
+}
+
+fn power_sensor(s: &Sensor) -> String {
+    let mut log = Vec::new();
+    let result = (|| -> Result<(), String> {
+        if slg_read(SLG_ID, 3).is_err() {
+            log.push(power_pmic());
+        }
+        let mut p = pmic()?;
+        s.reset.set_level(false);
+        s.reset.set_function(1);
+        for &(step, wait) in s.steps {
+            match step {
+                Step::Slg(n) => log.push(slg_ldo_on(n)?),
+                Step::Gpio15(n) => {
+                    gpio_high(&mut p, n)?;
+                    log.push(format!("s2mpg15 GPIO{n} high"));
+                }
+                Step::CamIo => {
+                    let v = p.read_in(S2MPG15, BLOCK_REGULATORS, L12S_CTRL);
+                    if v != Some(0x80 | L12S_1V85) {
+                        return Err(format!("LDO12S is {} (campower pmic first)", hex(v)));
+                    }
+                }
+                Step::Mclk => {
+                    log.push(clock_on(s.clock));
+                    s.mclk.set_function(2);
+                }
+                Step::Reset => s.reset.set_level(true),
+            }
+            delay_us(wait);
+        }
+        let bus = crate::zuma_i2c::bus(s.bus).ok_or("no bus")?;
+        bus.power_up();
+        log.push(format!("i2c{} scan: {:x?}", s.bus, bus.scan()));
+        for reg in [0x0000u16, 0x0016] {
+            match bus.write_read(s.addr, &[(reg >> 8) as u8, reg as u8], 4) {
+                Ok(b) => log.push(format!("{} {:#04x} reg {reg:#06x}: {:02x?}", s.name, s.addr, b)),
+                Err(e) => log.push(format!("{} {:#04x} reg {reg:#06x}: {e}", s.name, s.addr)),
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        log.push(format!("campower: {e}"));
+    }
+    log.join("\n")
+}
+
 /// `adb shell campower ...` and `adb shell pmic ...`.
 pub fn command(args: &[&str]) -> String {
     match args {
         ["state"] | [] => state(),
         ["pmic"] => power_pmic(),
-        _ => String::from("campower state|pmic"),
+        ["sensor", name] => match SENSORS.iter().find(|s| s.name == *name) {
+            Some(s) => power_sensor(s),
+            None => String::from("campower sensor wide|main|front"),
+        },
+        _ => String::from("campower state|pmic|sensor wide|main|front"),
     }
 }
 
