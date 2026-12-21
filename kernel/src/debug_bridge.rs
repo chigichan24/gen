@@ -353,6 +353,8 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   peek ADDR [WORDS]         read 32-bit words (hex)
   poke ADDR VALUE           write one 32-bit word
   memdump ADDR LEN          raw bytes (use exec-out)
+  dcinval ADDR LEN          drop the CPU's cached lines of a DMA buffer, dirty ones
+                            unwritten (before a device writes it, and before reading it)
   smc [--el2] FID [X1..X4]  call the secure monitor and show x0..x3 (may hang);
                             --el2 makes the call from gen's hypervisor
   pmu-poke ADDR VALUE       write a PMU register through the secure monitor (Pixel 8)
@@ -484,6 +486,10 @@ impl Services for Commands<'_> {
                 }
                 text(format!("x0..x3 = {:#x} {:#x} {:#x} {:#x}", r[0], r[1], r[2], r[3]))
             }
+            ["dcinval", addr, len] => match (number(addr), number(len)) {
+                (Some(addr), Some(len)) if len <= 256 * 1024 * 1024 => text(dcinval(addr, len)),
+                _ => text("dcinval: ADDR and LEN are numbers, LEN at most 256 MiB"),
+            },
             ["memdump", addr, len] => match (number(addr), number(len)) {
                 (Some(addr), Some(len)) if len <= 64 * 1024 * 1024 => memdump(addr, len),
                 _ => text("memdump: ADDR and LEN are numbers, LEN at most 64 MiB"),
@@ -907,6 +913,27 @@ fn poke(addr: u64, value: u32) -> Option<Box<dyn Stream>> {
     // SAFETY: as above.
     let back = unsafe { (addr as *const u32).read_volatile() };
     text(format!("{addr:#x} <- {value:#010x} (reads back {back:#010x})"))
+}
+
+/// `dcinval ADDR LEN`: invalidate the data cache over a buffer a device
+/// writes (the camera's WDMA is not coherent with the CPU): `memdump` reads
+/// through the cache, so without this it shows the lines it read, or that
+/// gen wrote, before the device did. Dirty lines are dropped, not written
+/// back, so this is only for memory nothing in gen holds.
+fn dcinval(addr: u64, len: u64) -> String {
+    if !range_mapped(addr, len, true) {
+        return format!("dcinval: {addr:#x}..{:#x} is not all mapped for writing", addr.saturating_add(len));
+    }
+    let mut line = addr & !63;
+    while line < addr + len {
+        // SAFETY: mapped writable (DC IVAC counts as a write); the caller
+        // owns the buffer's contents.
+        unsafe { asm!("dc ivac, {}", in(reg) line) };
+        line += 64;
+    }
+    // SAFETY: completes the invalidation before later reads.
+    unsafe { asm!("dsb sy") };
+    format!("dcinval: {addr:#x}..{:#x}", addr + len)
 }
 
 fn memdump(addr: u64, len: u64) -> Option<Box<dyn Stream>> {
