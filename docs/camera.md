@@ -193,9 +193,14 @@ Steps, each checked on the phone over adb (`adb shell i2c ...`,
      whole 4080x3072 frame arrives without an error, about two a second.
    - The colour filter is GRBG: green on the diagonal of each 2x2 cell.
 
-   Left: re-arming the WDMA per frame (one frame per start now), the stock
-   rate (INT DVFS and the front end's clock), focus, and the front and
-   ultra wide cameras.
+   - The WDMA takes one frame per enable: writing 1 to its
+     WDMA_CONFIG_ENABLE again (after clearing its status) takes the next
+     frame that starts. Streaming that way gives every frame, 133 ms apart
+     (7.5 a second at 450 Msps), and the PHY and links stay set between
+     sessions: the next one only starts the sensor again.
+
+   Left: the stock rate (INT DVFS and the front end's clock), and the front
+   and ultra wide cameras.
 5. Done: gen develops the frame and `camera#capture` uses the main camera
    when no frame source is connected (`kernel/src/zuma_csis.rs`,
    `kernel/src/develop.rs`). The tables stay off the repository and out of
@@ -208,10 +213,23 @@ Steps, each checked on the phone over adb (`adb shell i2c ...`,
    per 2x2 cell, sampled to 640x480 at most, black level 64 off, grey-world
    white balance, the brightest 0.5% clipped, gamma 1/2.
 
+   Focus: the lens is an AK7375-type VCM driver at 0x0c on the sensor's
+   bus (stock "act-slenderman"), powered with the sensor. Register 0x02 = 0
+   wakes it (it powers up asleep, 0x20) and 0x00-0x01 take a 12-bit
+   position from bit 4; gen moves it 256 at a time, a millisecond apart.
+   `camera shoot` focuses by contrast: it streams, moves the lens in steps
+   of 256 and then 64 around the sharpest, scoring each frame by the
+   squared green differences between neighbouring cells over the middle
+   half (`develop::sharpness`), and takes the photo one settled frame
+   later. About 3 s a photo (0.4 s with `camera focus N`, a fixed
+   position; `camera focus auto` goes back). The peak is narrow: close up,
+   about 300 of the 4096 positions wide, so coarser steps miss it.
+   `camera sweep STEP` prints the curve, `camera burst N` frames in a row.
+
 ## Next
 
-- The Pixel 8's main camera at its stock rate, continuous frames, focus,
-  and the other two cameras (step 4's "Left").
+- The Pixel 8's main camera at its stock rate, and the other two cameras
+  (step 4's "Left").
 - Lean, where gen-camera's Functions are published: Cells that use the
   camera go to gen-registry like any other, with their proofs (see the
   registry's format). The camera Functions themselves are device Functions
