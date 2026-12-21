@@ -897,6 +897,16 @@ fn pmu_smc(addr: usize, op: u64, a: u64, b: u64) -> u64 {
     monitor([0x8200_0504, addr as u64, op, a, b])[0]
 }
 
+/// Leave the "bootloader" reboot reason in PMU SYSIP_DAT0 now, so that a
+/// reset that keeps it (warm resets; maybe the watchdog's) stops in
+/// Fastboot.
+#[cfg(feature = "board-pixel8")]
+pub fn arm_fastboot_on_reset() {
+    const PMU_SYSIP_DAT0: usize = 0x1546_0810;
+    let status = pmu_smc(PMU_SYSIP_DAT0, 1, 0xfc, 0);
+    crate::println!("gen: resets go to Fastboot (SYSIP_DAT0 = 0xfc, monitor said {status:#x})");
+}
+
 /// An SMC from gen's hypervisor if it holds EL2 (as pKVM makes them on
 /// Android), else from gen at EL1.
 fn monitor(x: [u64; 5]) -> [u64; 4] {

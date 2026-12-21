@@ -203,7 +203,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
         println!("gen: boot arguments: {}", args.as_str());
     }
     guest::set_args(args);
-    // gen runs on one core: the fastest one (Pixel 8: the Cortex-X4).
+    // gen runs on one core: the fastest one (Pixel 8: the Cortex-X3).
     #[cfg(feature = "board-pixel8")]
     bigcore::move_to(_fast_cpu, device_tree, loaded_at);
     // Why the last boot stopped, if it panicked (Pixel 8, warm reset).
@@ -212,6 +212,12 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     unsafe {
         lastlog::print_saved()
     };
+    // `gen.reset_to=fastboot`: any later reset (a hang caught by the
+    // watchdog included) should stop in Fastboot, for unattended testing.
+    #[cfg(feature = "board-pixel8")]
+    if guest::args().get("reset_to") == Some("fastboot") {
+        debug_bridge::arm_fastboot_on_reset();
+    }
     // On a phone, show progress on screen until the shell draws (the
     // screen log works before the MMU is on).
     if board::FRAMEBUFFER.is_some() {
