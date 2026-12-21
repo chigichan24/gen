@@ -124,6 +124,8 @@ pub struct Function {
     pub uses: u64,
     /// The registry clock at its last call: orders Cells for eviction.
     pub last_used: u64,
+    /// Where it came from and what it was tested with (kernel/src/registry.rs).
+    pub provenance: crate::registry::Provenance,
 }
 
 impl Function {

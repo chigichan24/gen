@@ -234,6 +234,7 @@ fn functions(package: &str, document: &Value, registry: &Registry) -> Result<Vec
             implementation: Implementation::External { package: String::from(package) },
             uses: 0,
             last_used: 0,
+            provenance: Default::default(),
         })
         .collect())
 }

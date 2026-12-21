@@ -90,6 +90,7 @@ impl Store {
                 implementation,
                 uses: f["uses"].as_u64().unwrap_or(0),
                 last_used: f["lastUsed"].as_u64().unwrap_or(0),
+                provenance: provenance_from(f),
             });
             cells += 1;
         }
@@ -97,6 +98,15 @@ impl Store {
             doc["permissions"][key].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
         };
         registry.permissions = crate::permission::Policy::restore(packages("allowed"), packages("denied"));
+        let sources = crate::registry::settings();
+        sources.mode = match doc["registry"]["mode"].as_str() {
+            Some("off") => crate::registry::Mode::Off,
+            _ => crate::registry::Mode::Ask,
+        };
+        sources.trusted = doc["registry"]["trusted"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+            .unwrap_or_default();
         let surface = doc.get("surface").filter(|s| !s.is_null()).map(Value::to_string);
         let history = doc["history"]
             .as_array()
@@ -134,6 +144,7 @@ impl Store {
                     "code": to_hex(code),
                     "uses": f.uses,
                     "lastUsed": f.last_used,
+                    "provenance": provenance_to(f),
                 })),
                 Implementation::ProvedCell { code, params, spec } => Some(json!({
                     "id": f.id,
@@ -143,6 +154,7 @@ impl Store {
                     "code": to_hex(code),
                     "uses": f.uses,
                     "lastUsed": f.last_used,
+                    "provenance": provenance_to(f),
                 })),
                 // Re-listed from the provider on every boot.
                 Implementation::Device(_) | Implementation::External { .. } => None,
@@ -156,6 +168,12 @@ impl Store {
             "permissions": {
                 "allowed": registry.permissions.with(crate::permission::Entry::Allowed),
                 "denied": registry.permissions.with(crate::permission::Entry::Denied),
+            },
+            // Registries (kernel/src/registry.rs): ask or off, and the
+            // publishers the user trusts.
+            "registry": {
+                "mode": if crate::registry::settings().mode == crate::registry::Mode::Off { "off" } else { "ask" },
+                "trusted": crate::registry::settings().trusted,
             },
             "history": history
                 .iter()
@@ -171,6 +189,35 @@ impl Store {
         self.disk.write(1, payload.as_bytes())?;
         self.disk.write(0, &header)?;
         Ok(())
+    }
+}
+
+fn provenance_to(f: &Function) -> Value {
+    let p = &f.provenance;
+    json!({
+        "origin": p.origin.as_ref().map(|o| json!({"digest": o.digest, "publisher": o.publisher, "key": o.key})),
+        "examples": p.examples.iter().map(crate::registry::Example::to_json).collect::<Vec<_>>(),
+        "proof": p.proof.as_ref().map(|(program, proof)| json!({"program": program, "proof": proof})),
+    })
+}
+
+fn provenance_from(f: &Value) -> crate::registry::Provenance {
+    let p = &f["provenance"];
+    let text = |v: &Value| String::from(v.as_str().unwrap_or(""));
+    crate::registry::Provenance {
+        origin: p.get("origin").filter(|o| o.is_object()).map(|o| crate::registry::Origin {
+            digest: text(&o["digest"]),
+            publisher: text(&o["publisher"]),
+            key: text(&o["key"]),
+        }),
+        examples: p["examples"]
+            .as_array()
+            .map(|a| a.iter().filter_map(crate::registry::Example::from_json).collect())
+            .unwrap_or_default(),
+        proof: match (p["proof"]["program"].as_str(), p["proof"]["proof"].as_str()) {
+            (Some(program), Some(proof)) => Some((String::from(program), String::from(proof))),
+            _ => None,
+        },
     }
 }
 

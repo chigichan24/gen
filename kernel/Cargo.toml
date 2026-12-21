@@ -30,6 +30,10 @@ ttf-parser = { version = "0.25", default-features = false, features = ["no-std-f
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 linked_list_allocator = { version = "0.10", default-features = false }
+# Function bundles from a registry: content digest and publisher signature
+# (kernel/src/registry.rs, docs/registry.md).
+sha2 = { version = "0.10", default-features = false }
+ed25519-compact = { version = "2", default-features = false }
 
 [features]
 # Boot into the conformance harness instead of the shell (tools/conformance.py).

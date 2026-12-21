@@ -31,8 +31,75 @@ pub fn register_all(registry: &mut Registry) {
         }),
         uses: 0,
         last_used: 0,
+        provenance: Default::default(),
     });
     register_permissions(registry);
+    register_registry(registry);
+}
+
+/// Settings for Function registries (kernel/src/registry.rs). Every
+/// Function a registry offers still needs the user's tap on gen's own
+/// screen, unless they trust its publisher, so the model may switch
+/// registries on and off and drop trust; it can never add trust.
+fn register_registry(target: &mut Registry) {
+    let function = |name: &str, instructions: &str, params: Vec<Param>, f: crate::function::DeviceFn| Function {
+        id: alloc::format!("registry#{name}"),
+        instructions: String::from(instructions),
+        params,
+        returns: Type::Object,
+        enabled: true,
+        implementation: Implementation::Device(f),
+        uses: 0,
+        last_used: 0,
+        provenance: Default::default(),
+    };
+    target.register(function(
+        "settings",
+        "Whether gen offers Functions from a registry when one is missing, and which publishers the user trusts. \
+         Functions it pulled say where they came from. \
+         Result: {\"mode\": \"ask\"|\"off\", \"trusted\": [string], \"pulled\": [{\"id\": string, \"publisher\": string}]}.",
+        vec![],
+        |_| Ok(registry_settings().to_string()),
+    ));
+    target.register(function(
+        "set",
+        "Change registry settings. mode \"off\": always build missing Functions here; \"ask\": offer a registry's \
+         Function and let the user choose. untrust: a publisher key from registry#settings, or \"all\". \
+         Result: same as registry#settings.",
+        vec![
+            Param { name: "mode", ty: Type::String, required: false, schema: String::new(), description: String::from("\"ask\" or \"off\"") },
+            Param { name: "untrust", ty: Type::String, required: false, schema: String::new(), description: String::from("a publisher key, or \"all\"") },
+        ],
+        |args| {
+            use crate::registry::{settings, Mode};
+            let v: Value = serde_json::from_str(args).map_err(|_| Error::InvalidArgument("arguments are not a JSON object"))?;
+            match v.get("mode").and_then(Value::as_str) {
+                Some("off") => settings().mode = Mode::Off,
+                Some("ask") => settings().mode = Mode::Ask,
+                Some(_) => return Err(Error::InvalidArgument("mode is \"ask\" or \"off\"")),
+                None => {}
+            }
+            match v.get("untrust").and_then(Value::as_str) {
+                Some("all") => settings().trusted.clear(),
+                Some(key) => settings().trusted.retain(|k| k != key),
+                None => {}
+            }
+            Ok(registry_settings().to_string())
+        },
+    ));
+}
+
+fn registry_settings() -> Value {
+    use crate::registry::{settings, Mode};
+    let pulled: Vec<Value> = registry()
+        .iter()
+        .filter_map(|f| f.provenance.origin.as_ref().map(|o| json!({"id": f.id, "publisher": o.publisher, "digest": o.digest})))
+        .collect();
+    json!({
+        "mode": if settings().mode == Mode::Off { "off" } else { "ask" },
+        "trusted": settings().trusted,
+        "pulled": pulled,
+    })
 }
 
 fn package_param() -> Vec<Param> {
@@ -65,6 +132,7 @@ fn register_permissions(target: &mut Registry) {
         implementation: Implementation::Device(f),
         uses: 0,
         last_used: 0,
+        provenance: Default::default(),
     };
     target.register(function(
         "list",

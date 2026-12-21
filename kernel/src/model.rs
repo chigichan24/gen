@@ -60,6 +60,13 @@ pub trait Toolchain {
         Err(String::from("this toolchain has no proof checker"))
     }
 
+    /// Bundles a Function registry offers for `id`, as JSON text, newest
+    /// first (docs/registry.md). gen checks every byte itself; the
+    /// toolchain only fetches them. Empty when there is no registry.
+    fn registry_find(&mut self, _id: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The Cell language (Lean source) if this toolchain can check proofs.
     fn prover(&mut self) -> Option<String> {
         None
@@ -249,6 +256,13 @@ impl Toolchain for HostToolchain {
         let reply = self.0.borrow_mut().request(json!({ "type": "check_spec", "spec": spec }))?;
         let text = |key: &str| reply[key].as_str().map(String::from).ok_or_else(|| alloc::format!("no {key} in reply"));
         Ok((text("lean")?, text("theorem")?))
+    }
+
+    fn registry_find(&mut self, id: &str) -> Vec<String> {
+        let Ok(reply) = self.0.borrow_mut().request(json!({ "type": "registry_find", "function": id })) else {
+            return Vec::new();
+        };
+        reply["bundles"].as_array().into_iter().flatten().map(Value::to_string).collect()
     }
 
     fn specs(&mut self) -> Vec<(String, String)> {

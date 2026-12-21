@@ -59,6 +59,7 @@ mod photo;
 mod png;
 mod model;
 mod provider;
+mod registry;
 mod rtc;
 mod screen_log;
 mod shell;

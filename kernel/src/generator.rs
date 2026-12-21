@@ -17,6 +17,7 @@ use crate::function::{self, registry, Function, Implementation, Type};
 use crate::contract::{self, Draft};
 use crate::permission::{self, Choice};
 use crate::model::{Message, ModelBackend, Spec, Toolchain};
+use crate::registry::{self as sources, Candidate, Example, Mode};
 
 const MAX_HISTORY: usize = 16;
 const MAX_FUNCTION_ROUNDS: usize = 3;
@@ -43,6 +44,19 @@ pub struct Generator {
     pending: Option<Pending>,
     /// A permission prompt on screen, waiting for the user.
     asking: Option<Asking>,
+    /// A registry's offer on screen, waiting for the user.
+    offering: Option<Offering>,
+    /// Functions the user chose to build here rather than pull, for the
+    /// rest of this request.
+    build_here: Vec<String>,
+}
+
+/// Function calls held back until the user answers a registry's offer.
+struct Offering {
+    done: Vec<Value>,
+    /// Starting with the call that faulted.
+    calls: Vec<Value>,
+    candidate: Candidate,
 }
 
 /// Function calls held back until the user accepts a contract.
@@ -71,19 +85,32 @@ enum Called {
     Confirm { id: String, args: String, draft: Draft },
     /// The user has to allow `package` first (kernel/src/permission.rs).
     Ask { package: String },
+    /// A registry has the missing Function: the user decides whether to
+    /// pull it or build it here (kernel/src/registry.rs).
+    Offer(Candidate),
 }
 
 impl Generator {
     pub fn new(backend: Box<dyn ModelBackend>, toolchain: Box<dyn Toolchain>) -> Self {
-        Generator { backend, toolchain, history: Vec::new(), specs: None, pending: None, asking: None }
+        Generator {
+            backend,
+            toolchain,
+            history: Vec::new(),
+            specs: None,
+            pending: None,
+            asking: None,
+            offering: None,
+            build_here: Vec::new(),
+        }
     }
 
     pub fn handle(&mut self, intent: Intent, renderer: &mut Renderer) -> Result<(), String> {
         let result = self.handle_intent(intent, renderer);
         // "Only this time" lasts until the screen answers the request; a
         // prompt still on screen keeps the request open.
-        if self.asking.is_none() && self.pending.is_none() {
+        if self.asking.is_none() && self.pending.is_none() && self.offering.is_none() {
             registry().permissions.end_request();
+            self.build_here.clear();
         }
         result
     }
@@ -94,6 +121,12 @@ impl Generator {
             match self.answer(asking, intent, renderer)? {
                 Some(results) => self.push("user", results),
                 None => return Ok(()), // another prompt is on screen
+            }
+        } else if let Some(offering) = self.offering.take() {
+            close_system_surface(renderer);
+            match self.decide(offering, intent, renderer)? {
+                Some(results) => self.push("user", results),
+                None => return Ok(()),
             }
         } else if let Some(pending) = self.pending.take() {
             close_system_surface(renderer);
@@ -165,6 +198,15 @@ impl Generator {
                     crate::println!("gen: asking the user to allow {package}");
                     show(renderer, &permission_surface(&package, c, self.japanese()));
                     self.asking = Some(Asking { done, calls: calls[i..].to_vec(), package });
+                    return Ok(None);
+                }
+                Called::Offer(candidate) => {
+                    crate::println!(
+                        "gen: a registry has {} from {}; asking the user",
+                        candidate.id, candidate.origin.publisher
+                    );
+                    show(renderer, &offer_surface(&candidate, self.japanese()));
+                    self.offering = Some(Offering { done, calls: calls[i..].to_vec(), candidate });
                     return Ok(None);
                 }
             }
@@ -416,6 +458,16 @@ impl Generator {
             crate::println!("gen: {id} failed in the app: error {code}: {message}");
         }
         if matches!(result, Err(function::Error::NotFound)) && is_function_id(id) {
+            if let Some(candidate) = self.from_registry(id) {
+                if !sources::settings().trusts(&candidate.origin.key) {
+                    return Called::Offer(candidate);
+                }
+                crate::println!("gen: {id} is from a publisher the user trusts; installing");
+                match self.pull(candidate) {
+                    Ok(()) => return Called::Done(call_result(id, registry().call(id, &args))),
+                    Err(e) => crate::println!("gen: could not use the registry's {id}: {e}"),
+                }
+            }
             crate::println!("gen: function fault: {id} does not exist, generating a Cell");
             let generated = match self.toolchain.spec(id) {
                 Some(spec) => self.generate_proved_cell(id, &args, &spec),
@@ -445,6 +497,113 @@ impl Generator {
                 "message": format!("{why}; call it with integer arguments named {}", params.join(", ")) }));
         }
         Called::Done(call_result(id, result))
+    }
+
+    /// The first bundle a registry offers for `id` that passes every check
+    /// that can run before the user agrees, preferring a trusted publisher.
+    /// `None` when registries are off, the user chose to build `id` here,
+    /// or nothing fits.
+    fn from_registry(&mut self, id: &str) -> Option<Candidate> {
+        if sources::settings().mode == Mode::Off || self.build_here.iter().any(|b| b == id) {
+            return None;
+        }
+        let mut found: Option<Candidate> = None;
+        for bundle in self.toolchain.registry_find(id) {
+            match sources::check(&bundle, id) {
+                Ok(c) => {
+                    let trusted = sources::settings().trusts(&c.origin.key);
+                    crate::println!(
+                        "gen: registry: {id} from {} ({}) passed its checks{}",
+                        c.origin.publisher,
+                        sources::fingerprint(&c.origin.key),
+                        if trusted { ", publisher trusted" } else { "" }
+                    );
+                    if trusted {
+                        return Some(c);
+                    }
+                    found.get_or_insert(c);
+                }
+                Err(e) => crate::println!("gen: registry: refused a bundle for {id}: {e}"),
+            }
+        }
+        found
+    }
+
+    /// The user agreed (or trusts the publisher): re-check a proof with
+    /// this device's prover, run the examples, and register it.
+    fn pull(&mut self, c: Candidate) -> Result<(), String> {
+        if let (Some((program, proof)), Implementation::ProvedCell { code, spec, .. }) = (&c.proof, &c.implementation) {
+            if self.toolchain.prover().is_none() {
+                return Err(String::from("a proved Cell needs a prover on this device to re-check its proof"));
+            }
+            let generated = (!spec.is_empty()).then_some(spec.as_str());
+            // Lean on this device, for every example: the proof checks, the
+            // proved program compiles to exactly the bundle's code, and
+            // Lean's value of the program is the example's result.
+            for e in &c.examples {
+                let proved = self.toolchain.prove(&c.id, program, proof, &e.args, generated)?;
+                if &proved.code != code {
+                    return Err(String::from("the proof checks, but its program does not compile to the bundle's code"));
+                }
+                let lean: Value = serde_json::from_str(&proved.expected).unwrap_or(Value::Null);
+                if serde_json::from_str::<Value>(&e.result).ok() != Some(lean) {
+                    return Err(format!("Lean computes {} for {}, the bundle says {}", proved.expected, e.args, e.result));
+                }
+            }
+            crate::println!("gen: registry: Lean re-checked the proof of {} and its {} example(s)", c.id, c.examples.len());
+        }
+        let n = sources::run_examples(&c)?;
+        crate::println!("gen: registry: {} passed its {n} example(s)", c.id);
+        sources::install(c);
+        Ok(())
+    }
+
+    /// The user answered a registry's offer.
+    fn decide(&mut self, offering: Offering, intent: Intent, renderer: &mut Renderer) -> Result<Option<String>, String> {
+        let Offering { done, calls, candidate } = offering;
+        let event = match &intent {
+            Intent::Action(action) => serde_json::from_str::<Value>(action)
+                .ok()
+                .filter(|v| v.pointer("/action/surfaceId").and_then(Value::as_str) == Some(permission::SYSTEM_SURFACE))
+                .and_then(|v| v.pointer("/action/name").and_then(Value::as_str).map(String::from)),
+            Intent::Text(_) => None,
+        };
+        let id = candidate.id.clone();
+        match event.as_deref() {
+            Some(sources::USE) | Some(sources::TRUST) => {
+                if event.as_deref() == Some(sources::TRUST) {
+                    let key = candidate.origin.key.clone();
+                    crate::println!("gen: the user trusts publisher {}", candidate.origin.publisher);
+                    if !sources::settings().trusts(&key) {
+                        sources::settings().trusted.push(key);
+                    }
+                }
+                crate::println!("gen: the user takes {id} from the registry");
+                if let Err(e) = self.pull(candidate) {
+                    crate::println!("gen: could not use the registry's {id}: {e}; building it here");
+                    self.build_here.push(id);
+                }
+                self.run_calls(done, calls, renderer)
+            }
+            Some(sources::BUILD) | Some(sources::OFF) => {
+                if event.as_deref() == Some(sources::OFF) {
+                    crate::println!("gen: the user turned registries off");
+                    sources::settings().mode = Mode::Off;
+                }
+                crate::println!("gen: the user builds {id} here");
+                self.build_here.push(id);
+                self.run_calls(done, calls, renderer)
+            }
+            _ => {
+                crate::println!("gen: the user did not answer the offer for {id}");
+                let mut results = self.declined(done, &calls, &id, "the user did not choose where the Function comes from");
+                match intent {
+                    Intent::Text(text) => results.push_str(&format!("\nIntent (typed by the user): {text}")),
+                    Intent::Action(action) => results.push_str(&format!("\nIntent (A2UI action from a surface): {action}")),
+                }
+                Ok(Some(results))
+            }
+        }
     }
 
     /// A spec for `id` from the spec model, checked by Lean; `None` when the
@@ -551,6 +710,13 @@ impl Generator {
             implementation: Implementation::Cell { code, grants },
             uses: 0,
             last_used: registry().clock,
+            // The test run is the example a registry would re-run. A Cell
+            // may read the clock or roll a die, so only its shape must match.
+            provenance: sources::Provenance {
+                origin: None,
+                examples: alloc::vec![Example { args: String::from(args), result: result.clone(), exact: false }],
+                proof: None,
+            },
         });
         Ok(())
     }
@@ -594,6 +760,7 @@ impl Generator {
         let proved = self.toolchain.prove(id, program, proof, args, spec.generated.as_deref())?;
         crate::println!("gen: Lean accepted the proof for {id}; compiled to {} bytes", proved.code.len());
         // Lean checked the program; this run checks the compiler.
+        let mut examples = Vec::new();
         match function::proved_args(&proved.params, args) {
             Ok(values) => {
                 let out = crate::cell::run_proved(&proved.code, &values).map_err(|e| format!("test run {e}"))?;
@@ -604,6 +771,7 @@ impl Generator {
                     ));
                 }
                 crate::println!("gen: proved Cell for {id} passed its test run: {out} (Lean agrees)");
+                examples.push(Example { args: String::from(args), result: out, exact: true });
             }
             Err(_) => crate::println!("gen: {args} does not match the parameters of {id}; no test run"),
         }
@@ -620,6 +788,7 @@ impl Generator {
             },
             uses: 0,
             last_used: registry().clock,
+            provenance: sources::Provenance { origin: None, examples, proof: Some((String::from(program), String::from(proof))) },
         });
         Ok(())
     }
@@ -769,6 +938,68 @@ fn permission_surface(package: &str, call: &Value, ja: bool) -> String {
     components.extend(button("allow", t("許可する", "Allow"), permission::ALLOW, true));
     components.extend(button("once", t("今回のみ", "Only this time"), permission::ALLOW_ONCE, false));
     components.extend(button("deny", t("許可しない", "Don't allow"), permission::DENY, false));
+    json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": permission::SYSTEM_SURFACE,
+            "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+            "components": components,
+        }
+    })
+    .to_string()
+}
+
+/// A registry's offer for a missing Function: what it is, who signed it,
+/// what it may reach, and four buttons. Drawn by gen, never the model.
+fn offer_surface(c: &Candidate, ja: bool) -> String {
+    let t = |ja_text: &'static str, en: &'static str| if ja { ja_text } else { en };
+    let grants = c.grants();
+    let reach = if grants.is_empty() {
+        String::from(t("ほかの機能は使いません", "It uses no other Function"))
+    } else {
+        format!("{} {}", t("使う機能:", "It uses:"), grants.join(", "))
+    };
+    let checks = format!(
+        "{} {} {}",
+        t("署名を確認済み。", "Signature verified."),
+        if c.kind() == "proved" {
+            t("仕様を満たす証明をこの端末の Lean で検証し、", "Lean re-checks its proof here, and it")
+        } else {
+            t("証明はありません。", "It has no proof. It")
+        },
+        if ja {
+            format!("使う前に {} 件の例で動作を確かめます。", c.examples.len())
+        } else {
+            format!("runs {} example(s) before it is kept.", c.examples.len())
+        }
+    );
+    let mut instructions = c.instructions.clone();
+    if instructions.chars().count() > 120 {
+        instructions = instructions.chars().take(117).collect::<String>() + "...";
+    }
+    let button = |cid: &str, label: &str, action: &str, primary: bool| {
+        let mut b = json!({"id": cid, "component": "Button", "child": format!("{cid}_label"),
+            "action": {"event": {"name": action, "context": {"function": c.id}}}});
+        if primary {
+            b["variant"] = json!("primary");
+        }
+        [b, json!({"id": format!("{cid}_label"), "component": "Text", "text": label})]
+    };
+    let mut components = alloc::vec![
+        json!({"id": "root", "component": "Column",
+               "children": ["title", "function", "about", "publisher", "reach", "checks", "use", "build", "trust", "off"]}),
+        json!({"id": "title", "component": "Text", "text": t("# 機能をレジストリから取りますか?", "# Take this from a registry?")}),
+        json!({"id": "function", "component": "Text", "text": c.id}),
+        json!({"id": "about", "component": "Text", "variant": "caption", "text": instructions}),
+        json!({"id": "publisher", "component": "Text", "variant": "caption", "text": format!(
+            "{} {} ({})", t("発行元:", "Publisher:"), c.origin.publisher, sources::fingerprint(&c.origin.key))}),
+        json!({"id": "reach", "component": "Text", "variant": "caption", "text": reach}),
+        json!({"id": "checks", "component": "Text", "variant": "caption", "text": checks}),
+    ];
+    components.extend(button("use", t("取って使う", "Use it"), sources::USE, true));
+    components.extend(button("build", t("この端末で作る", "Build it here"), sources::BUILD, false));
+    components.extend(button("trust", t("この発行元は今後も自動で", "Always from this publisher"), sources::TRUST, false));
+    components.extend(button("off", t("レジストリを使わない", "Never use registries"), sources::OFF, false));
     json!({
         "version": "1.0",
         "createSurface": {

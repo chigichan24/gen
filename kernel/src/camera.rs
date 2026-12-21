@@ -207,6 +207,7 @@ fn register(registry: &mut Registry) {
         implementation: Implementation::Device(info),
         uses: 0,
         last_used: 0,
+        provenance: Default::default(),
     });
     registry.register(Function {
         id: format!("{PACKAGE}#capture"),
@@ -231,5 +232,6 @@ fn register(registry: &mut Registry) {
         implementation: Implementation::Device(capture),
         uses: 0,
         last_used: 0,
+        provenance: Default::default(),
     });
 }
