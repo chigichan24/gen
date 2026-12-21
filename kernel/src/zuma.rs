@@ -233,6 +233,13 @@ impl Spi {
 
     fn transfer_mode(&self, buf: &mut [u8], mode_extra: u32) -> bool {
         let mut ok = true;
+        // Keep chip select high for a while between frames: on the fast
+        // core, back-to-back polls gave the touch IC too short a gap and
+        // it answered with garbage.
+        let gap = frequency() * CS_GAP_US / 1_000_000;
+        while counter() < CS_HIGH_SINCE.load(core::sync::atomic::Ordering::Relaxed) + gap {
+            core::hint::spin_loop();
+        }
         w32(CS_REG, 0);
         for chunk in buf.chunks_mut(FIFO) {
             self.flush();
@@ -264,9 +271,14 @@ impl Spi {
         }
         self.flush();
         w32(CS_REG, 1);
+        CS_HIGH_SINCE.store(counter(), core::sync::atomic::Ordering::Relaxed);
         ok
     }
 }
+
+/// Microseconds chip select stays high between two transfers.
+const CS_GAP_US: u64 = 50;
+static CS_HIGH_SINCE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 static TIMEOUT_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
