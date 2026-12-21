@@ -351,6 +351,15 @@ fn power_sensor(s: &Sensor) -> String {
     log.join("\n")
 }
 
+/// Power the main camera (`zuma_csis`): its log, or what failed.
+pub fn power_main() -> Result<String, String> {
+    let log = power_sensor(&SENSORS[1]);
+    if log.contains("campower:") || !log.contains("reg 0x0000: [08, ef") {
+        return Err(log);
+    }
+    Ok(log)
+}
+
 /// `adb shell campower ...` and `adb shell pmic ...`.
 pub fn command(args: &[&str]) -> String {
     match args {

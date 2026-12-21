@@ -1,0 +1,449 @@
+//! The Pixel 8's main camera as a frame source inside gen (docs/camera.md,
+//! "Pixel 8: the phone's own cameras", step 4): the GN2 sensor on I2C bus
+//! 1, its C-PHY on CSIS link 1, the ISP front end's CSIS core writing one
+//! RAW10 frame to memory through LoCH 0, and `develop` turning it into a
+//! photo. The order is the one `tools/csis_bringup.py` found on the phone.
+//!
+//! The sensor's register lists and the PHY's settings are Google's and are
+//! not in this repository: `tools/camtable.py` hands them over the debug
+//! bridge (`camtable put`) into `TABLES`, as "gn2-init", "gn2-mode" and
+//! "dcphy". Without them the camera is not offered.
+//!
+//! Bring-up limits, all measured: ABL leaves the ISP front end's NOC at
+//! 110.6 MHz, which a 4080-pixel line overruns at the sensor's stock 1800
+//! Msps (link ERR_DESKEW_OVER). Without touching a voltage, the sensor's
+//! output clock goes to a quarter (0x0312 = 2), lines four times as long
+//! (0x0342) and the link to 450 Msps: about two frames a second.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::arch::asm;
+
+use crate::camera_tables::{self, Item, PhySection, Tables};
+use crate::develop::{self, Raw10};
+use crate::zuma::{delay_us, wait_for};
+
+fn r32(addr: usize) -> u32 {
+    // SAFETY: the ISP front end, its PHY, sysreg and S2MPUs and the PMU are
+    // device blocks in gen's device mapping.
+    unsafe { (addr as *const u32).read_volatile() }
+}
+
+fn w32(addr: usize, value: u32) {
+    // SAFETY: as for r32.
+    unsafe { (addr as *mut u32).write_volatile(value) };
+}
+
+fn update(addr: usize, mask: u32, value: u32) {
+    w32(addr, (r32(addr) & !mask) | (value & mask));
+}
+
+// --- the tables ---------------------------------------------------------------
+
+static mut TABLES: Tables = Tables::new();
+
+fn tables() -> &'static mut Tables {
+    // SAFETY: only the boot core runs kernel code, never re-entrantly.
+    unsafe { &mut *(&raw mut TABLES) }
+}
+
+const INIT: &str = "gn2-init";
+const MODE: &str = "gn2-mode";
+const PHY_FILE: &str = "dcphy";
+
+/// Has the host handed gen everything the camera needs?
+pub fn ready() -> bool {
+    [INIT, MODE, PHY_FILE].iter().all(|n| tables().get(n).is_some())
+}
+
+/// `camtable put NAME HEX | clear [NAME] | list`.
+pub fn camtable_command(args: &[&str]) -> String {
+    match args {
+        ["put", name, hex] => match camera_tables::decode_hex(hex).and_then(|b| tables().append(name, &b)) {
+            Ok(len) => format!("ok {len}"),
+            Err(e) => format!("camtable: {e}"),
+        },
+        ["clear"] => {
+            tables().clear(None);
+            String::from("ok")
+        }
+        ["clear", name] => {
+            tables().clear(Some(name));
+            String::from("ok")
+        }
+        ["list"] | [] => {
+            let lines: Vec<String> = tables().list().map(|(n, len)| format!("{n} {len}")).collect();
+            if lines.is_empty() { String::from("no tables") } else { lines.join("\n") }
+        }
+        _ => String::from("camtable put NAME HEX | clear [NAME] | list"),
+    }
+}
+
+// --- the receive PHY -------------------------------------------------------------
+
+const PHY: usize = 0x1C10_0000;
+const BIAS: usize = PHY + 0x1000;
+const LANE: usize = 0x100;
+const PMU_PHY_ISO: usize = 0x1546_3EBC;
+const PD_ISPFE_STATUS: usize = 0x1546_2484;
+const SYSREG_RESET: usize = 0x1C02_0500;
+/// Every PHY slave in the phone's DT (offset, data lanes; 0 = clock only).
+const SLAVES: [(usize, usize); 9] =
+    [(0x1200, 4), (0x1700, 4), (0x2200, 4), (0x2700, 4), (0x2C00, 0), (0x3100, 4), (0x3600, 0), (0x3700, 4), (0x3C00, 0)];
+
+fn smc(x: [u64; 4]) -> u64 {
+    let r0: u64;
+    // SAFETY: the PMU update call Linux's exynos_pmu_update makes; the
+    // monitor changes only the named bit.
+    unsafe {
+        asm!(
+            "smc #0",
+            inout("x0") x[0] => r0,
+            inout("x1") x[1] => _,
+            inout("x2") x[2] => _,
+            inout("x3") x[3] => _,
+            out("x4") _, out("x5") _, out("x6") _, out("x7") _,
+            options(nostack)
+        );
+    }
+    r0
+}
+
+fn run_block(section: &PhySection, columns: &[u32], block: u8, base: usize) -> Result<(), String> {
+    for op in section.ops.iter().filter(|o| o.block == block) {
+        let value = PhySection::value(op, columns)?;
+        let at = base + op.offset as usize;
+        match op.op {
+            0 => w32(at, value),
+            _ => update(at, op.mask, value),
+        }
+    }
+    Ok(())
+}
+
+/// The DC-PHY's isolation off, every slave out of reset, and the bias block
+/// and every slave's trios set for C-PHY at `rate` Msps.
+fn phy_on(rate: u32, log: &mut Vec<String>) -> Result<(), String> {
+    let [_, cphy] = camera_tables::phy_sections(tables().get(PHY_FILE).ok_or("no PHY file")?)?;
+    let cphy = cphy.ok_or("the PHY file has no C-PHY section")?;
+    let columns = cphy.columns(rate)?;
+    if r32(PMU_PHY_ISO) & 1 == 0 {
+        // The monitor's atomic "set" alias, as Linux's exynos_pmu_update.
+        let alias = (PMU_PHY_ISO & !0xFFFF) | (PMU_PHY_ISO & 0x3FFF) | 0xC000;
+        let r = smc([0x8200_0504, alias as u64, 1, 0]);
+        log.push(format!("PHY isolation off: smc {r:#x}"));
+        if r32(PMU_PHY_ISO) & 1 == 0 {
+            return Err(String::from("the DC-PHY's isolation is still on"));
+        }
+    }
+    update(SYSREG_RESET, 0x1FF, 0x1FF);
+    run_block(&cphy, columns, 0, BIAS)?;
+    for (offset, lanes) in SLAVES {
+        for i in 0..lanes.min(3) {
+            run_block(&cphy, columns, 1, PHY + offset + LANE * (i + 1))?;
+        }
+    }
+    Ok(())
+}
+
+// --- the CSIS link ---------------------------------------------------------------
+
+const LINK: usize = 1;
+const LINKS: usize = 12;
+const CMN_CTRL: usize = 0x04;
+const UPD_SDW: usize = 0x0C;
+const INT_MSK0: usize = 0x10;
+const INT_SRC0: usize = 0x14;
+const INT_MSK1: usize = 0x18;
+const INT_SRC1: usize = 0x1C;
+const LRTE_CONFIG: usize = 0x600;
+const DBG_OPTION: usize = 0x690;
+/// Packet-delimiter (EPD) enable, spacers at reset: the GN2 ends its C-PHY
+/// packets with LRTE delimiters.
+const LRTE_EPD: u32 = 0xFFFF_7FFF;
+const INT0_ERRORS: u32 = 0x7F | (0xFFF << 12);
+const INT1_WANTED: u32 = (1 << 2) | (1 << 1) | (0xF << 3);
+
+fn link_base(n: usize) -> usize {
+    0x1C04_0000 + 0x10000 * n
+}
+
+/// Link `n` on: channel 0 = VC 0 RAW10 (DT 0x2b) at width x height, the
+/// others parked, C-PHY with `trios`, LRTE delimiters expected.
+fn link_on(n: usize, trios: u32, width: u32, height: u32) {
+    let b = link_base(n);
+    w32(b + CMN_CTRL, r32(b + CMN_CTRL) | 2); // soft reset
+    delay_us(2000);
+    let keep = r32(b + CMN_CTRL) & !(1 | 2 | (3 << 8) | (3 << 10) | (7 << 13) | (1 << 21));
+    w32(b + DBG_OPTION, 0);
+    w32(b + INT_SRC0, 0xFFFF_FFFF);
+    w32(b + INT_SRC1, 0xFFFF_FFFF);
+    for ch in 0..4 {
+        let (dt, vc, resol) = if ch == 0 { (0x2B, 0, height << 16 | width) } else { (0x3F, 15, 0) };
+        w32(b + 0x40 + 0x10 * ch, (dt << 2) | (3 << 12) | (vc << 16));
+        w32(b + 0x44 + 0x10 * ch, resol);
+    }
+    w32(b + LRTE_CONFIG, LRTE_EPD);
+    w32(b + UPD_SDW, 0xF);
+    w32(b + INT_MSK0, INT0_ERRORS);
+    w32(b + INT_MSK1, INT1_WANTED);
+    w32(b + CMN_CTRL, keep | 1 | ((trios - 1) << 8) | (3 << 10) | (2 << 13) | (1 << 12) | (1 << 21));
+}
+
+// --- the CSIS core's WDMA -----------------------------------------------------
+
+const CORE: usize = 0x1C32_0000;
+const LOCH_INT_ISR: usize = 0x8C;
+const LOCH_INT_IMR: usize = 0x94;
+const LOCH_EN_SET: usize = 0xA0;
+const LOCH_EN_CLR: usize = 0xA4;
+const LOCH_ABORT: usize = 0xAC;
+const FRAME_ID_CLR: usize = 0xB0;
+const LOCH: usize = 0;
+const S2MPUS: [usize; 3] = [0x1C14_0000, 0x1C18_0000, 0x1C1C_0000];
+const S2MPU_PROT_EN_CLR: usize = 0x54;
+
+// LoCH image registers (omamobile zumapro-csis-core.h).
+const ABORT_DONE_ISR: usize = 0x004;
+const WDMA_CONTEXT_ENABLE: usize = 0x018;
+const WDMA_CONFIG_ENABLE: usize = 0x01C;
+const WDMA_CONFIG_MISS: usize = 0x020;
+const PROC_ISR: usize = 0x024;
+const PROC_IER: usize = 0x02C;
+const PROC_IMR: usize = 0x030;
+const ERR_ISR: usize = 0x038;
+const ERR_IMR: usize = 0x044;
+const MSK: [usize; 4] = [0x060, 0x064, 0x06C, 0x070];
+const ISP_RESOL: usize = 0x074;
+const AUTO_REC: [usize; 2] = [0x078, 0x07C];
+const BATCH_CTL: usize = 0x088;
+const CTL: usize = 0x08C;
+const LOCH_EN_STATUS: usize = 0x0A8;
+const SQ: [usize; 4] = [0x108, 0x10C, 0x110, 0x114];
+const BAYER_ENABLE: usize = 0x140;
+const BAYER_CROP_EN: usize = 0x144;
+const BAYER_MEM_FORMAT: usize = 0x150;
+const BAYER_STRIDE: usize = 0x154;
+const ADDR_LSB0: usize = 0x1C0;
+const ADDR_MSB0: usize = 0x1C4;
+/// PROC_ISR's DMA-done bit.
+const DMA_DONE: u32 = 1 << 4;
+
+fn img(reg: usize) -> usize {
+    CORE + 0x400 + 0x400 * LOCH + reg
+}
+
+/// LoCH 0 takes link 1's channel 0 and writes one frame, packed RAW10 as on
+/// the wire, to `addr` (omamobile's zp_core_route and zp_core_wdma_start).
+fn dma_on(addr: u64, sq: u64, raw: Raw10) {
+    for base in S2MPUS {
+        w32(base + S2MPU_PROT_EN_CLR, 0xFF);
+    }
+    w32(img(WDMA_CONFIG_ENABLE), 0);
+    w32(img(WDMA_CONTEXT_ENABLE), 0);
+    if r32(img(LOCH_EN_STATUS)) & 0x100 != 0 {
+        w32(CORE + LOCH_EN_SET, 1 << LOCH);
+    }
+    w32(CORE + LOCH_ABORT, 1 << LOCH);
+    delay_us(20_000);
+    w32(CORE + LOCH_EN_CLR, 1 << LOCH);
+    for reg in [ABORT_DONE_ISR, PROC_ISR, ERR_ISR] {
+        w32(img(reg), r32(img(reg)));
+    }
+    w32(CORE + LOCH_INT_ISR, 1 << LOCH);
+    w32(CORE + FRAME_ID_CLR, 1 << LOCH);
+    for reg in AUTO_REC {
+        w32(img(reg), 0);
+    }
+    for reg in MSK {
+        w32(img(reg), 1);
+    }
+    w32(img(CTL), ((LINK as u32) << 24) | (2 << 8));
+    w32(img(BATCH_CTL), 0);
+    w32(img(ISP_RESOL), raw.height << 16 | raw.width);
+    w32(img(PROC_IER), 0x1 | 0x2 | 0x8 | 0x10);
+    w32(img(BAYER_MEM_FORMAT), 4);
+    w32(img(BAYER_STRIDE), raw.stride);
+    w32(img(BAYER_CROP_EN), 0);
+    w32(img(BAYER_ENABLE), 1);
+    w32(img(SQ[0]), 0);
+    w32(img(SQ[1]), 0);
+    w32(img(SQ[2]), sq as u32);
+    w32(img(SQ[3]), (sq >> 32) as u32);
+    w32(img(ADDR_LSB0), addr as u32 & 0xFFFF_FFE0);
+    w32(img(ADDR_MSB0), (addr >> 32) as u32 & 0xF);
+    for reg in [PROC_ISR, ERR_ISR] {
+        w32(img(reg), r32(img(reg)));
+    }
+    w32(img(WDMA_CONFIG_MISS), 1);
+    w32(img(PROC_IMR), 0x1 | 0x2 | 0x10 | 0x20);
+    w32(img(ERR_IMR), 0x3FFF);
+    w32(CORE + LOCH_INT_ISR, 1 << LOCH);
+    w32(CORE + LOCH_INT_IMR, r32(CORE + LOCH_INT_IMR) | 1 << LOCH);
+    w32(img(WDMA_CONFIG_ENABLE), 1);
+    w32(img(WDMA_CONTEXT_ENABLE), 1);
+    w32(CORE + LOCH_EN_SET, 1 << LOCH);
+}
+
+// --- the frame buffer -------------------------------------------------------------
+
+/// Where the frame goes: DRAM gen does not use (it held power-on noise
+/// until the first capture), mapped by gen's identity map, and its status
+/// queue below it.
+const FRAME: u64 = 0x9_4100_0000;
+const STATUS_QUEUE: u64 = 0x9_40F2_0000;
+
+/// Drop the CPU's cached lines of a buffer the WDMA writes: it is not
+/// coherent with them.
+fn dcinval(addr: u64, len: u64) {
+    let mut line = addr & !63;
+    while line < addr + len {
+        // SAFETY: the buffer is DMA memory nothing in gen holds; mapped
+        // writable (checked by `shoot`).
+        unsafe { asm!("dc ivac, {}", in(reg) line) };
+        line += 64;
+    }
+    // SAFETY: completes the invalidation.
+    unsafe { asm!("dsb sy") };
+}
+
+// --- the sensor ---------------------------------------------------------------
+
+const BUS: &str = "1";
+const ADDR: u8 = 0x3D;
+const WIDTH: u32 = 4080;
+const HEIGHT: u32 = 3072;
+const RATE_MSPS: u32 = 450;
+const TRIOS: u32 = 3;
+/// After the HAL's mode: no PDAF lines (0x0720), no embedded data (0x0118;
+/// the link's channel takes DT 0x2b only), the output clock at a quarter
+/// (0x0312) with lines four times as long (0x0342), and a longer exposure
+/// than the mode's 20 lines (0x0202, coarse integration time in lines).
+const OVERRIDES: [(u16, u16); 5] = [(0x0720, 0), (0x0118, 0), (0x0312, 2), (0x0342, 0x62C0), (0x0202, 0x2800)];
+
+static mut LOADED: bool = false;
+
+fn i2c() -> Result<&'static crate::zuma_i2c::Bus, String> {
+    crate::zuma_i2c::bus(BUS).ok_or_else(|| String::from("no I2C bus 1"))
+}
+
+fn write16(reg: u16, value: u16) -> Result<(), String> {
+    let [a, b] = reg.to_be_bytes();
+    let [c, d] = value.to_be_bytes();
+    i2c()?.write_read(ADDR, &[a, b, c, d], 0).map(|_| ()).map_err(|e| format!("GN2 {reg:#06x}: {e}"))
+}
+
+/// Single 8-bit registers (0x0100 stream on/off) take one byte: a 16-bit
+/// write would also set the next register.
+fn write8(reg: u16, value: u8) -> Result<(), String> {
+    let [a, b] = reg.to_be_bytes();
+    i2c()?.write_read(ADDR, &[a, b, value], 0).map(|_| ()).map_err(|e| format!("GN2 {reg:#06x}: {e}"))
+}
+
+fn run_table(name: &str) -> Result<usize, String> {
+    let items = camera_tables::sensor_items(tables().get(name).ok_or_else(|| format!("no table {name}"))?)?;
+    for item in &items {
+        match *item {
+            Item::Write { reg, value } => write16(reg, value)?,
+            Item::WaitUs(us) => delay_us(us as u64),
+        }
+    }
+    Ok(items.len())
+}
+
+/// Power the sensor and load its tables, once (they stay until gen
+/// restarts, or a capture fails).
+fn sensor_on(log: &mut Vec<String>) -> Result<(), String> {
+    // SAFETY: as in `tables`.
+    if unsafe { LOADED } {
+        return Ok(());
+    }
+    log.push(crate::zuma_camera::power_main()?);
+    write16(0xFCFC, 0x4000)?;
+    for name in [INIT, MODE] {
+        log.push(format!("{name}: {} items", run_table(name)?));
+    }
+    // SAFETY: as in `tables`.
+    unsafe { LOADED = true };
+    Ok(())
+}
+
+// --- a photo ---------------------------------------------------------------------
+
+/// Take one frame and develop it to at most `max_w` x `max_h`. Returns the
+/// photo's size and RGB, with a log of the steps.
+pub fn shoot(max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32, Vec<u8>), String> {
+    if !ready() {
+        return Err(String::from("the camera's tables are not loaded (tools/camtable.py)"));
+    }
+    if r32(PD_ISPFE_STATUS) & 1 == 0 {
+        return Err(String::from("the ISP front end's power domain is off"));
+    }
+    let raw = Raw10 { width: WIDTH, height: HEIGHT, stride: (WIDTH * 10 / 8).div_ceil(64) * 64 };
+    let len = raw.stride as u64 * raw.height as u64;
+    if !crate::debug_bridge::range_mapped(FRAME, len, true) || !crate::debug_bridge::range_mapped(STATUS_QUEUE, 0x1000, true) {
+        return Err(String::from("the frame buffer is not mapped"));
+    }
+    let result = (|| {
+        sensor_on(log)?;
+        write8(0x0100, 0)?;
+        write16(0xFCFC, 0x4000)?;
+        for (reg, value) in OVERRIDES {
+            write16(reg, value)?;
+        }
+        phy_on(RATE_MSPS, log)?;
+        for n in 0..LINKS {
+            link_on(n, TRIOS, raw.width, raw.height);
+        }
+        dcinval(FRAME, len);
+        dcinval(STATUS_QUEUE, 0x1000);
+        dma_on(FRAME, STATUS_QUEUE, raw);
+        write8(0x0100, 1)?;
+        let done = wait_for(3_000_000, || r32(img(PROC_ISR)) & DMA_DONE != 0);
+        write8(0x0100, 0)?;
+        let b = link_base(LINK);
+        log.push(format!(
+            "link {LINK}: SRC0 {:#x} SRC1 {:#x}; LoCH {LOCH}: PROC {:#x} ERR {:#x}",
+            r32(b + INT_SRC0),
+            r32(b + INT_SRC1),
+            r32(img(PROC_ISR)),
+            r32(img(ERR_ISR))
+        ));
+        if !done {
+            return Err(String::from("no frame reached memory in 3 s"));
+        }
+        dcinval(FRAME, len);
+        Ok(())
+    })();
+    if let Err(e) = result {
+        // SAFETY: as in `tables`; load the sensor afresh next time.
+        unsafe { LOADED = false };
+        return Err(e);
+    }
+    // SAFETY: mapped (checked above), written by the WDMA and invalidated;
+    // nothing else uses it.
+    let data = unsafe { core::slice::from_raw_parts(FRAME as *const u8, len as usize) };
+    let (w, h) = crate::photo::fit(raw.width / 2, raw.height / 2, max_w, max_h);
+    let rgb = develop::develop(data, raw, w, h)?;
+    log.push(format!("developed {w}x{h}"));
+    Ok((w, h, rgb))
+}
+
+/// `camera shoot`: a photo into gen's album.
+pub fn camera_command(args: &[&str]) -> String {
+    match args {
+        ["shoot"] => {
+            let mut log = Vec::new();
+            let r = shoot(crate::photo::MAX_WIDTH, crate::photo::MAX_HEIGHT, &mut log)
+                .and_then(|(w, h, rgb)| crate::photo::album().add(w, h, rgb, "main").map(|p| p.url()).map_err(String::from));
+            log.push(match r {
+                Ok(url) => format!("camera: {url}"),
+                Err(e) => format!("camera: {e}"),
+            });
+            log.join("\n")
+        }
+        ["state"] | [] => format!("tables {}", if ready() { "loaded" } else { "missing" }),
+        _ => String::from("camera shoot|state"),
+    }
+}

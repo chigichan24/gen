@@ -46,6 +46,42 @@ const CAPTURE_TICKS: u64 = 15 * TICK_HZ;
 
 static mut LINK: Option<Rc<RefCell<HostLink>>> = None;
 
+/// A camera built into the device, used when no frame source is connected
+/// (the Pixel 8's main camera, `zuma_csis`).
+#[derive(Clone, Copy)]
+pub struct Builtin {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Can it take a photo now (its tables are loaded)?
+    pub ready: fn() -> bool,
+    /// A developed photo of at most this size: its width, height and RGB;
+    /// the log of its steps goes in the Vec.
+    pub shoot: fn(u32, u32, &mut Vec<String>) -> Result<(u32, u32, Vec<u8>), String>,
+}
+
+static mut BUILTIN: Option<Builtin> = None;
+static mut REGISTERED: bool = false;
+
+/// The built-in camera, if it can take a photo now.
+fn builtin() -> Option<Builtin> {
+    // SAFETY: as in `link`.
+    unsafe { *(&raw const BUILTIN) }.filter(|b| (b.ready)())
+}
+
+#[cfg_attr(not(feature = "board-pixel8"), allow(dead_code))]
+/// Offer a built-in camera (the Functions are registered if no frame
+/// source link did).
+pub fn set_builtin(registry: &mut Registry, camera: Builtin) {
+    // SAFETY: as in `link`; set once at boot.
+    unsafe { *(&raw mut BUILTIN) = Some(camera) };
+    register(registry);
+}
+
+/// A connected frame source's link.
+fn connected_link() -> Option<Rc<RefCell<HostLink>>> {
+    link().filter(|l| l.borrow().connected())
+}
+
 fn link() -> Option<Rc<RefCell<HostLink>>> {
     // SAFETY: only the boot core runs kernel code, never re-entrantly.
     unsafe { (*(&raw const LINK)).clone() }
@@ -115,18 +151,42 @@ fn info(args: &str) -> Result<String, Error> {
     if serde_json::from_str::<Value>(args).ok().filter(Value::is_object).is_none() {
         return Err(Error::InvalidArgument("camera#info takes no arguments"));
     }
-    let link = link().ok_or_else(|| unavailable(String::from("this device has no camera")))?;
-    let hello = hello(&mut link.borrow_mut())?;
     let photos: Vec<Value> = photo::album()
         .iter()
         .map(|p| json!({ "photo": p.url(), "width": p.width, "height": p.height, "camera": p.camera }))
         .collect();
+    if let (None, Some(b)) = (connected_link(), builtin()) {
+        return Ok(json!({
+            "source": "built-in",
+            "cameras": [{ "id": b.id, "facing": "back", "name": b.name }],
+            "photos": photos,
+        })
+        .to_string());
+    }
+    let link = link().ok_or_else(|| unavailable(String::from("this device has no camera")))?;
+    let hello = hello(&mut link.borrow_mut())?;
     Ok(json!({
         "source": hello["source"].as_str().unwrap_or(""),
         "cameras": cameras(&hello),
         "photos": photos,
     })
     .to_string())
+}
+
+/// A photo from the built-in camera.
+fn capture_builtin(b: Builtin, camera: Option<&str>, max_w: u32, max_h: u32) -> Result<String, Error> {
+    if camera.is_some_and(|c| c != b.id) {
+        return Err(Error::InvalidArgument("no camera has that id"));
+    }
+    let mut log = Vec::new();
+    let shot = (b.shoot)(max_w, max_h, &mut log);
+    for line in &log {
+        crate::println!("gen: camera: {line}");
+    }
+    let (width, height, rgb) = shot.map_err(|e| unavailable(format!("the camera did not take a photo: {e}")))?;
+    let photo = photo::album().add(width, height, rgb, b.id).map_err(|e| unavailable(format!("the photo is damaged: {e}")))?;
+    crate::println!("gen: camera: {} took {}x{} as {}", b.id, width, height, photo.url());
+    Ok(json!({ "photo": photo.url(), "width": width, "height": height, "camera": b.id }).to_string())
 }
 
 fn capture(args: &str) -> Result<String, Error> {
@@ -146,6 +206,9 @@ fn capture(args: &str) -> Result<String, Error> {
     };
     let max_w = size("maxWidth", photo::MAX_WIDTH)?;
     let max_h = size("maxHeight", photo::MAX_HEIGHT)?;
+    if let (None, Some(b)) = (connected_link(), builtin()) {
+        return capture_builtin(b, args.get("camera").and_then(Value::as_str), max_w, max_h);
+    }
     let link = link().ok_or_else(|| unavailable(String::from("this device has no camera")))?;
     let mut link = link.borrow_mut();
     let hello = hello(&mut link)?;
@@ -187,6 +250,10 @@ fn capture(args: &str) -> Result<String, Error> {
 }
 
 fn register(registry: &mut Registry) {
+    // SAFETY: as in `link`.
+    if unsafe { core::mem::replace(&mut *(&raw mut REGISTERED), true) } {
+        return;
+    }
     let int = |name: &'static str, description: &str| Param {
         name,
         ty: Type::Int,

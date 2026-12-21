@@ -88,6 +88,12 @@ mod zuma;
 mod zuma_i2c;
 #[cfg(feature = "board-pixel8")]
 mod zuma_camera;
+#[cfg(feature = "board-pixel8")]
+mod camera_tables;
+#[cfg(feature = "board-pixel8")]
+mod develop;
+#[cfg(feature = "board-pixel8")]
+mod zuma_csis;
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
@@ -365,6 +371,11 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     debug_bridge::init();
     // On the phone the frame source comes over the bridge.
     camera::attach_bridge(function::registry());
+    #[cfg(feature = "board-pixel8")]
+    camera::set_builtin(
+        function::registry(),
+        camera::Builtin { id: "main", name: "Main camera", ready: zuma_csis::ready, shoot: zuma_csis::shoot },
+    );
     debug_bridge::mark("the debug bridge (USB)");
     screen_log::progress("gen is starting");
     let gpu = gpu::Gpu::init(generator::SCREEN_WIDTH, generator::SCREEN_HEIGHT);
