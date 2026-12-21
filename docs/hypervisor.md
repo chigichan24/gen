@@ -323,11 +323,14 @@ On the Pixel 8 gen enters at EL2, and its SMCs already pass through
    `userdata` partition, which erases the phone's own Android data, and
    gen boots with `gen.guest_disk=userdata`: the one partition gen may
    write (`ufs::WRITABLE`). Android boots to `sys.boot_completed`, the
-   bridge attaches (about 3.5 minutes from `fastboot boot`; the guest's
-   own CPU time is most of it, its disk reads take about 6 s), and "メモを追加して" on the phone goes
+   bridge attaches about 2.5 minutes after `fastboot boot` (adb at 47 s,
+   `sys.boot_completed` at about 134 s; the guest's own CPU time on one
+   core is most of it, its disk reads take about 6 s), and "メモを追加して" on the phone goes
    through gen's permission screen to `createNote` in the sample notes app
-   inside Android. The first boot after flashing took longer than an hour
-   (first-boot work on one CPU). Android runs headless; gen keeps the
+   inside Android. The first boot after flashing takes about 7 minutes.
+   The Cuttlefish disk declares the radios gen's guest lacks (NFC,
+   Bluetooth, telephony, UWB, Thread) unavailable, or Android looks for
+   their HALs every second. Android runs headless; gen keeps the
    screen. `adb shell guest stats|console|type` and `adb shell functions`
    show what the guest does. Android
    runs headless; gen keeps the screen.
