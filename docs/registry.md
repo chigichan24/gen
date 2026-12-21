@@ -86,9 +86,18 @@ index.json               {"format": "gen-registry/1",
 functions/<digest>.json  one bundle each
 ```
 
-Newest first. Grouping (collections such as "camera", tags) belongs to the
-registry's index, not to the bundle: a bundle states only what its Cell
-needs, through its grants.
+Newest first. Grouping belongs to the registry's index, not to the
+bundle, so gen needs no abstraction layer over, say, cameras and sensors:
+
+```json
+"collections": {
+  "camera": {"title": "Camera", "needs": ["camera#info", "camera#capture"], "functions": []},
+  "money": {"title": "Money", "functions": ["money#split"]}
+}
+```
+
+`needs` names the device Functions the collection's Cells expect; a
+bundle itself states only what its Cell needs, through its grants.
 
 ## What gen checks, in order
 

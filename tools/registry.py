@@ -5,7 +5,9 @@ A registry is a directory of static files (docs/registry.md), served from
 anywhere: a local checkout, GitHub Pages, any HTTPS host.
 
   index.json                {"format": "gen-registry/1",
-                             "functions": {"dice#roll": ["<digest>", ...]}}
+                             "functions": {"dice#roll": ["<digest>", ...]},
+                             "collections": {"camera": {"title": ..., "needs": [device
+                                 Function ids], "functions": [ids]}}}  (optional)
   functions/<digest>.json   one signed bundle (format gen-function/1)
 
 The loop that extends a device and the loop that develops gen are the same
@@ -16,6 +18,8 @@ wrote by hand, are published the same way and pulled the same way.
   tools/registry.py publish --store tmp/gen.img --id dice#roll --to ../gen-registry
   tools/registry.py publish --asm cell.s --id dice#roll --grants clock#now \\
       --instructions "..." --example '{"args": {}, "result": {"value": 3}}' --to DIR
+  tools/registry.py publish --from other.json --id money#split --to DIR
+                                                 # someone's Function, under your key
   tools/registry.py list ../gen-registry         # what a registry offers
   tools/registry.py verify ../gen-registry       # every bundle checks out,
                                                  # proofs re-checked by Lean
@@ -328,6 +332,16 @@ def cmd_publish(args):
     if args.store:
         function, examples, proof = from_store(read_store(args.store), args.id)
         source = "generated on a device"
+    elif args.source:
+        with open(args.source) as f:
+            original = json.load(f)
+        problem = check_bundle(original)
+        if problem:
+            raise SystemExit(f"{args.source}: {problem}")
+        function, examples, proof = original["function"], original["examples"], original.get("proof")
+        if function["id"] != args.id:
+            raise SystemExit(f"{args.source} holds {function['id']}, not {args.id}")
+        source = f"re-published from {original['publisher']['name']} ({original['digest'][:16]})"
     else:
         import model_bridge  # the same assembler the device's host uses
         with open(args.asm) as f:
@@ -355,7 +369,11 @@ def cmd_publish(args):
 
 
 def cmd_list(args):
-    for fid, digests in index(args.registry)["functions"].items():
+    idx = index(args.registry)
+    for name, c in idx.get("collections", {}).items():
+        needs = f", needs {', '.join(c['needs'])}" if c.get("needs") else ""
+        print(f"[{name}] {c.get('title', '')}: {', '.join(c.get('functions', [])) or '-'}{needs}")
+    for fid, digests in idx["functions"].items():
         b = read(args.registry, f"functions/{digests[0]}.json")
         print(f"{fid:24} {b['function']['kind']:6} {b['publisher']['name']} "
               f"({b['publisher']['key'][:16]})  {len(digests)} version(s)")
@@ -377,6 +395,11 @@ def cmd_verify(args):
                 problem = "carries no proof, and this registry takes only proved Cells"
             print(f"{'ok ' if not problem else 'BAD'} {fid} {d[:16]} {problem or ''}")
             bad += bool(problem)
+    for name, collection in idx.get("collections", {}).items():
+        for fid in collection.get("functions", []):
+            if fid not in idx["functions"]:
+                print(f"BAD collection {name} lists {fid}, which has no bundle")
+                bad += 1
     if not is_url(args.registry):
         for name in os.listdir(os.path.join(args.registry, "functions")):
             if name.removesuffix(".json") not in listed:
@@ -401,6 +424,8 @@ def main():
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--store", help="a Store disk image (tools/qemu.py --disk)")
     src.add_argument("--asm", help="a Cell's AArch64 assembly, written by hand")
+    src.add_argument("--from", dest="source", metavar="BUNDLE",
+                     help="another bundle (from any registry): publish its Function under your key")
     p.add_argument("--id", required=True)
     p.add_argument("--to", required=True, help="the registry directory")
     p.add_argument("--key", default=DEFAULT_KEY)
