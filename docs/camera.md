@@ -141,9 +141,9 @@ Steps, each checked on the phone over adb (`adb shell i2c ...`,
 
    Also on those buses: EEPROMs (i2c3 0x50, i2c2 0x51) and the main
    camera's lens or OIS parts (i2c1 0x0c, i2c3 0x0f).
-4. Partly done: the MIPI CSI-2 receiver (CSIS) writes RAW frames from the
-   main camera to memory (first frame 2026-12-21, 1024x768 RAW10 cropped,
-   at half the stock link rate). Prior art: omamobile's mainline Linux for
+4. Done for the main camera: the MIPI CSI-2 receiver (CSIS) writes RAW
+   frames to memory (first frame 2026-12-21, 1024x768 RAW10 cropped, at
+   half the stock link rate; then the whole 4080x3072 at a quarter). Prior art: omamobile's mainline Linux for
    the Pixel 7 Pro and 9a (`drivers/media/platform/samsung/gs201-csis`,
    CSIS + WDMA to memory without the ISP; `drivers/media/i2c/s5kgn1.c`).
    The sensor's register tables and the D-PHY/C-PHY settings come from the
@@ -188,16 +188,30 @@ Steps, each checked on the phone over adb (`adb shell i2c ...`,
    - The HAL's mode exposes for 20 lines (0x0202 = 0x0014): the picture is
      black level (64) until the exposure goes up (0x0202 = 0x2800 here).
 
-   Left: re-arming the WDMA per frame (one frame per start now), the full
-   4080x3072 mode, the frame rate at the slower link, and the front and
+   - A 4080-pixel line overruns even at 900 Msps; with 0x0312 = 2, lines
+     four times as long (0x0342 = 0x62c0) and the link at 450 Msps the
+     whole 4080x3072 frame arrives without an error, about two a second.
+   - The colour filter is GRBG: green on the diagonal of each 2x2 cell.
+
+   Left: re-arming the WDMA per frame (one frame per start now), the stock
+   rate (INT DVFS and the front end's clock), focus, and the front and
    ultra wide cameras.
-5. Develop RAW to RGB in gen and hand it to `camera#capture` as a frame
-   source inside gen.
+5. Done: gen develops the frame and `camera#capture` uses the main camera
+   when no frame source is connected (`kernel/src/zuma_csis.rs`,
+   `kernel/src/develop.rs`). The tables stay off the repository and out of
+   gen's image: after each boot, `tools/camtable.py DIR` hands them over
+   the debug bridge (`gn2-init.txt`, `gn2-mode.txt`, `zuma-dcphy.bin`),
+   and until then the camera is not offered. `adb shell camera shoot`
+   takes a photo into the album; on the first one gen powers the sensor
+   and loads its lists (a few seconds), then sets the PHY and link 1,
+   lets LoCH 0 write one frame to 0x941000000, and develops it: one pixel
+   per 2x2 cell, sampled to 640x480 at most, black level 64 off, grey-world
+   white balance, the brightest 0.5% clipped, gamma 1/2.
 
 ## Next
 
-- Steps 4 and 5 above on the Pixel 8. They replace the frame source, not
-  the Functions.
+- The Pixel 8's main camera at its stock rate, continuous frames, focus,
+  and the other two cameras (step 4's "Left").
 - Lean, where gen-camera's Functions are published: Cells that use the
   camera go to gen-registry like any other, with their proofs (see the
   registry's format). The camera Functions themselves are device Functions
