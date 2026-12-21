@@ -402,6 +402,8 @@ def cmd_verify(args):
                 bad += 1
     if not is_url(args.registry):
         for name in os.listdir(os.path.join(args.registry, "functions")):
+            if name.startswith("."):
+                continue
             if name.removesuffix(".json") not in listed:
                 print(f"BAD functions/{name} is not in index.json")
                 bad += 1
