@@ -791,11 +791,14 @@ pub fn read(lun: u8, lba: u32, blocks: u16) -> Result<(), String> {
     scsi(lun, &cdb, len)
 }
 
-/// Copy `len` bytes from the buffer with aligned word reads.
+/// Copy `len` bytes from the buffer with aligned 64-bit reads.
 pub fn copy_out(len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len + 4);
-    for i in (0..len).step_by(4) {
-        out.extend_from_slice(&r(BUFFER + i).to_le_bytes());
+    let mut out = Vec::with_capacity(len + 8);
+    for i in (0..len).step_by(8) {
+        // SAFETY: as `r`; the buffer is 8-byte aligned, 64-bit reads of
+        // device memory are allowed.
+        let v = unsafe { ((BUFFER + i) as *const u64).read_volatile() };
+        out.extend_from_slice(&v.to_le_bytes());
     }
     out.truncate(len);
     out

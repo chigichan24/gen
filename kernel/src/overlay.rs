@@ -104,3 +104,78 @@ impl<S: Storage> Storage for Overlay<S> {
         Ok(())
     }
 }
+
+/// `base` with the last few `CACHE_CHUNK`-sized pieces it read kept in RAM:
+/// reads ahead in big pieces, which costs a storage like UFS about as much
+/// as a small read. Writes go through to `base` and into the cache.
+pub struct ReadCache<S> {
+    base: S,
+    /// (first sector, bytes), most recently used last.
+    chunks: Vec<(u64, Vec<u8>)>,
+    max_chunks: usize,
+}
+
+/// Sectors in one cached piece: 256 KiB.
+pub const CACHE_CHUNK: u64 = 512;
+
+impl<S: Storage> ReadCache<S> {
+    pub fn new(base: S, max_bytes: usize) -> ReadCache<S> {
+        ReadCache { base, chunks: Vec::new(), max_chunks: (max_bytes / (CACHE_CHUNK as usize * SECTOR)).max(1) }
+    }
+
+    /// The cached piece starting at `first`, read now if it is not cached.
+    fn chunk(&mut self, first: u64) -> Result<&Vec<u8>, &'static str> {
+        if let Some(i) = self.chunks.iter().position(|(f, _)| *f == first) {
+            let c = self.chunks.remove(i);
+            self.chunks.push(c);
+        } else {
+            let count = CACHE_CHUNK.min(self.base.sectors() - first) as usize;
+            let bytes = self.base.read(first, count)?;
+            if self.chunks.len() >= self.max_chunks {
+                self.chunks.remove(0);
+            }
+            self.chunks.push((first, bytes));
+        }
+        Ok(&self.chunks.last().expect("pushed").1)
+    }
+}
+
+impl<S: Storage> Storage for ReadCache<S> {
+    fn sectors(&self) -> u64 {
+        self.base.sectors()
+    }
+
+    fn read(&mut self, sector: u64, count: usize) -> Result<Vec<u8>, &'static str> {
+        let end = sector + count as u64;
+        let mut out = Vec::with_capacity(count * SECTOR);
+        let mut s = sector;
+        while s < end {
+            let first = s / CACHE_CHUNK * CACHE_CHUNK;
+            let to = end.min(first + CACHE_CHUNK);
+            let bytes = self.chunk(first)?;
+            out.extend_from_slice(&bytes[((s - first) as usize) * SECTOR..((to - first) as usize) * SECTOR]);
+            s = to;
+        }
+        Ok(out)
+    }
+
+    fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
+        self.base.write(sector, data)?;
+        let end = sector + (data.len() / SECTOR) as u64;
+        for (first, bytes) in self.chunks.iter_mut() {
+            let last = *first + (bytes.len() / SECTOR) as u64;
+            let (from, to) = (sector.max(*first), end.min(last));
+            if from < to {
+                let dst = ((from - *first) as usize) * SECTOR;
+                let src = ((from - sector) as usize) * SECTOR;
+                let len = ((to - from) as usize) * SECTOR;
+                bytes[dst..dst + len].copy_from_slice(&data[src..src + len]);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), &'static str> {
+        self.base.flush()
+    }
+}

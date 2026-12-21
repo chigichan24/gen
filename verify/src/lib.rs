@@ -612,4 +612,53 @@ mod overlay_tests {
         o.write(1, &[2; SECTOR]).unwrap();
         assert!(o.write(0, &[1; 100]).is_err(), "not whole sectors");
     }
+
+    /// A writable disk in RAM that counts reads.
+    struct Ram(Vec<u8>, usize);
+
+    impl Storage for Ram {
+        fn sectors(&self) -> u64 {
+            (self.0.len() / SECTOR) as u64
+        }
+        fn read(&mut self, sector: u64, count: usize) -> Result<Vec<u8>, &'static str> {
+            self.1 += 1;
+            let at = sector as usize * SECTOR;
+            Ok(self.0[at..at + count * SECTOR].to_vec())
+        }
+        fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
+            let at = sector as usize * SECTOR;
+            self.0[at..at + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    fn ram(sectors: usize) -> Ram {
+        Ram((0..sectors * SECTOR).map(|i| (i / SECTOR % 251) as u8).collect(), 0)
+    }
+
+    #[test]
+    fn read_cache_reads_ahead_and_agrees() {
+        let n = 3 * CACHE_CHUNK as usize + 100;
+        let mut plain = ram(n);
+        let mut c = ReadCache::new(ram(n), 2 * CACHE_CHUNK as usize * SECTOR);
+        // Small reads within one piece: one read of the base.
+        for s in 0..64 {
+            assert_eq!(c.read(s * 8, 8).unwrap(), plain.read(s * 8, 8).unwrap());
+        }
+        // Across pieces, and the short last piece.
+        for (s, k) in [(500u64, 30usize), (1000, 600), (n as u64 - 50, 50)] {
+            assert_eq!(c.read(s, k).unwrap(), plain.read(s, k).unwrap(), "{s}+{k}");
+        }
+    }
+
+    #[test]
+    fn read_cache_sees_writes() {
+        let n = 2 * CACHE_CHUNK as usize;
+        let mut c = ReadCache::new(ram(n), 4 * CACHE_CHUNK as usize * SECTOR);
+        c.read(0, 1).unwrap();
+        c.write(CACHE_CHUNK - 2, &[7; 4 * SECTOR]).unwrap();
+        let b = c.read(CACHE_CHUNK - 3, 6).unwrap();
+        let want: Vec<u8> = [vec![((CACHE_CHUNK - 3) % 251) as u8; SECTOR], vec![7; 4 * SECTOR], vec![((CACHE_CHUNK + 2) % 251) as u8; SECTOR]].concat();
+        assert_eq!(b, want);
+    }
 }
