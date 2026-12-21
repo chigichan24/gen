@@ -369,19 +369,69 @@ fn sensor_on(log: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+// --- the lens ---------------------------------------------------------------------
+
+/// The main camera's focus actuator: an AKM AK7375-type VCM driver at 0x0c
+/// on the sensor's bus (stock "act-slenderman"), powered with the sensor
+/// (LDO12S and the camera PMIC's LDO4). Register 0x02 is its mode (0x20
+/// asleep after power-up, 0 active), 0x00-0x01 the target, 12 bits from
+/// bit 4. omamobile's ak7375 driver.
+const LENS: u8 = 0x0C;
+const LENS_MODE: u8 = 0x02;
+const LENS_TARGET: u8 = 0x00;
+pub const LENS_MAX: u16 = 4095;
+/// Larger moves go in steps this big, a millisecond apart (quieter, and
+/// the lens does not ring).
+const LENS_STEP: u16 = 256;
+
+/// Where the lens is, once it was woken.
+static mut LENS_AT: Option<u16> = None;
+/// A fixed focus position (`camera focus N`), or None to focus by contrast.
+static mut FOCUS: Option<u16> = None;
+
+fn lens_write(bytes: &[u8]) -> Result<(), String> {
+    i2c()?.write_read(LENS, bytes, 0).map(|_| ()).map_err(|e| format!("lens: {e}"))
+}
+
+/// Move the lens to `pos` (0..=LENS_MAX), waking it first.
+fn lens_move(pos: u16) -> Result<(), String> {
+    let pos = pos.min(LENS_MAX);
+    // SAFETY: as in `tables`.
+    let mut at = match unsafe { LENS_AT } {
+        Some(at) => at,
+        None => {
+            lens_write(&[LENS_MODE, 0])?;
+            delay_us(1000);
+            pos
+        }
+    };
+    loop {
+        at = if at < pos { (at + LENS_STEP).min(pos) } else { at.saturating_sub(LENS_STEP).max(pos) };
+        let [hi, lo] = (at << 4).to_be_bytes();
+        lens_write(&[LENS_TARGET, hi, lo])?;
+        delay_us(1000);
+        // SAFETY: as in `tables`.
+        unsafe { LENS_AT = Some(at) };
+        if at == pos {
+            return Ok(());
+        }
+    }
+}
+
 // --- a photo ---------------------------------------------------------------------
 
-/// Take one frame and develop it to at most `max_w` x `max_h`. Returns the
-/// photo's size and RGB, with a log of the steps.
-pub fn shoot(max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32, Vec<u8>), String> {
+const RAW: Raw10 = Raw10 { width: WIDTH, height: HEIGHT, stride: (WIDTH * 10 / 8).div_ceil(64) * 64 };
+const FRAME_LEN: u64 = RAW.stride as u64 * RAW.height as u64;
+
+/// One frame into `FRAME`, the sensor powered and loaded first if need be.
+fn capture(log: &mut Vec<String>) -> Result<&'static [u8], String> {
     if !ready() {
         return Err(String::from("the camera's tables are not loaded (tools/camtable.py)"));
     }
     if r32(PD_ISPFE_STATUS) & 1 == 0 {
         return Err(String::from("the ISP front end's power domain is off"));
     }
-    let raw = Raw10 { width: WIDTH, height: HEIGHT, stride: (WIDTH * 10 / 8).div_ceil(64) * 64 };
-    let len = raw.stride as u64 * raw.height as u64;
+    let (raw, len) = (RAW, FRAME_LEN);
     if !crate::debug_bridge::range_mapped(FRAME, len, true) || !crate::debug_bridge::range_mapped(STATUS_QUEUE, 0x1000, true) {
         return Err(String::from("the frame buffer is not mapped"));
     }
@@ -422,10 +472,53 @@ pub fn shoot(max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32,
         return Err(e);
     }
     // SAFETY: mapped (checked above), written by the WDMA and invalidated;
-    // nothing else uses it.
-    let data = unsafe { core::slice::from_raw_parts(FRAME as *const u8, len as usize) };
-    let (w, h) = crate::photo::fit(raw.width / 2, raw.height / 2, max_w, max_h);
-    let rgb = develop::develop(data, raw, w, h)?;
+    // nothing else uses it until the next capture.
+    Ok(unsafe { core::slice::from_raw_parts(FRAME as *const u8, len as usize) })
+}
+
+/// The frame's sharpness with the lens at `pos`.
+fn sharpness_at(pos: u16, log: &mut Vec<String>) -> Result<u64, String> {
+    lens_move(pos)?;
+    let s = develop::sharpness(capture(log)?, RAW)?;
+    log.push(format!("lens {pos}: sharpness {s}"));
+    Ok(s)
+}
+
+/// Focus by contrast: the sharpest of a coarse sweep, then of finer steps
+/// around it. Returns the position. The peak is narrow (measured on the
+/// GN2: about 300 of 4096 wide close up), so the coarse steps are 256.
+fn autofocus(log: &mut Vec<String>) -> Result<u16, String> {
+    let mut best = (0u64, 0u16);
+    for pos in (0..=LENS_MAX).step_by(256) {
+        best = best.max((sharpness_at(pos, log)?, pos));
+    }
+    let around = best.1;
+    for pos in [around.saturating_sub(128), around.saturating_sub(64), around + 64, around + 128] {
+        if pos <= LENS_MAX {
+            best = best.max((sharpness_at(pos, log)?, pos));
+        }
+    }
+    log.push(format!("focused at {}", best.1));
+    Ok(best.1)
+}
+
+/// Take one frame and develop it to at most `max_w` x `max_h`. Returns the
+/// photo's size and RGB, with a log of the steps.
+pub fn shoot(max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32, Vec<u8>), String> {
+    if !ready() {
+        return Err(String::from("the camera's tables are not loaded (tools/camtable.py)"));
+    }
+    // The lens is powered with the sensor.
+    sensor_on(log)?;
+    // SAFETY: as in `tables`.
+    let pos = match unsafe { FOCUS } {
+        Some(pos) => pos,
+        None => autofocus(log)?,
+    };
+    lens_move(pos)?;
+    let data = capture(log)?;
+    let (w, h) = crate::photo::fit(RAW.width / 2, RAW.height / 2, max_w, max_h);
+    let rgb = develop::develop(data, RAW, w, h)?;
     log.push(format!("developed {w}x{h}"));
     Ok((w, h, rgb))
 }
@@ -443,7 +536,40 @@ pub fn camera_command(args: &[&str]) -> String {
             });
             log.join("\n")
         }
-        ["state"] | [] => format!("tables {}", if ready() { "loaded" } else { "missing" }),
-        _ => String::from("camera shoot|state"),
+        ["focus", "auto"] => {
+            // SAFETY: as in `tables`.
+            unsafe { FOCUS = None };
+            String::from("focus by contrast")
+        }
+        ["focus", n] => match n.parse::<u16>() {
+            Ok(pos) if pos <= LENS_MAX => {
+                // SAFETY: as in `tables`.
+                unsafe { FOCUS = Some(pos) };
+                format!("focus fixed at {pos}")
+            }
+            _ => format!("focus takes 0..={LENS_MAX} or auto"),
+        },
+        ["sweep", step] => {
+            let Ok(step) = step.parse::<u16>() else { return String::from("sweep STEP") };
+            let mut log = Vec::new();
+            let r = if ready() { sensor_on(&mut log) } else { Err(String::from("tables missing")) }.and_then(|_| {
+                for pos in (0..=LENS_MAX).step_by(step.max(16) as usize) {
+                    sharpness_at(pos, &mut log)?;
+                }
+                Ok(())
+            });
+            if let Err(e) = r {
+                log.push(format!("camera: {e}"));
+            }
+            log.join("\n")
+        }
+        ["state"] | [] => format!(
+            "tables {}; lens {:?}; focus {:?}",
+            if ready() { "loaded" } else { "missing" },
+            // SAFETY: as in `tables`.
+            unsafe { LENS_AT },
+            unsafe { FOCUS }
+        ),
+        _ => String::from("camera shoot|focus N|auto|sweep STEP|state"),
     }
 }
