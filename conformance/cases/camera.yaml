@@ -1,0 +1,105 @@
+# The camera (kernel/src/camera.rs, docs/camera.md), against the stub frame
+# source's test card (tools/camera_stub.py). The camera is a sensor: like an
+# app it runs only after the user allowed it on gen's own prompt. Every
+# case starts with no decisions, as on a new device.
+
+- name: the_camera_asks_first
+  description: camera#capture and camera#info are denied until the user allows the camera package; gen's prompt is what asks.
+  camera: stub
+  ops:
+    - op: function.call
+      id: "camera#capture"
+      args: {}
+    - op: function.call
+      id: "camera#info"
+      args: {}
+    - op: permissions.to_ask
+      id: "camera#capture"
+    - op: function.call
+      id: "permissions#list"
+      args: {}
+  expect:
+    - error: {$contains: "Denied"}
+    - error: {$contains: "Denied"}
+    - ask: [camera]
+    - result: {apps: [{package: camera, state: ask}]}
+
+- name: capture_keeps_a_photo
+  description: Once allowed, a capture returns a gen-photo URL and the frame's size (never the pixels), within the size asked for, and camera#info lists the photo.
+  camera: stub
+  ops:
+    - op: user.allow
+      package: camera
+    - op: function.call
+      id: "camera#info"
+      args: {}
+    - op: function.call
+      id: "camera#capture"
+      args: {maxWidth: 64, maxHeight: 64}
+    - op: function.call
+      id: "camera#capture"
+      args: {camera: back, maxWidth: 32, maxHeight: 24}
+    - op: function.call
+      id: "camera#info"
+      args: {}
+  expect:
+    - allowed: true
+    - result: {source: camera_stub, cameras: [{id: back, facing: back}]}
+    - result: {photo: {$contains: "gen-photo:"}, width: 64, height: 48, camera: back}
+    - result: {photo: {$contains: "gen-photo:"}, width: 32, height: 24, camera: back}
+    - result: {photos: [{width: 64, height: 48}, {width: 32, height: 24}]}
+
+- name: capture_rejects_bad_arguments
+  description: Sizes must be positive integers and the camera must exist; nothing reaches the frame source otherwise.
+  camera: stub
+  ops:
+    - op: user.allow
+      package: camera
+    - op: function.call
+      id: "camera#capture"
+      args: {maxWidth: 0}
+    - op: function.call
+      id: "camera#capture"
+      args: {maxHeight: "big"}
+    - op: function.call
+      id: "camera#capture"
+      args: {camera: moon}
+  expect:
+    - allowed: true
+    - error: {$contains: "InvalidArgument"}
+    - error: {$contains: "InvalidArgument"}
+    - error: {$contains: "no camera has that id"}
+
+- name: revoking_the_camera
+  description: Revoking the camera denies the very next capture, from the model or from a Cell granted camera#capture.
+  camera: stub
+  ops:
+    - op: user.allow
+      package: camera
+    - op: cell.call
+      id: "camera#capture"
+      grants: ["camera#capture"]
+    - op: function.call
+      id: "permissions#revoke"
+      args: {package: camera}
+    - op: function.call
+      id: "camera#capture"
+      args: {maxWidth: 8}
+    - op: cell.call
+      id: "camera#capture"
+      grants: ["camera#capture"]
+  expect:
+    - allowed: true
+    - result: {photo: {$contains: "gen-photo:"}, width: 640, height: 480}
+    - result: {state: denied}
+    - error: {$contains: "Denied"}
+    - error: {$contains: "0xfffffffffffffff9"}
+
+- name: no_camera_no_functions
+  description: A device with no camera link has no camera Functions at all.
+  ops:
+    - op: function.call
+      id: "camera#capture"
+      args: {}
+  expect:
+    - error: {$contains: "NotFound"}

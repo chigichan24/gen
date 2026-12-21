@@ -38,6 +38,7 @@ import threading
 import time
 
 import model_bridge  # noqa: E402
+import camera_stub  # noqa: E402
 import provider_stub  # noqa: E402
 
 WIDTH, HEIGHT = 360, 720
@@ -161,6 +162,10 @@ def main():
                     help="a raw disk for the guest (gen passes it through as virtio-blk)")
     ap.add_argument("--provider",
                     help="external provider: 'stub', or the Unix socket a provider listens on")
+    ap.add_argument("--camera", metavar="SOCKET",
+                    help="a frame source for camera#capture (docs/camera.md): 'stub' for "
+                         "tools/camera_stub.py's test card, or the Unix socket a gen-camera "
+                         "source listens on")
     ap.add_argument("--bridge", type=int, metavar="PORT",
                     help="serve gen's debug bridge (adb) on 127.0.0.1:PORT")
     args = ap.parse_args()
@@ -240,6 +245,18 @@ def main():
             "-device", "virtio-serial-device,id=providerbus",
             "-chardev", f"socket,id=provider,path={provider_sock}",
             "-device", "virtconsole,chardev=provider,bus=providerbus.0",
+        ]
+    if args.camera:
+        camera_sock = args.camera
+        if args.camera == "stub":
+            camera_sock = os.path.join(tmp, "camera.sock")
+            camera_stub.listen(camera_sock)
+        # A bus with exactly two ports marks the camera's console
+        # (kernel/src/console.rs).
+        cmd += [
+            "-device", "virtio-serial-device,id=camerabus,max_ports=2",
+            "-chardev", f"socket,id=camera,path={camera_sock}",
+            "-device", "virtconsole,chardev=camera,bus=camerabus.0",
         ]
     if args.bridge:
         # A bus with exactly one port marks the debug bridge's console

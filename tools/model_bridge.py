@@ -211,6 +211,24 @@ def fake_complete(system, messages):
                  "text": "あなたが確認した仕様どおりであることを Lean が証明した Cell で計算しました。"},
                 *back_button(),
             ])
+        shot = next((r for r in results if r.get("id") == "camera#capture"), None)
+        if shot is not None:
+            photo = shot.get("result", {})
+            body = ([{"id": "photo", "component": "Image", "url": photo["photo"], "description": "撮った写真"},
+                     {"id": "body", "component": "Text", "variant": "caption",
+                      "text": f"{photo.get('width')} x {photo.get('height')} ({photo.get('camera')})"}]
+                    if "photo" in photo else
+                    [{"id": "photo", "component": "Text", "text": f"写真を撮れませんでした ({shot.get('error')})"},
+                     {"id": "body", "component": "Text", "variant": "caption", "text": shot.get("message", "")}])
+            return surface([
+                {"id": "root", "component": "Column", "children": ["title", "photo", "body", "again", "back"]},
+                {"id": "title", "component": "Text", "text": "# 写真"},
+                *body,
+                {"id": "again", "component": "Button", "variant": "primary", "child": "again_label",
+                 "action": {"event": {"name": "suggestion", "context": {"text": "写真を撮って"}}}},
+                {"id": "again_label", "component": "Text", "text": "もう一枚"},
+                *back_button(),
+            ])
         note = next((r for r in results if r.get("id") == NOTE_ID), None)
         revoked = next((r for r in results if r.get("id") == "permissions#revoke"), None)
         if note is not None or revoked is not None:
@@ -287,6 +305,8 @@ def fake_complete(system, messages):
     if "wrong" in lowered or "違う" in text:
         return json.dumps({"specFault": {"id": "tip#compute", "args": {"bill": 4000, "percent": 15},
                                          "reason": text}}, ensure_ascii=False)
+    if "写真" in text or "photo" in lowered:
+        return json.dumps({"callFunction": {"id": "camera#capture", "args": {"maxWidth": 320, "maxHeight": 240}}})
     if "メモを止めて" in text or "stop notes" in lowered:
         return json.dumps({"callFunction": {"id": "permissions#revoke", "args": {"package": "com.example.notes"}}})
     if "メモ" in text or "note" in lowered:
