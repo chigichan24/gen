@@ -18,7 +18,7 @@ pub struct Touch {
 
 /// Show the log so far: if a step hangs the phone, the screen says which.
 pub fn progress() {
-    crate::screen_log::show("Pixel 8 touch bring-up", false);
+    crate::screen_log::progress("Pixel 8 touch bring-up");
 }
 
 impl Touch {

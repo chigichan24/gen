@@ -221,11 +221,9 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     if guest::args().get("reset_to") == Some("fastboot") {
         debug_bridge::arm_fastboot_on_reset();
     }
-    // On a phone, show progress on screen until the shell draws (the
-    // screen log works before the MMU is on).
-    if board::FRAMEBUFFER.is_some() {
-        screen_log::show("gen is starting", false);
-    }
+    // With gen.bringup=1, show progress on screen until the shell draws
+    // (the screen log works before the MMU is on).
+    screen_log::progress("gen is starting");
 
     exceptions::init();
     mmu::init(guest_gibs);
@@ -355,9 +353,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
 
     debug_bridge::init();
     debug_bridge::mark("the debug bridge (USB)");
-    if board::FRAMEBUFFER.is_some() {
-        screen_log::show("gen is starting", false);
-    }
+    screen_log::progress("gen is starting");
     let gpu = gpu::Gpu::init(generator::SCREEN_WIDTH, generator::SCREEN_HEIGHT);
     let input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
     debug_bridge::mark("the display and touch");

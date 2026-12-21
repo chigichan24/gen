@@ -16,6 +16,15 @@ const BACKGROUND: u32 = 0x0010_1010;
 
 /// Fill the screen with `title` and the tail of the log. With `alarm`, the
 /// title and the last lines (a panic message) are red.
+/// `show`, for progress through bring-up steps: only with `gen.bringup=1`.
+/// Each redraw of the whole panel costs about a second on the Pixel 8
+/// (several with the MMU still off), so a normal boot draws none.
+pub fn progress(title: &str) {
+    if crate::guest::args().get("bringup") == Some("1") {
+        show(title, false);
+    }
+}
+
 pub fn show(title: &str, alarm: bool) {
     let Some(fb) = board::FRAMEBUFFER else { return };
     // The newest SHOWN bytes of the log, more than a screen holds.

@@ -56,8 +56,10 @@ const GUEST_EXECUTE_TICKS: u64 = 120 * TICK_HZ;
 /// this wait, so it is short there.
 #[cfg(not(feature = "board-pixel8"))]
 const GUEST_BOOT_TICKS: u64 = 60 * TICK_HZ;
+/// On the Pixel 8 the guest is Android, which takes far longer than any
+/// wait worth making here: gen boots on and asks while idle (`poll`).
 #[cfg(feature = "board-pixel8")]
-const GUEST_BOOT_TICKS: u64 = 5 * TICK_HZ;
+const GUEST_BOOT_TICKS: u64 = 0;
 
 struct Provider {
     name: String,
@@ -82,7 +84,10 @@ struct Pending {
 }
 
 /// How often gen says hello again to a guest provider that is not up yet.
+#[cfg(not(feature = "board-pixel8"))]
 const GUEST_RETRY_TICKS: u64 = 10 * TICK_HZ;
+#[cfg(feature = "board-pixel8")]
+const GUEST_RETRY_TICKS: u64 = 2 * TICK_HZ;
 
 static mut PENDING: Option<Pending> = None;
 
@@ -103,6 +108,9 @@ pub fn attach(registry: &mut Registry) -> usize {
         let link = HostLink::over(Box::new(guest));
         let deadline = crate::timer::ticks() + GUEST_BOOT_TICKS;
         let hello = loop {
+            if GUEST_BOOT_TICKS == 0 {
+                break Err(String::from("not waiting at boot"));
+            }
             let hello = link.borrow_mut().request_within(hello(), Some(HELLO_TICKS));
             if hello.is_ok() || crate::timer::ticks() >= deadline {
                 break hello;
@@ -247,7 +255,7 @@ pub fn status() -> String {
     let pending = unsafe { (*(&raw const PENDING)).is_some() };
     match provider() {
         Some(p) => format!("provider: {}{}, attached", p.name, if p.guest { " (in the guest)" } else { "" }),
-        None if pending => String::from("provider: in the guest, not up yet (gen says hello every 10 s)"),
+        None if pending => String::from("provider: in the guest, not up yet (gen says hello every few seconds)"),
         None => String::from("provider: none"),
     }
 }
