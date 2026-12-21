@@ -84,6 +84,9 @@ function fault.
 - Take a photo: `--camera stub` gives gen a test-card camera; type
   "写真を撮って" (fake model), allow the camera, and the photo is on screen.
   Real pictures come from a gen-camera frame source: [camera.md](camera.md).
+- Let gen propose an Intent from a notification: with `--bridge 5555`,
+  `adb shell notify 冷蔵庫 牛乳が残りわずかです`, allow, and tap the proposal;
+  see [anticipation.md](anticipation.md).
 - Check compatibility: `tools/conformance.py`
   ([compatibility.md](compatibility.md)).
 - Run the proofs: `tools/kani_check.py` and the Lean checks

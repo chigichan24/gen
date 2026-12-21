@@ -51,6 +51,12 @@ A2UI `action` carrying `name`, `surfaceId` and a resolved `context`; free text
 from the launcher surface is an Intent with no surface. Nothing runs in the
 background unless an Intent, or a Function scheduled by one, asked for it.
 
+An Intent can also be **proposed by gen**: from what reaches the user, such
+as a notification, gen may work out what they are likely to want and offer
+it on its own screen. Nothing runs until the user taps the proposal, which
+then becomes their Intent ([anticipation.md](anticipation.md)). The sources
+reach from notifications and mail to, one day, the user's own body.
+
 ### Surface
 
 The screen is a stack of A2UI surfaces. The core ships one native renderer for

@@ -108,6 +108,7 @@ On a Pixel 8: see [docs/hardware.md](docs/hardware.md).
 | [docs/compatibility.md](docs/compatibility.md) | What compatibility with A2UI and AppFunctions means, and the conformance harness |
 | [docs/providers.md](docs/providers.md) | Calling the AppFunctions of existing apps |
 | [docs/camera.md](docs/camera.md) | The camera Functions, photos on screen, and frame sources ([gen-camera](https://github.com/chigichan24/gen-camera)) |
+| [docs/anticipation.md](docs/anticipation.md) | Intents gen proposes before the user asks: from notifications now, the user's own state later |
 | [docs/registry.md](docs/registry.md) | Function registries: publish what a device generated, pull it elsewhere, Lean-checked |
 | [docs/hypervisor.md](docs/hypervisor.md) | gen's EL2 hypervisor and the Android guest |
 | [docs/text.md](docs/text.md) | Text, fonts and per-language glyphs |
