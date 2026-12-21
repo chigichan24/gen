@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::hyp::{self, sys, Context, Exit};
 use crate::stage2::{self, GUEST_IPA_BASE};
@@ -131,7 +131,48 @@ struct Remote {
     sgis: AtomicU64,
     /// Kicks it sent gen's core.
     kicks: AtomicU64,
+    /// Bytes the vCPU wrote to the UART, which the worker keeps here for
+    /// gen to print (`Vm::drain_uart`) instead of exiting to gen for each.
+    uart: Ring,
 }
+
+/// A single-producer (the worker), single-consumer (gen) byte ring.
+struct Ring {
+    buf: [AtomicU8; RING],
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+const RING: usize = 4096;
+
+impl Ring {
+    const fn new() -> Ring {
+        Ring { buf: [const { AtomicU8::new(0) }; RING], head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
+    }
+
+    fn push(&self, b: u8) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        if head.wrapping_sub(self.tail.load(Ordering::Acquire)) >= RING {
+            return false;
+        }
+        self.buf[head % RING].store(b, Ordering::Relaxed);
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    fn pop(&self) -> Option<u8> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        if tail == self.head.load(Ordering::Acquire) {
+            return None;
+        }
+        let b = self.buf[tail % RING].load(Ordering::Relaxed);
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(b)
+    }
+}
+
+/// gen has typed bytes for the guest's UART (`uart_in`): workers then
+/// leave its flag register to gen.
+static UART_RX_WAITING: AtomicBool = AtomicBool::new(false);
 
 #[allow(clippy::declare_interior_mutable_const)]
 const REMOTE_RESET: Remote = Remote {
@@ -146,6 +187,7 @@ const REMOTE_RESET: Remote = Remote {
     wfis: AtomicU64::new(0),
     sgis: AtomicU64::new(0),
     kicks: AtomicU64::new(0),
+    uart: Ring::new(),
 };
 static REMOTE: [Remote; MAX_VCPUS] = [REMOTE_RESET; MAX_VCPUS];
 /// The guest stopped for good: workers stop running its vCPUs.
@@ -409,6 +451,7 @@ impl Vm {
     pub fn type_line(&mut self, line: &str) {
         self.uart_in.extend(line.bytes());
         self.uart_in.push_back(b'\r');
+        UART_RX_WAITING.store(true, Ordering::Release);
     }
 
     fn reg(&self, n: u64) -> u64 {
@@ -576,6 +619,15 @@ impl Vm {
         stop
     }
 
+    /// Print what the other vCPUs wrote to the UART meanwhile.
+    fn drain_uart(&mut self) {
+        for v in 1..vgic::vcpus() {
+            while let Some(b) = REMOTE[v].uart.pop() {
+                self.uart_write(0, b as u64);
+            }
+        }
+    }
+
     /// Start vCPU `v` at `entry` with `context` in x0, on worker `v - 1`.
     fn start_vcpu(&mut self, v: usize, entry: u64, context: u64) -> bool {
         if crate::smp::worker_core(v - 1).is_none() {
@@ -612,6 +664,7 @@ impl Vm {
     /// vCPU's context in `ctx` for the time being. A stop that ends the
     /// guest is returned.
     fn serve(&mut self) -> Option<Stop> {
+        self.drain_uart();
         for v in 1..vgic::vcpus() {
             let r = &REMOTE[v];
             if r.exit.load(Ordering::Acquire) != 1 {
@@ -652,7 +705,11 @@ impl Vm {
 
     fn uart_read(&mut self, offset: u64) -> u64 {
         match offset {
-            0x000 => self.uart_in.pop_front().map_or(0, u64::from),
+            0x000 => {
+                let b = self.uart_in.pop_front().map_or(0, u64::from);
+                UART_RX_WAITING.store(!self.uart_in.is_empty(), Ordering::Release);
+                b
+            }
             // FR: transmit FIFO empty; receive FIFO empty unless gen typed.
             0x018 => 0x80 | if self.uart_in.is_empty() { 0x10 } else { 0 },
             0x038 => self.uart_imsc,
@@ -781,6 +838,7 @@ extern "C" fn vcpu_main(v: u64) -> u64 {
                 r.sgis.fetch_add(1, Ordering::Relaxed);
                 ctx.pc += 4;
             }
+            0x24 if worker_uart(ctx, r) => ctx.pc += 4,
             _ => {
                 // gen's core handles it with its devices; wait for it.
                 r.exit.store(1, Ordering::SeqCst);
@@ -798,6 +856,30 @@ extern "C" fn vcpu_main(v: u64) -> u64 {
     }
     r.running.store(false, Ordering::Release);
     0
+}
+
+/// A worker's vCPU touched the UART: a transmitted byte goes to its ring
+/// and the flag register reads as "transmit FIFO empty", here, unless gen
+/// must see it (receive side, other registers, a full ring). True if
+/// handled.
+fn worker_uart(ctx: &mut Context, r: &Remote) -> bool {
+    let esr = ctx.esr;
+    let ipa = ((ctx.hpfar >> 4) << 12) | (ctx.far & 0xfff);
+    if esr & (1 << 24) == 0 || !(UART_IPA..UART_IPA + PAGE).contains(&ipa) {
+        return false;
+    }
+    let write = esr & (1 << 6) != 0;
+    let rt = ((esr >> 16) & 0x1f) as usize;
+    match (ipa - UART_IPA, write) {
+        (0x000, true) => r.uart.push(if rt == 31 { 0 } else { ctx.x[rt] as u8 }),
+        (0x018, false) if !UART_RX_WAITING.load(Ordering::Acquire) => {
+            if rt != 31 {
+                ctx.x[rt] = 0x90; // TXFE, RXFE
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Acknowledge and complete whatever interrupts reached this worker core
