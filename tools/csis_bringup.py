@@ -9,7 +9,8 @@ gen (fastboot boot), so the order can be tried without rebuilding gen; what
 works moves into the kernel afterwards. Steps:
 
   1. state: ISP-FE power domain, DC-PHY isolation, slave resets, link.
-  2. DC-PHY: isolation off (PMU 0x15463EBC bit 0, through the monitor), the
+  2. DC-PHY: isolation off (PMU 0x15463EBC bit 0, through the monitor's
+     set alias 0x1546FEBC as Linux does), the
      link's slaves out of reset (SYSREG_ISPFE 0x1c020500), then the bias
      block, clock lane and data lanes from PHY.bin for --rate Mbps a lane.
   3. CSIS link --link: soft reset, channel 0 = VC 0 RAW10 (DT 0x2b) at
@@ -156,7 +157,13 @@ def phy_on(sections, link, lanes, rate):
     off, partner, reset_bits = LAYOUT[link]
     clk = PHY + off
     if peek(PMU_PHY_ISO) & 1 == 0:
-        print("pmu-poke:", shell("pmu-poke", hex(PMU_PHY_ISO), "0x1"))
+        # As Linux's exynos_pmu_update: the monitor's atomic "set" alias
+        # (offset | 0xC000) with the bit number. A plain write of 1 to
+        # 0x15463EBC through the same SMC reset the phone.
+        alias = (PMU_PHY_ISO & ~0xFFFF) | (PMU_PHY_ISO & 0x3FFF) | 0xC000
+        print("smc:", shell("smc", "0x82000504", hex(alias), "1", "0"))
+        if peek(PMU_PHY_ISO) & 1 == 0:
+            sys.exit("DC-PHY isolation still on")
     update(SYSREG_RESET, reset_bits, reset_bits)
     poke(clk, 0)
     if partner:
