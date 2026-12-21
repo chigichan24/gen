@@ -15,6 +15,155 @@ pub mod permission;
 #[path = "../../kernel/src/photo.rs"]
 pub mod photo;
 
+#[path = "../../kernel/src/camera_tables.rs"]
+pub mod camera_tables;
+
+#[cfg(test)]
+mod camera_tables_tests {
+    use super::camera_tables::*;
+
+    /// An ODPH file with one C-PHY section: two ops, two rate rows.
+    fn odph() -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend(0x4850_444Fu32.to_le_bytes());
+        d.extend(1u16.to_le_bytes());
+        d.extend(1u16.to_le_bytes());
+        d.extend(0u32.to_le_bytes());
+        d.extend([1u8, 2]); // C-PHY, two columns
+        d.extend(2u16.to_le_bytes());
+        d.extend(2u16.to_le_bytes());
+        d.extend(0u16.to_le_bytes());
+        d.extend(80u32.to_le_bytes());
+        d.extend(2500u32.to_le_bytes());
+        for (block, op, off, value, mask) in [(0u8, 0u8, 0x10u16, 7u32, 0u32), (1, 2, 0x20, 1, 0xff)] {
+            d.extend([block, op]);
+            d.extend(off.to_le_bytes());
+            d.extend(value.to_le_bytes());
+            d.extend(mask.to_le_bytes());
+        }
+        for row in [[80u32, 1, 2], [1000, 3, 4]] {
+            for v in row {
+                d.extend(v.to_le_bytes());
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn reads_an_odph_file() {
+        let [dphy, cphy] = phy_sections(&odph()).unwrap();
+        assert!(dphy.is_none());
+        let c = cphy.unwrap();
+        assert_eq!(c.ops[1], PhyOp { block: 1, op: 2, offset: 0x20, value: 1, mask: 0xff });
+        assert_eq!(c.columns(900).unwrap(), &[1, 2]);
+        assert_eq!(c.columns(1800).unwrap(), &[3, 4]);
+        assert!(c.columns(3000).is_err());
+        assert_eq!(PhySection::value(&c.ops[1], c.columns(1800).unwrap()), Ok(4));
+        assert_eq!(PhySection::value(&c.ops[0], &[]), Ok(7));
+    }
+
+    #[test]
+    fn refuses_short_or_foreign_phy_files() {
+        let d = odph();
+        for n in 0..d.len() {
+            assert!(phy_sections(&d[..n]).is_err(), "cut at {n}");
+        }
+        let mut bad = d.clone();
+        bad[0] = 0;
+        assert!(phy_sections(&bad).is_err());
+    }
+
+    #[test]
+    fn reads_sensor_items() {
+        let items = sensor_items(&[0x01, 0x00, 0x00, 0x01, 0xff, 0xff, 0x00, 0x64]).unwrap();
+        assert_eq!(items, [Item::Write { reg: 0x0100, value: 1 }, Item::WaitUs(10_000)]);
+        assert!(sensor_items(&[1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn stores_tables() {
+        let mut t = Tables::new();
+        assert_eq!(t.append("gn2-init", &[1, 2]), Ok(2));
+        assert_eq!(t.append("gn2-init", &[3]), Ok(3));
+        assert_eq!(t.get("gn2-init"), Some(&[1u8, 2, 3][..]));
+        assert!(t.append("Bad name", &[1]).is_err());
+        assert!(t.append("big", &vec![0; MAX_BYTES]).is_err());
+        t.clear(Some("gn2-init"));
+        assert_eq!(t.get("gn2-init"), None);
+        assert_eq!(decode_hex("0aFf"), Ok(vec![0x0a, 0xff]));
+        assert!(decode_hex("0g").is_err() && decode_hex("abc").is_err());
+    }
+}
+
+#[path = "../../kernel/src/develop.rs"]
+pub mod develop;
+
+#[cfg(test)]
+mod develop_tests {
+    use super::develop::*;
+
+    /// Pack RAW10 pixels (each row `w` long) into lines `stride` apart.
+    fn pack(px: &[u16], w: usize, stride: usize) -> Vec<u8> {
+        let h = px.len() / w;
+        let mut out = vec![0u8; stride * h];
+        for y in 0..h {
+            for g in 0..w / 4 {
+                let o = y * stride + g * 5;
+                for i in 0..4 {
+                    let v = px[y * w + g * 4 + i];
+                    out[o + i] = (v >> 2) as u8;
+                    out[o + 4] |= ((v & 3) as u8) << (2 * i);
+                }
+            }
+        }
+        out
+    }
+
+    /// A frame of GRBG cells, the same colour everywhere.
+    fn flat(w: usize, h: usize, g: u16, r: u16, b: u16) -> Vec<u16> {
+        (0..h).flat_map(|y| (0..w).map(move |x| match (x % 2, y % 2) {
+            (1, 0) => r,
+            (0, 1) => b,
+            _ => g,
+        })).collect()
+    }
+
+    #[test]
+    fn checks_layout() {
+        let raw = Raw10 { width: 8, height: 4, stride: 16 };
+        assert!(raw.check(16 * 3 + 10).is_ok());
+        assert!(raw.check(16 * 3 + 9).is_err());
+        assert!(Raw10 { width: 6, height: 4, stride: 16 }.check(1000).is_err());
+        assert!(Raw10 { width: 8, height: 4, stride: 9 }.check(1000).is_err());
+        assert!(Raw10 { width: 8, height: 3, stride: 16 }.check(1000).is_err());
+    }
+
+    #[test]
+    fn grey_world_makes_a_flat_frame_grey() {
+        let (w, h, stride) = (16, 8, 32);
+        let data = pack(&flat(w, h, 64 + 400, 64 + 200, 64 + 100), w, stride);
+        let rgb = develop(&data, Raw10 { width: w as u32, height: h as u32, stride: stride as u32 }, 8, 4).unwrap();
+        assert_eq!(rgb.len(), 8 * 4 * 3);
+        for p in rgb.chunks(3) {
+            assert!(p[0].abs_diff(p[1]) <= 2 && p[2].abs_diff(p[1]) <= 2, "{p:?}");
+            assert!(p[1] >= 250, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn black_stays_black_and_sizes_are_checked() {
+        let (w, h, stride) = (8, 4, 10);
+        let mut px = flat(w, h, 64, 64, 64);
+        px[2] = 64 + 900; // one green site in the second cell
+        let raw = Raw10 { width: w as u32, height: h as u32, stride: stride as u32 };
+        let rgb = develop(&pack(&px, w, stride), raw, 4, 2).unwrap();
+        assert_eq!(&rgb[0..3], &[0, 0, 0]);
+        assert!(rgb[4] > 0);
+        assert!(develop(&pack(&px, w, stride), raw, 5, 2).is_err());
+        assert!(develop(&pack(&px, w, stride), raw, 0, 2).is_err());
+    }
+}
+
 #[path = "../../kernel/src/goodix_proto.rs"]
 pub mod goodix_proto;
 
