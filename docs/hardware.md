@@ -36,7 +36,9 @@ the phone, and it is driven from a Mac over the USB cable.
   screen ([hypervisor.md](hypervisor.md#real-hardware)).
 
 Not yet: a Store partition (so gen's own Cells do not persist on the phone), a clock,
-the network, typing on the phone itself, and more than one CPU core.
+the network, and typing on the phone itself. gen runs on the fastest core
+(the Cortex-X3) and gives Android's guest five vCPUs on it and the four
+middle cores ([hypervisor.md](hypervisor.md#more-than-one-core)).
 
 ## Why the Pixel 8
 

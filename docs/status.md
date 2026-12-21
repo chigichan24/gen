@@ -36,7 +36,7 @@ and [compatibility.md](compatibility.md).
   on-device model can replace it.
 - **The rest of a phone**, each built when something needs it: storage on
   the Pixel 8 (so its Cells persist), typing on the phone, a clock, the
-  network, more than one CPU core.
+  network.
 - **Provenance in the Store**: which Intent and which model made each Cell.
 - **Wider compatibility**: client-side validation functions of A2UI
   (the `validation_result` suite), and discovery across gen's and apps'

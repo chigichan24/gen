@@ -258,8 +258,8 @@ pub fn boot(bundle: &Bundle) -> Result<Vm, String> {
     // Copy the kernel, then the initrd, out of the bundle. Every range is
     // inside guest RAM and none overlaps the bundle (checked above).
     // vCPUs: one on gen's core, and with GICv3 one more per worker core
-    // (smp.rs) up to `gen.vcpus=N` (default 1).
-    let want = args().get("vcpus").and_then(|n| n.parse().ok()).unwrap_or(1usize);
+    // (smp.rs), at most `gen.vcpus=N` (default: as many as there are).
+    let want = args().get("vcpus").and_then(|n| n.parse().ok()).unwrap_or(vgic::MAX_VCPUS);
     let vcpus = if v3 { want.min(1 + crate::smp::up()) } else { 1 };
     vgic::set_vcpus(vcpus);
     if vcpus > 1 {

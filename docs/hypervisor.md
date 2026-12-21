@@ -40,10 +40,10 @@ there is no hypervisor and nothing here runs.
 | --- | --- | --- |
 | RAM, 256 MiB | `0x4000_0000` | stage 2 onto guest RAM |
 | More RAM, 0 to 4 GiB | `0x8000_0000` | stage 2 onto high guest RAM, 1 GiB blocks: as many whole free GiBs as the board has after gen's (see Memory) |
-| CPU | one, PSCI 1.0 over HVC | `vm.rs` answers PSCI; `SYSTEM_OFF` and `CPU_OFF` stop the guest |
+| CPUs | one, or with GICv3 one more per worker core (`gen.vcpus=N` caps it), PSCI 1.0 over HVC | `vm.rs` answers PSCI: `CPU_ON` starts vCPU n on worker n-1, `SYSTEM_OFF` and vCPU 0's `CPU_OFF` stop the guest (see More than one core) |
 | Timer | the virtual timer, PPI 11 (INTID 27) | the guest programs it directly; gen raises its interrupt once it expires, and waits for it when the guest idles (WFI) |
 | GIC distributor | `0x0800_0000` | emulated in `vgic.rs` from trapped accesses |
-| GIC redistributor (GICv3) | `0x080a_0000` | emulated in `vgic.rs` |
+| GIC redistributors (GICv3) | `0x080a_0000`, one per vCPU, `0x2_0000` apart | emulated in `vgic.rs` |
 | GIC CPU interface | GICv2: `0x0801_0000`; GICv3: ICC system registers | the hardware's virtual CPU interface: GICv2's GICV frame mapped by stage 2, or GICv3's ICV registers. gen injects through list registers: GICv2's GICH frame directly, GICv3's ICH_LR registers through the guest's `Context`, which EL2 switches |
 | UART (PL011) | `0x0900_0000`, SPI 1 | emulated; each line goes to gen's console as `guest: ...` |
 | PCI host bridge | ECAM `0x3f00_0000` (bus 0), memory window `0x1000_0000..0x3eff_0000` | emulated in `vpci.rs` (`pci-host-ecam-generic`): config space and every BAR trap to gen. Slot n interrupts with INTA on SPI 3 + n (INTID 35 + n) |
@@ -58,6 +58,32 @@ SGI to itself (GICv2's GICD_SGIR, GICv3's trapped ICC_SGI1R_EL1) is raised
 by gen. With GICv3, EL2 switches ICH_HCR, ICH_VMCR, ICH_AP0R0/AP1R0 and
 four list registers, and turns the virtual interface off while gen runs;
 `hyp_boot` checks there are at least four.
+
+## More than one core
+
+gen runs on one core: the boot core, or on the Pixel 8 the fastest one
+(`bigcore.rs` moves it to the Cortex-X3 at boot). The other cores of the
+largest capacity left (the Pixel 8's four Cortex-A715) become *workers*
+(`smp.rs`): gen starts each with PSCI `CPU_ON` from EL2, and it sets up its
+own EL2 (`hyp_boot`, its own EL2 stack), turns on its MMU with gen's tables
+and waits in a mailbox for a job. `getprop gen.workers` lists them;
+`gen.workers=N` limits them.
+
+A guest's vCPU 0 runs on gen's core. When the guest starts another vCPU
+(PSCI `CPU_ON`), its worker runs it (`vm::vcpu_main`) and handles there
+what needs no device: WFI (sleeping on its own core), the virtual timer,
+SGIs between vCPUs and ID registers. Every other exit (MMIO, PSCI) is
+posted to gen's core, which is kicked with SGI 8 and handles it with that
+vCPU's context swapped in (`Vm::serve`), so devices stay single-threaded
+in gen. Device interrupts all go to vCPU 0. Each context has its own
+`VMPIDR_EL2` (vCPU n has Aff0 n), and gen's own context gets the core's
+real MPIDR, which gen's GIC code needs. EL2 keeps gen's context on the
+core's EL2 stack while a guest runs, so every core can run one.
+
+On the Pixel 8, Android with five vCPUs (X3 + four A715) is ready to be
+called 69 s after `fastboot boot`, against 86 s with one.
+`tools/qemu.py --smp N --gic 3` and `tools/conformance.py --smp N` try it
+on QEMU.
 
 ## Guest bundles
 
@@ -327,8 +353,9 @@ On the Pixel 8 gen enters at EL2, and its SMCs already pass through
    guest's own CPU time is most of the rest, its disk reads take about
    6 s). gen moves itself to the SoC's fastest core (cpu@800, a
    Cortex-X3; `kernel/src/bigcore.rs`) before it starts anything, which
-   cut the guest's CPU time from 93 s to 36 s; the guest still sees one
-   vCPU with MPIDR 0, set per context in `VMPIDR_EL2`. Then "メモを追加して" on the phone goes
+   cut the guest's CPU time from 93 s to 36 s. The other cores run more
+   vCPUs (below): with five, Android is ready 69 s after `fastboot boot`
+   (86 s with one). Then "メモを追加して" on the phone goes
    through gen's permission screen to `createNote` in the sample notes app
    inside Android. The first boot after flashing takes about 7 minutes.
    The Cuttlefish disk declares the radios gen's guest lacks (NFC,
