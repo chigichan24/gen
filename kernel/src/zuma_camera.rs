@@ -351,13 +351,23 @@ fn power_sensor(s: &Sensor) -> String {
     log.join("\n")
 }
 
-/// Power the main camera (`zuma_csis`): its log, or what failed.
-pub fn power_main() -> Result<String, String> {
-    let log = power_sensor(&SENSORS[1]);
-    if log.contains("campower:") || !log.contains("reg 0x0000: [08, ef") {
+/// Power a sensor and check its chip ID: its log, or what failed.
+fn power_checked(s: &Sensor, id: &str) -> Result<String, String> {
+    let log = power_sensor(s);
+    if log.contains("campower:") || !log.contains(id) {
         return Err(log);
     }
     Ok(log)
+}
+
+/// Power the main camera (`zuma_csis`): its log, or what failed.
+pub fn power_main() -> Result<String, String> {
+    power_checked(&SENSORS[1], "reg 0x0000: [08, ef")
+}
+
+/// Power the front camera (`zuma_csis`), the 3J1.
+pub fn power_front() -> Result<String, String> {
+    power_checked(&SENSORS[2], "reg 0x0000: [30, a1")
 }
 
 /// `adb shell campower ...` and `adb shell pmic ...`.

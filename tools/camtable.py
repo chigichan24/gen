@@ -3,14 +3,15 @@
 
     tools/camtable.py [--serial S] TABLES_DIR
 
-TABLES_DIR holds gn2-init.txt and gn2-mode.txt (the main camera's
-register lists, `REG VAL` or `delay US` a line, as tools/i2c_table.py
-reads them) and zuma-dcphy.bin (the receive PHY's ODPH file). They come
-from the phone's own camera software (omamobile's
+TABLES_DIR holds zuma-dcphy.bin (the receive PHY's ODPH file) and each
+camera's register lists, `REG VAL` or `delay US` a line, as
+tools/i2c_table.py reads them: gn2-init.txt and gn2-mode.txt for the main
+camera, 3j1-init.txt and 3j1-mode.txt for the front one (either pair may
+be missing). They come from the phone's own camera software (omamobile's
 tools/extract-camera-data), so they are the user's and never committed
 here. gen keeps them in memory until it restarts (`adb shell camtable
-list`); then `adb shell camera shoot`, or camera#capture, uses the main
-camera (kernel/src/zuma_csis.rs).
+list`); then `adb shell camera shoot [main|front]`, or camera#capture,
+uses the cameras (kernel/src/zuma_csis.rs).
 
 Sensor tables go as 4-byte big-endian items (register, value; register
 0xFFFF is a wait in 100 us units), kernel/src/camera_tables.rs.
@@ -56,11 +57,11 @@ def main():
     def shell(*a):
         return subprocess.run(adb + ["shell", *a], capture_output=True, text=True).stdout.strip()
 
-    tables = {
-        "gn2-init": sensor_bytes(os.path.join(args.dir, "gn2-init.txt")),
-        "gn2-mode": sensor_bytes(os.path.join(args.dir, "gn2-mode.txt")),
-        "dcphy": open(os.path.join(args.dir, "zuma-dcphy.bin"), "rb").read(),
-    }
+    tables = {"dcphy": open(os.path.join(args.dir, "zuma-dcphy.bin"), "rb").read()}
+    for name in ("gn2-init", "gn2-mode", "3j1-init", "3j1-mode"):
+        path = os.path.join(args.dir, name + ".txt")
+        if os.path.exists(path):
+            tables[name] = sensor_bytes(path)
     for name, data in tables.items():
         shell("camtable", "clear", name)
         for i in range(0, len(data), CHUNK):

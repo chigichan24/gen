@@ -47,11 +47,13 @@ const CAPTURE_TICKS: u64 = 15 * TICK_HZ;
 static mut LINK: Option<Rc<RefCell<HostLink>>> = None;
 
 /// A camera built into the device, used when no frame source is connected
-/// (the Pixel 8's main camera, `zuma_csis`).
+/// (the Pixel 8's main and front cameras, `zuma_csis`).
 #[derive(Clone, Copy)]
 pub struct Builtin {
     pub id: &'static str,
     pub name: &'static str,
+    /// "back" or "front", as camera#info says.
+    pub facing: &'static str,
     /// Can it take a photo now (its tables are loaded)?
     pub ready: fn() -> bool,
     /// A developed photo of at most this size: its width, height and RGB;
@@ -59,21 +61,21 @@ pub struct Builtin {
     pub shoot: fn(u32, u32, &mut Vec<String>) -> Result<(u32, u32, Vec<u8>), String>,
 }
 
-static mut BUILTIN: Option<Builtin> = None;
+static mut BUILTINS: Vec<Builtin> = Vec::new();
 static mut REGISTERED: bool = false;
 
-/// The built-in camera, if it can take a photo now.
-fn builtin() -> Option<Builtin> {
+/// The built-in cameras that can take a photo now, in the order offered.
+fn builtins() -> Vec<Builtin> {
     // SAFETY: as in `link`.
-    unsafe { *(&raw const BUILTIN) }.filter(|b| (b.ready)())
+    unsafe { (*(&raw const BUILTINS)).iter().copied().filter(|b| (b.ready)()).collect() }
 }
 
 #[cfg_attr(not(feature = "board-pixel8"), allow(dead_code))]
 /// Offer a built-in camera (the Functions are registered if no frame
-/// source link did).
-pub fn set_builtin(registry: &mut Registry, camera: Builtin) {
-    // SAFETY: as in `link`; set once at boot.
-    unsafe { *(&raw mut BUILTIN) = Some(camera) };
+/// source link did); the first offered is the default.
+pub fn add_builtin(registry: &mut Registry, camera: Builtin) {
+    // SAFETY: as in `link`; set at boot.
+    unsafe { (*(&raw mut BUILTINS)).push(camera) };
     register(registry);
 }
 
@@ -155,13 +157,11 @@ fn info(args: &str) -> Result<String, Error> {
         .iter()
         .map(|p| json!({ "photo": p.url(), "width": p.width, "height": p.height, "camera": p.camera }))
         .collect();
-    if let (None, Some(b)) = (connected_link(), builtin()) {
-        return Ok(json!({
-            "source": "built-in",
-            "cameras": [{ "id": b.id, "facing": "back", "name": b.name }],
-            "photos": photos,
-        })
-        .to_string());
+    let built_in = builtins();
+    if connected_link().is_none() && !built_in.is_empty() {
+        let cameras: Vec<Value> =
+            built_in.iter().map(|b| json!({ "id": b.id, "facing": b.facing, "name": b.name })).collect();
+        return Ok(json!({ "source": "built-in", "cameras": cameras, "photos": photos }).to_string());
     }
     let link = link().ok_or_else(|| unavailable(String::from("this device has no camera")))?;
     let hello = hello(&mut link.borrow_mut())?;
@@ -173,11 +173,12 @@ fn info(args: &str) -> Result<String, Error> {
     .to_string())
 }
 
-/// A photo from the built-in camera.
-fn capture_builtin(b: Builtin, camera: Option<&str>, max_w: u32, max_h: u32) -> Result<String, Error> {
-    if camera.is_some_and(|c| c != b.id) {
-        return Err(Error::InvalidArgument("no camera has that id"));
-    }
+/// A photo from a built-in camera: the one named, or the first.
+fn capture_builtin(built_in: &[Builtin], camera: Option<&str>, max_w: u32, max_h: u32) -> Result<String, Error> {
+    let b = match camera {
+        Some(id) => *built_in.iter().find(|b| b.id == id).ok_or(Error::InvalidArgument("no camera has that id"))?,
+        None => built_in[0],
+    };
     let mut log = Vec::new();
     let shot = (b.shoot)(max_w, max_h, &mut log);
     for line in &log {
@@ -206,8 +207,9 @@ fn capture(args: &str) -> Result<String, Error> {
     };
     let max_w = size("maxWidth", photo::MAX_WIDTH)?;
     let max_h = size("maxHeight", photo::MAX_HEIGHT)?;
-    if let (None, Some(b)) = (connected_link(), builtin()) {
-        return capture_builtin(b, args.get("camera").and_then(Value::as_str), max_w, max_h);
+    let built_in = builtins();
+    if connected_link().is_none() && !built_in.is_empty() {
+        return capture_builtin(&built_in, args.get("camera").and_then(Value::as_str), max_w, max_h);
     }
     let link = link().ok_or_else(|| unavailable(String::from("this device has no camera")))?;
     let mut link = link.borrow_mut();

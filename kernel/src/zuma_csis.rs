@@ -1,13 +1,15 @@
-//! The Pixel 8's main camera as a frame source inside gen (docs/camera.md,
-//! "Pixel 8: the phone's own cameras", step 4): the GN2 sensor on I2C bus
-//! 1, its C-PHY on CSIS link 1, the ISP front end's CSIS core writing one
-//! RAW10 frame to memory through LoCH 0, and `develop` turning it into a
-//! photo. The order is the one `tools/csis_bringup.py` found on the phone.
+//! The Pixel 8's cameras as frame sources inside gen (docs/camera.md,
+//! "Pixel 8: the phone's own cameras", steps 4 and 5): the main GN2 on I2C
+//! bus 1 with its C-PHY on CSIS link 1, the front 3J1 on bus 2 with its
+//! D-PHY on link 6, the ISP front end's CSIS core writing RAW10 frames to
+//! memory through LoCH 0, and `develop` turning one into a photo. The order
+//! is the one `tools/csis_bringup.py` found on the phone.
 //!
-//! The sensor's register lists and the PHY's settings are Google's and are
+//! The sensors' register lists and the PHY's settings are Google's and are
 //! not in this repository: `tools/camtable.py` hands them over the debug
-//! bridge (`camtable put`) into `TABLES`, as "gn2-init", "gn2-mode" and
-//! "dcphy". Without them the camera is not offered.
+//! bridge (`camtable put`) into `TABLES`, as "gn2-init", "gn2-mode",
+//! "3j1-init", "3j1-mode" and "dcphy". A camera whose tables are missing
+//! is not offered.
 //!
 //! Bring-up limits, all measured: ABL leaves the ISP front end's NOC at
 //! 110.6 MHz, which a 4080-pixel line overruns at the sensor's stock 1800
@@ -48,13 +50,31 @@ fn tables() -> &'static mut Tables {
     unsafe { &mut *(&raw mut TABLES) }
 }
 
-const INIT: &str = "gn2-init";
-const MODE: &str = "gn2-mode";
 const PHY_FILE: &str = "dcphy";
 
-/// Has the host handed gen everything the camera needs?
-pub fn ready() -> bool {
-    [INIT, MODE, PHY_FILE].iter().all(|n| tables().get(n).is_some())
+/// Has the host handed gen everything camera `i` needs?
+fn ready_cam(i: usize) -> bool {
+    [CAMS[i].init, CAMS[i].mode, PHY_FILE].iter().all(|n| tables().get(n).is_some())
+}
+
+/// Can the main camera take a photo?
+pub fn ready_main() -> bool {
+    ready_cam(MAIN)
+}
+
+/// Can the front camera take a photo?
+pub fn ready_front() -> bool {
+    ready_cam(FRONT)
+}
+
+/// A photo from the main camera (`shoot`).
+pub fn shoot_main(max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32, Vec<u8>), String> {
+    shoot(MAIN, max_w, max_h, log)
+}
+
+/// A photo from the front camera (`shoot`).
+pub fn shoot_front(max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32, Vec<u8>), String> {
+    shoot(FRONT, max_w, max_h, log)
 }
 
 /// `camtable put NAME HEX | clear [NAME] | list`.
@@ -122,12 +142,14 @@ fn run_block(section: &PhySection, columns: &[u32], block: u8, base: usize) -> R
     Ok(())
 }
 
-/// The DC-PHY's isolation off, every slave out of reset, and the bias block
-/// and every slave's trios set for C-PHY at `rate` Msps.
-fn phy_on(rate: u32, log: &mut Vec<String>) -> Result<(), String> {
-    let [_, cphy] = camera_tables::phy_sections(tables().get(PHY_FILE).ok_or("no PHY file")?)?;
-    let cphy = cphy.ok_or("the PHY file has no C-PHY section")?;
-    let columns = cphy.columns(rate)?;
+/// The DC-PHY's isolation off and the camera's receive path set: for C-PHY
+/// every slave out of reset and its trios set (as found on the phone), for
+/// D-PHY the camera's slave, its clock lane and data lanes (omamobile's
+/// phy-gs201-mipi-dcphy-rx.c), each with the bias block, at the camera's
+/// rate.
+fn phy_on(log: &mut Vec<String>) -> Result<(), String> {
+    let c = cam();
+    let [dphy, cphy] = camera_tables::phy_sections(tables().get(PHY_FILE).ok_or("no PHY file")?)?;
     if r32(PMU_PHY_ISO) & 1 == 0 {
         // The monitor's atomic "set" alias, as Linux's exynos_pmu_update.
         let alias = (PMU_PHY_ISO & !0xFFFF) | (PMU_PHY_ISO & 0x3FFF) | 0xC000;
@@ -137,11 +159,40 @@ fn phy_on(rate: u32, log: &mut Vec<String>) -> Result<(), String> {
             return Err(String::from("the DC-PHY's isolation is still on"));
         }
     }
-    update(SYSREG_RESET, 0x1FF, 0x1FF);
-    run_block(&cphy, columns, 0, BIAS)?;
-    for (offset, lanes) in SLAVES {
-        for i in 0..lanes.min(3) {
-            run_block(&cphy, columns, 1, PHY + offset + LANE * (i + 1))?;
+    match c.phy {
+        Phy::C { trios: _ } => {
+            let cphy = cphy.ok_or("the PHY file has no C-PHY section")?;
+            let columns = cphy.columns(c.rate)?;
+            update(SYSREG_RESET, 0x1FF, 0x1FF);
+            run_block(&cphy, columns, 0, BIAS)?;
+            for (offset, lanes) in SLAVES {
+                for i in 0..lanes.min(3) {
+                    run_block(&cphy, columns, 1, PHY + offset + LANE * (i + 1))?;
+                }
+            }
+        }
+        Phy::D { lanes, slave, partner, reset } => {
+            let dphy = dphy.ok_or("the PHY file has no D-PHY section")?;
+            let columns = dphy.columns(c.rate)?;
+            let clk = PHY + slave;
+            update(SYSREG_RESET, reset, reset);
+            w32(clk, 0);
+            if partner != 0 {
+                w32(PHY + partner, 0);
+            }
+            for i in 0..lanes as usize {
+                w32(clk + LANE * (i + 1), 0);
+            }
+            delay_us(1000);
+            run_block(&dphy, columns, 0, BIAS)?;
+            run_block(&dphy, columns, 2, clk)?;
+            if partner != 0 && lanes > 2 {
+                w32(PHY + partner, r32(clk));
+            }
+            for i in 0..lanes as usize {
+                run_block(&dphy, columns, 1, clk + LANE * (i + 1))?;
+            }
+            delay_us(1000);
         }
     }
     Ok(())
@@ -149,8 +200,6 @@ fn phy_on(rate: u32, log: &mut Vec<String>) -> Result<(), String> {
 
 // --- the CSIS link ---------------------------------------------------------------
 
-const LINK: usize = 1;
-const LINKS: usize = 12;
 const CMN_CTRL: usize = 0x04;
 const UPD_SDW: usize = 0x0C;
 const INT_MSK0: usize = 0x10;
@@ -160,8 +209,9 @@ const INT_SRC1: usize = 0x1C;
 const LRTE_CONFIG: usize = 0x600;
 const DBG_OPTION: usize = 0x690;
 /// Packet-delimiter (EPD) enable, spacers at reset: the GN2 ends its C-PHY
-/// packets with LRTE delimiters.
+/// packets with LRTE delimiters. The reset value without it.
 const LRTE_EPD: u32 = 0xFFFF_7FFF;
+const LRTE_DEFAULT: u32 = 0x7FFF;
 const INT0_ERRORS: u32 = 0x7F | (0xFFF << 12);
 const INT1_WANTED: u32 = (1 << 2) | (1 << 1) | (0xF << 3);
 
@@ -169,10 +219,16 @@ fn link_base(n: usize) -> usize {
     0x1C04_0000 + 0x10000 * n
 }
 
-/// Link `n` on: channel 0 = VC 0 RAW10 (DT 0x2b) at width x height, the
-/// others parked, C-PHY with `trios`, LRTE delimiters expected.
-fn link_on(n: usize, trios: u32, width: u32, height: u32) {
-    let b = link_base(n);
+/// The camera's link on: channel 0 = VC 0 RAW10 (DT 0x2b) at its size, the
+/// others parked, its lanes or trios, LRTE delimiters if it sends them.
+fn link_on() {
+    let c = cam();
+    let (width, height) = (c.width, c.height);
+    let (lanes, cphy) = match c.phy {
+        Phy::C { trios } => (trios, 1 << 21),
+        Phy::D { lanes, .. } => (lanes, 0),
+    };
+    let b = link_base(c.link);
     w32(b + CMN_CTRL, r32(b + CMN_CTRL) | 2); // soft reset
     delay_us(2000);
     let keep = r32(b + CMN_CTRL) & !(1 | 2 | (3 << 8) | (3 << 10) | (7 << 13) | (1 << 21));
@@ -184,11 +240,11 @@ fn link_on(n: usize, trios: u32, width: u32, height: u32) {
         w32(b + 0x40 + 0x10 * ch, (dt << 2) | (3 << 12) | (vc << 16));
         w32(b + 0x44 + 0x10 * ch, resol);
     }
-    w32(b + LRTE_CONFIG, LRTE_EPD);
+    w32(b + LRTE_CONFIG, if c.epd { LRTE_EPD } else { LRTE_DEFAULT });
     w32(b + UPD_SDW, 0xF);
     w32(b + INT_MSK0, INT0_ERRORS);
     w32(b + INT_MSK1, INT1_WANTED);
-    w32(b + CMN_CTRL, keep | 1 | ((trios - 1) << 8) | (3 << 10) | (2 << 13) | (1 << 12) | (1 << 21));
+    w32(b + CMN_CTRL, keep | 1 | ((lanes - 1) << 8) | (3 << 10) | (2 << 13) | (1 << 12) | cphy);
 }
 
 // --- the CSIS core's WDMA -----------------------------------------------------
@@ -234,9 +290,9 @@ fn img(reg: usize) -> usize {
     CORE + 0x400 + 0x400 * LOCH + reg
 }
 
-/// LoCH 0 takes link 1's channel 0 and writes one frame, packed RAW10 as on
+/// LoCH 0 takes `link`'s channel 0 and writes one frame, packed RAW10 as on
 /// the wire, to `addr` (omamobile's zp_core_route and zp_core_wdma_start).
-fn dma_on(addr: u64, sq: u64, raw: Raw10) {
+fn dma_on(link: usize, addr: u64, sq: u64, raw: Raw10) {
     for base in S2MPUS {
         w32(base + S2MPU_PROT_EN_CLR, 0xFF);
     }
@@ -259,7 +315,7 @@ fn dma_on(addr: u64, sq: u64, raw: Raw10) {
     for reg in MSK {
         w32(img(reg), 1);
     }
-    w32(img(CTL), ((LINK as u32) << 24) | (2 << 8));
+    w32(img(CTL), ((link as u32) << 24) | (2 << 8));
     w32(img(BATCH_CTL), 0);
     w32(img(ISP_RESOL), raw.height << 16 | raw.width);
     w32(img(PROC_IER), 0x1 | 0x2 | 0x8 | 0x10);
@@ -310,35 +366,115 @@ fn dcinval(addr: u64, len: u64) {
 
 // --- the sensor ---------------------------------------------------------------
 
-const BUS: &str = "1";
-const ADDR: u8 = 0x3D;
-const WIDTH: u32 = 4080;
-const HEIGHT: u32 = 3072;
-const RATE_MSPS: u32 = 450;
-const TRIOS: u32 = 3;
-/// After the HAL's mode: no PDAF lines (0x0720), no embedded data (0x0118;
-/// the link's channel takes DT 0x2b only), the output clock at a quarter
-/// (0x0312) with lines four times as long (0x0342), and a longer exposure
-/// than the mode's 20 lines (0x0202, coarse integration time in lines).
-const OVERRIDES: [(u16, u16); 5] = [(0x0720, 0), (0x0118, 0), (0x0312, 2), (0x0342, 0x62C0), (0x0202, 0x2800)];
+/// How a camera's receive PHY is wired.
+#[derive(Clone, Copy)]
+enum Phy {
+    /// C-PHY trios on the link's own slave.
+    C { trios: u32 },
+    /// D-PHY lanes on `slave`, with `partner`'s clock lane (0: none) and
+    /// these SYSREG_RESET bits.
+    D { lanes: u32, slave: usize, partner: usize, reset: u32 },
+}
 
-static mut LOADED: bool = false;
+/// One of the phone's cameras.
+struct Cam {
+    id: &'static str,
+    bus: &'static str,
+    addr: u8,
+    width: u32,
+    height: u32,
+    /// Its tables' names.
+    init: &'static str,
+    mode: &'static str,
+    /// Written after the mode, before each stream.
+    overrides: &'static [(u16, u16)],
+    link: usize,
+    phy: Phy,
+    /// Msps a trio, or Mbps a lane.
+    rate: u32,
+    /// Does it end packets with LRTE delimiters?
+    epd: bool,
+    power: fn() -> Result<String, String>,
+    /// Has it a focus lens (`LENS`)?
+    lens: bool,
+}
+
+const MAIN: usize = 0;
+const FRONT: usize = 1;
+const CAMS: [Cam; 2] = [
+    // The GN2: the HAL's 4080x3072 mode, then no PDAF lines (0x0720), no
+    // embedded data (0x0118; the link's channel takes DT 0x2b only), the
+    // output clock at a quarter (0x0312) with lines four times as long
+    // (0x0342), and a longer exposure than the mode's 20 lines (0x0202,
+    // coarse integration time in lines).
+    Cam {
+        id: "main",
+        bus: "1",
+        addr: 0x3D,
+        width: 4080,
+        height: 3072,
+        init: "gn2-init",
+        mode: "gn2-mode",
+        overrides: &[(0x0720, 0), (0x0118, 0), (0x0312, 2), (0x0342, 0x62C0), (0x0202, 0x2800)],
+        link: 1,
+        phy: Phy::C { trios: 3 },
+        rate: 450,
+        epd: true,
+        power: crate::zuma_camera::power_main,
+        lens: true,
+    },
+    // The 3J1: the HAL's 1920x1368 binned mode (D-PHY, four lanes, 1665
+    // Mbps stock), the output clock halved (0x0312) with lines twice as
+    // long (0x0342), no embedded data, and a longer exposure than its 256
+    // lines (measured: noisy and dark indoors). Fixed focus.
+    Cam {
+        id: "front",
+        bus: "2",
+        addr: 0x10,
+        width: 1920,
+        height: 1368,
+        init: "3j1-init",
+        mode: "3j1-mode",
+        overrides: &[(0x0118, 0), (0x0312, 2), (0x0342, 0x2CA0), (0x0202, 0x0900)],
+        link: 6,
+        phy: Phy::D { lanes: 4, slave: 0x3100, partner: 0x3600, reset: (1 << 5) | (1 << 6) },
+        rate: 832,
+        epd: false,
+        power: crate::zuma_camera::power_front,
+        lens: false,
+    },
+];
+
+/// The camera the functions below work on (`select`).
+static mut CURRENT: usize = MAIN;
+/// Has each camera's sensor been powered and loaded?
+static mut LOADED: [bool; 2] = [false; 2];
+
+fn cam() -> &'static Cam {
+    // SAFETY: as in `tables`.
+    &CAMS[unsafe { CURRENT }]
+}
+
+fn select(i: usize) {
+    // SAFETY: as in `tables`.
+    unsafe { CURRENT = i };
+}
 
 fn i2c() -> Result<&'static crate::zuma_i2c::Bus, String> {
-    crate::zuma_i2c::bus(BUS).ok_or_else(|| String::from("no I2C bus 1"))
+    crate::zuma_i2c::bus(cam().bus).ok_or_else(|| format!("no I2C bus {}", cam().bus))
 }
 
 fn write16(reg: u16, value: u16) -> Result<(), String> {
     let [a, b] = reg.to_be_bytes();
     let [c, d] = value.to_be_bytes();
-    i2c()?.write_read(ADDR, &[a, b, c, d], 0).map(|_| ()).map_err(|e| format!("GN2 {reg:#06x}: {e}"))
+    i2c()?.write_read(cam().addr, &[a, b, c, d], 0).map(|_| ()).map_err(|e| format!("{} {reg:#06x}: {e}", cam().id))
 }
 
 /// Single 8-bit registers (0x0100 stream on/off) take one byte: a 16-bit
 /// write would also set the next register.
 fn write8(reg: u16, value: u8) -> Result<(), String> {
     let [a, b] = reg.to_be_bytes();
-    i2c()?.write_read(ADDR, &[a, b, value], 0).map(|_| ()).map_err(|e| format!("GN2 {reg:#06x}: {e}"))
+    i2c()?.write_read(cam().addr, &[a, b, value], 0).map(|_| ()).map_err(|e| format!("{} {reg:#06x}: {e}", cam().id))
 }
 
 fn run_table(name: &str) -> Result<usize, String> {
@@ -356,16 +492,16 @@ fn run_table(name: &str) -> Result<usize, String> {
 /// restarts, or a capture fails).
 fn sensor_on(log: &mut Vec<String>) -> Result<(), String> {
     // SAFETY: as in `tables`.
-    if unsafe { LOADED } {
+    if unsafe { LOADED[CURRENT] } {
         return Ok(());
     }
-    log.push(crate::zuma_camera::power_main()?);
+    log.push((cam().power)()?);
     write16(0xFCFC, 0x4000)?;
-    for name in [INIT, MODE] {
+    for name in [cam().init, cam().mode] {
         log.push(format!("{name}: {} items", run_table(name)?));
     }
     // SAFETY: as in `tables`.
-    unsafe { LOADED = true };
+    unsafe { LOADED[CURRENT] = true };
     Ok(())
 }
 
@@ -420,40 +556,46 @@ fn lens_move(pos: u16) -> Result<(), String> {
 
 // --- a photo ---------------------------------------------------------------------
 
-const RAW: Raw10 = Raw10 { width: WIDTH, height: HEIGHT, stride: (WIDTH * 10 / 8).div_ceil(64) * 64 };
-const FRAME_LEN: u64 = RAW.stride as u64 * RAW.height as u64;
+/// The camera's frame as the WDMA lays it out.
+fn raw() -> Raw10 {
+    let c = cam();
+    Raw10 { width: c.width, height: c.height, stride: (c.width * 10 / 8).div_ceil(64) * 64 }
+}
 
-/// Has the PHY, the links and the WDMA been set since the sensor was
-/// loaded? Then a frame needs only the WDMA re-armed.
-static mut SET: bool = false;
+fn frame_len() -> u64 {
+    raw().stride as u64 * raw().height as u64
+}
+
+/// The camera whose PHY, link and WDMA are set: its frames need only the
+/// WDMA re-armed.
+static mut SET: Option<usize> = None;
 
 /// The sensor, PHY, links and WDMA set for a frame into `FRAME`; the
 /// sensor not streaming yet.
 fn setup(log: &mut Vec<String>) -> Result<(), String> {
-    if !ready() {
+    // SAFETY: as in `tables`.
+    if !ready_cam(unsafe { CURRENT }) {
         return Err(String::from("the camera's tables are not loaded (tools/camtable.py)"));
     }
     if r32(PD_ISPFE_STATUS) & 1 == 0 {
         return Err(String::from("the ISP front end's power domain is off"));
     }
-    if !crate::debug_bridge::range_mapped(FRAME, FRAME_LEN, true) || !crate::debug_bridge::range_mapped(STATUS_QUEUE, 0x1000, true) {
+    if !crate::debug_bridge::range_mapped(FRAME, frame_len(), true) || !crate::debug_bridge::range_mapped(STATUS_QUEUE, 0x1000, true) {
         return Err(String::from("the frame buffer is not mapped"));
     }
     sensor_on(log)?;
     write8(0x0100, 0)?;
     write16(0xFCFC, 0x4000)?;
-    for (reg, value) in OVERRIDES {
+    for &(reg, value) in cam().overrides {
         write16(reg, value)?;
     }
-    phy_on(RATE_MSPS, log)?;
-    for n in 0..LINKS {
-        link_on(n, TRIOS, RAW.width, RAW.height);
-    }
-    dcinval(FRAME, FRAME_LEN);
+    phy_on(log)?;
+    link_on();
+    dcinval(FRAME, frame_len());
     dcinval(STATUS_QUEUE, 0x1000);
-    dma_on(FRAME, STATUS_QUEUE, RAW);
+    dma_on(cam().link, FRAME, STATUS_QUEUE, raw());
     // SAFETY: as in `tables`.
-    unsafe { SET = true };
+    unsafe { SET = Some(CURRENT) };
     Ok(())
 }
 
@@ -473,7 +615,7 @@ impl Stream {
     /// Start streaming, setting everything up unless it already is.
     fn start(log: &mut Vec<String>) -> Result<Stream, String> {
         // SAFETY: as in `tables`.
-        if !unsafe { SET } {
+        if unsafe { SET != Some(CURRENT) } {
             setup(log)?;
         }
         write8(0x0100, 1)?;
@@ -487,9 +629,10 @@ impl Stream {
         let done = wait_for(3_000_000, || r32(img(PROC_ISR)) & DMA_DONE != 0);
         let (proc_, err) = (r32(img(PROC_ISR)), r32(img(ERR_ISR)));
         if !done || err & !0x10 != 0 {
-            let b = link_base(LINK);
+            let link = cam().link;
+            let b = link_base(link);
             log.push(format!(
-                "link {LINK}: SRC0 {:#x} SRC1 {:#x}; LoCH {LOCH}: PROC {proc_:#x} ERR {err:#x}",
+                "link {link}: SRC0 {:#x} SRC1 {:#x}; LoCH {LOCH}: PROC {proc_:#x} ERR {err:#x}",
                 r32(b + INT_SRC0),
                 r32(b + INT_SRC1)
             ));
@@ -497,16 +640,23 @@ impl Stream {
         if !done {
             return Err(String::from("no frame reached memory in 3 s"));
         }
-        dcinval(FRAME, FRAME_LEN);
+        dcinval(FRAME, frame_len());
         // SAFETY: mapped (checked by `setup`), written by the WDMA and
         // invalidated; it writes no more until the next `rearm`.
-        Ok(unsafe { core::slice::from_raw_parts(FRAME as *const u8, FRAME_LEN as usize) })
+        Ok(unsafe { core::slice::from_raw_parts(FRAME as *const u8, frame_len() as usize) })
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
         write8(0x0100, 0).ok();
+        // A D-PHY link takes no frame after its sensor stops and starts
+        // again (measured on the 3J1: link errors 0xa, no frame in 3 s)
+        // until it is set up afresh.
+        if matches!(cam().phy, Phy::D { .. }) {
+            // SAFETY: as in `tables`.
+            unsafe { SET = None };
+        }
     }
 }
 
@@ -516,8 +666,8 @@ fn with_stream<T>(log: &mut Vec<String>, f: impl FnOnce(&mut Stream, &mut Vec<St
     if r.is_err() {
         // SAFETY: as in `tables`.
         unsafe {
-            SET = false;
-            LOADED = false;
+            SET = None;
+            LOADED[CURRENT] = false;
         }
     }
     r
@@ -529,7 +679,7 @@ fn with_stream<T>(log: &mut Vec<String>, f: impl FnOnce(&mut Stream, &mut Vec<St
 /// which matters little for the sweep's small steps.
 fn sharpness_at(stream: &mut Stream, pos: u16, log: &mut Vec<String>) -> Result<u64, String> {
     lens_move(pos)?;
-    let s = develop::sharpness(stream.frame(log)?, RAW)?;
+    let s = develop::sharpness(stream.frame(log)?, raw())?;
     log.push(format!("lens {pos}: sharpness {s}"));
     Ok(s)
 }
@@ -552,24 +702,29 @@ fn autofocus(stream: &mut Stream, log: &mut Vec<String>) -> Result<u16, String> 
     Ok(best.1)
 }
 
-/// Take one frame and develop it to at most `max_w` x `max_h`. Returns the
-/// photo's size and RGB, with a log of the steps.
-pub fn shoot(max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32, Vec<u8>), String> {
-    if !ready() {
+/// Take one frame with camera `i` and develop it to at most `max_w` x
+/// `max_h`. Returns the photo's size and RGB, with a log of the steps.
+fn shoot(i: usize, max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32, Vec<u8>), String> {
+    if !ready_cam(i) {
         return Err(String::from("the camera's tables are not loaded (tools/camtable.py)"));
     }
+    select(i);
     let start = crate::zuma::counter();
-    let (w, h) = crate::photo::fit(RAW.width / 2, RAW.height / 2, max_w, max_h);
+    let raw = raw();
+    let (w, h) = crate::photo::fit(raw.width / 2, raw.height / 2, max_w, max_h);
     let rgb = with_stream(log, |stream, log| {
-        // SAFETY: as in `tables`.
-        let pos = match unsafe { FOCUS } {
-            Some(pos) => pos,
-            None => autofocus(stream, log)?,
-        };
-        lens_move(pos)?;
-        // The next frame was already exposing while the lens moved.
+        if cam().lens {
+            // SAFETY: as in `tables`.
+            let pos = match unsafe { FOCUS } {
+                Some(pos) => pos,
+                None => autofocus(stream, log)?,
+            };
+            lens_move(pos)?;
+        }
+        // The next frame was already exposing while the lens moved (and the
+        // first after the sensor starts may be dark).
         stream.frame(log)?;
-        Ok(develop::develop(stream.frame(log)?, RAW, w, h)?)
+        Ok(develop::develop(stream.frame(log)?, raw, w, h)?)
     })?;
     log.push(format!("developed {w}x{h} in {} ms", (crate::zuma::counter() - start) * 1000 / crate::zuma::frequency()));
     Ok((w, h, rgb))
@@ -579,6 +734,7 @@ pub fn shoot(max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32,
 /// positions so they tell apart; their times and sharpness.
 fn burst(n: u32, log: &mut Vec<String>) -> Result<(), String> {
     let ms = |c: u64| c * 1000 / crate::zuma::frequency();
+    select(MAIN);
     with_stream(log, |stream, log| {
         let t0 = crate::zuma::counter();
         for i in 0..n {
@@ -592,10 +748,15 @@ fn burst(n: u32, log: &mut Vec<String>) -> Result<(), String> {
 /// `camera shoot`: a photo into gen's album.
 pub fn camera_command(args: &[&str]) -> String {
     match args {
-        ["shoot"] => {
+        ["shoot"] | ["shoot", _] => {
+            let i = match args.get(1) {
+                None | Some(&"main") => MAIN,
+                Some(&"front") => FRONT,
+                Some(_) => return String::from("camera shoot [main|front]"),
+            };
             let mut log = Vec::new();
-            let r = shoot(crate::photo::MAX_WIDTH, crate::photo::MAX_HEIGHT, &mut log)
-                .and_then(|(w, h, rgb)| crate::photo::album().add(w, h, rgb, "main").map(|p| p.url()).map_err(String::from));
+            let r = shoot(i, crate::photo::MAX_WIDTH, crate::photo::MAX_HEIGHT, &mut log)
+                .and_then(|(w, h, rgb)| crate::photo::album().add(w, h, rgb, CAMS[i].id).map(|p| p.url()).map_err(String::from));
             log.push(match r {
                 Ok(url) => format!("camera: {url}"),
                 Err(e) => format!("camera: {e}"),
@@ -618,6 +779,7 @@ pub fn camera_command(args: &[&str]) -> String {
         ["sweep", step] => {
             let Ok(step) = step.parse::<u16>() else { return String::from("sweep STEP") };
             let mut log = Vec::new();
+            select(MAIN);
             let r = with_stream(&mut log, |stream, log| {
                 for pos in (0..=LENS_MAX).step_by(step.max(16) as usize) {
                     sharpness_at(stream, pos, log)?;
@@ -638,12 +800,13 @@ pub fn camera_command(args: &[&str]) -> String {
             log.join("\n")
         }
         ["state"] | [] => format!(
-            "tables {}; lens {:?}; focus {:?}",
-            if ready() { "loaded" } else { "missing" },
+            "main {}, front {}; lens {:?}; focus {:?}",
+            if ready_main() { "ready" } else { "tables missing" },
+            if ready_front() { "ready" } else { "tables missing" },
             // SAFETY: as in `tables`.
             unsafe { LENS_AT },
             unsafe { FOCUS }
         ),
-        _ => String::from("camera shoot|focus N|auto|sweep STEP|burst N|state"),
+        _ => String::from("camera shoot [main|front]|focus N|auto|sweep STEP|burst N|state"),
     }
 }

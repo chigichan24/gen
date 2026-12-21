@@ -372,10 +372,24 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     // On the phone the frame source comes over the bridge.
     camera::attach_bridge(function::registry());
     #[cfg(feature = "board-pixel8")]
-    camera::set_builtin(
-        function::registry(),
-        camera::Builtin { id: "main", name: "Main camera", ready: zuma_csis::ready, shoot: zuma_csis::shoot },
-    );
+    for camera in [
+        camera::Builtin {
+            id: "main",
+            name: "Main camera",
+            facing: "back",
+            ready: zuma_csis::ready_main,
+            shoot: zuma_csis::shoot_main,
+        },
+        camera::Builtin {
+            id: "front",
+            name: "Front camera",
+            facing: "front",
+            ready: zuma_csis::ready_front,
+            shoot: zuma_csis::shoot_front,
+        },
+    ] {
+        camera::add_builtin(function::registry(), camera);
+    }
     debug_bridge::mark("the debug bridge (USB)");
     screen_log::progress("gen is starting");
     let gpu = gpu::Gpu::init(generator::SCREEN_WIDTH, generator::SCREEN_HEIGHT);
