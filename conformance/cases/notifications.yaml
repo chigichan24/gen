@@ -1,0 +1,110 @@
+# Notifications (kernel/src/signals.rs, docs/anticipation.md): what gen may
+# observe without being asked, and propose an Intent from. Reading them is
+# a sensor: nobody reads the inbox, the model, a Cell or gen's own
+# anticipation, until the user allowed it on gen's prompt. Every case starts
+# with an empty inbox and no decisions, as on a new device.
+
+- name: notifications_ask_first
+  description: notifications#list is denied, to the model and to a Cell granted it (ERR_DENIED, 0xfffffffffffffff9), until the user allows the notifications package; gen's prompt is what asks.
+  ops:
+    - op: notifications.post
+      app: 冷蔵庫
+      text: 牛乳が残りわずかです
+    - op: function.call
+      id: "notifications#list"
+      args: {}
+    - op: cell.call
+      id: "notifications#list"
+      grants: ["notifications#list"]
+    - op: permissions.to_ask
+      id: "notifications#list"
+    - op: function.call
+      id: "permissions#list"
+      args: {}
+  expect:
+    - id: 1
+    - error: {$contains: "Denied"}
+    - error: {$contains: "0xfffffffffffffff9"}
+    - ask: [notifications]
+    - result: {apps: [{package: notifications, state: ask}]}
+
+- name: allowed_lists_what_came_in
+  description: Once allowed, notifications#list returns the notifications oldest first, and `since` leaves out the ones up to that id.
+  ops:
+    - op: user.allow
+      package: notifications
+    - op: notifications.post
+      app: 冷蔵庫
+      text: 牛乳が残りわずかです
+    - op: notifications.post
+      app: mail
+      text: "Dinner at 7?"
+    - op: function.call
+      id: "notifications#list"
+      args: {}
+    - op: function.call
+      id: "notifications#list"
+      args: {since: 1}
+  expect:
+    - allowed: true
+    - id: 1
+    - id: 2
+    - result: {notifications: [{id: 1, app: 冷蔵庫, text: 牛乳が残りわずかです, ageSeconds: {$type: integer}},
+                               {id: 2, app: mail, text: "Dinner at 7?"}]}
+    - result: {notifications: {$none: {id: 1}}}
+
+- name: list_rejects_bad_arguments
+  description: The arguments are an object whose `since` is an integer.
+  ops:
+    - op: user.allow
+      package: notifications
+    - op: function.call
+      id: "notifications#list"
+      args: {since: "yesterday"}
+    - op: function.call
+      id: "notifications#list"
+      args: []
+  expect:
+    - allowed: true
+    - error: {$contains: "InvalidArgument"}
+    - error: {$contains: "InvalidArgument"}
+
+- name: a_notification_is_one_short_line
+  description: Control characters become spaces and a long text is cut, so a notification cannot pass as several lines to the model.
+  ops:
+    - op: user.allow
+      package: notifications
+    - op: notifications.post
+      app: "app\nname"
+      text: "line one\nline two"
+    - op: function.call
+      id: "notifications#list"
+      args: {}
+  expect:
+    - allowed: true
+    - id: 1
+    - result: {notifications: [{app: "app name", text: "line one line two"}]}
+
+- name: revoking_notifications
+  description: Revoking the notifications package denies the very next read, from the model or from a Cell.
+  ops:
+    - op: user.allow
+      package: notifications
+    - op: function.call
+      id: "notifications#list"
+      args: {}
+    - op: function.call
+      id: "permissions#revoke"
+      args: {package: notifications}
+    - op: function.call
+      id: "notifications#list"
+      args: {}
+    - op: cell.call
+      id: "notifications#list"
+      grants: ["notifications#list"]
+  expect:
+    - allowed: true
+    - result: {notifications: []}
+    - result: {package: notifications}
+    - error: {$contains: "Denied"}
+    - error: {$contains: "0xfffffffffffffff9"}

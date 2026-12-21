@@ -107,6 +107,8 @@ pub enum Event {
     Tap(u32, u32),
     /// A line typed, as on the serial console.
     Text(String),
+    /// A notification from an app (kernel/src/signals.rs).
+    Notification(String, String),
 }
 
 enum Link {
@@ -344,6 +346,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   wm size                   the screen size, in screencap pixels
   input tap X Y             tap at screencap pixel (X, Y)
   input text TEXT           type a line, as on the serial console
+  notify APP TEXT           a notification from APP comes in (gen may propose an Intent)
   dmesg | logcat            the kernel log (the last 16 KiB)
   boottimes                 how long each step of gen's boot took
   getprop [NAME]            device properties
@@ -412,6 +415,11 @@ impl Services for Commands<'_> {
                 self.events.push_back(Event::Text(rest.join(" ")));
                 text("")
             }
+            ["notify", app, rest @ ..] if !rest.is_empty() => {
+                self.events.push_back(Event::Notification(String::from(*app), rest.join(" ")));
+                text("")
+            }
+            ["notify", ..] => text("notify: give APP and TEXT"),
             ["dmesg" | "logcat", ..] => {
                 let mut log = Vec::new();
                 crate::uart::with_log(|part| log.extend_from_slice(part));

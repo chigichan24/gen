@@ -13,11 +13,13 @@ use alloc::vec::Vec;
 use serde_json::{json, Value};
 
 use crate::a2ui::Renderer;
+use crate::anticipate::{self, Proposal};
 use crate::function::{self, registry, Function, Implementation, Type};
 use crate::contract::{self, Draft};
 use crate::permission::{self, Choice};
 use crate::model::{Message, ModelBackend, Spec, Toolchain};
 use crate::registry::{self as sources, Candidate, Example, Mode};
+use crate::signals;
 
 const MAX_HISTORY: usize = 16;
 const MAX_FUNCTION_ROUNDS: usize = 3;
@@ -49,6 +51,12 @@ pub struct Generator {
     /// Functions the user chose to build here rather than pull, for the
     /// rest of this request.
     build_here: Vec<String>,
+    /// Proposals gen made from signals, on screen until the user taps one
+    /// or something else (kernel/src/anticipate.rs).
+    proposing: Option<Vec<Proposal>>,
+    /// gen asked once, since boot, to read notifications and the user did
+    /// not answer: it does not ask again until the next boot.
+    anticipation_asked: bool,
 }
 
 /// Function calls held back until the user answers a registry's offer.
@@ -76,6 +84,9 @@ struct Asking {
     /// Starting with the call that needs the permission.
     calls: Vec<Value>,
     package: String,
+    /// Asked for anticipation, not for a call of the model's: the answer
+    /// leads to proposals, not back to the conversation.
+    anticipating: bool,
 }
 
 /// What became of one Function call.
@@ -101,6 +112,8 @@ impl Generator {
             asking: None,
             offering: None,
             build_here: Vec::new(),
+            proposing: None,
+            anticipation_asked: false,
         }
     }
 
@@ -116,6 +129,34 @@ impl Generator {
     }
 
     fn handle_intent(&mut self, intent: Intent, renderer: &mut Renderer) -> Result<(), String> {
+        let intent = match self.asking.take() {
+            Some(asking) if asking.anticipating => {
+                close_system_surface(renderer);
+                match self.answer_anticipation(asking, intent, renderer)? {
+                    Some(intent) => intent,
+                    None => return Ok(()),
+                }
+            }
+            other => {
+                self.asking = other;
+                intent
+            }
+        };
+        let intent = match self.proposing.take() {
+            Some(proposals) => {
+                close_system_surface(renderer);
+                match proposal_tap(&proposals, &intent) {
+                    ProposalTap::Accepted(p) => {
+                        crate::println!("gen: the user accepted the proposal {:?}", p.intent);
+                        self.push("user", anticipate::accepted(&p));
+                        return self.converse(renderer);
+                    }
+                    ProposalTap::Dismissed => return Ok(()),
+                    ProposalTap::Other => intent,
+                }
+            }
+            None => intent,
+        };
         if let Some(asking) = self.asking.take() {
             close_system_surface(renderer);
             match self.answer(asking, intent, renderer)? {
@@ -197,7 +238,7 @@ impl Generator {
                 Called::Ask { package } => {
                     crate::println!("gen: asking the user to allow {package}");
                     show(renderer, &permission_surface(&package, c, self.japanese()));
-                    self.asking = Some(Asking { done, calls: calls[i..].to_vec(), package });
+                    self.asking = Some(Asking { done, calls: calls[i..].to_vec(), package, anticipating: false });
                     return Ok(None);
                 }
                 Called::Offer(candidate) => {
@@ -230,7 +271,7 @@ impl Generator {
     /// calls that waited. Any tap elsewhere, or typing, counts as "no" for
     /// this request only, and is passed on to the model.
     fn answer(&mut self, asking: Asking, intent: Intent, renderer: &mut Renderer) -> Result<Option<String>, String> {
-        let Asking { mut done, mut calls, package } = asking;
+        let Asking { mut done, mut calls, package, .. } = asking;
         let tap = match &intent {
             Intent::Action(action) => serde_json::from_str::<Value>(action).ok(),
             Intent::Text(_) => None,
@@ -845,6 +886,176 @@ strings, newlines as
     )
 }
 
+/// Anticipation: proposals from signals, before the user asks
+/// (kernel/src/anticipate.rs, docs/anticipation.md).
+impl Generator {
+    /// New notifications came in: if the user allows gen to read them,
+    /// ask the model what the user may want and show its proposals. Waits
+    /// while a prompt, contract or offer is on screen. The model gets no
+    /// Functions here: nothing runs until the user taps a proposal.
+    /// Returns whether the screen changed.
+    pub fn anticipate(&mut self, renderer: &mut Renderer) -> Result<bool, String> {
+        if !signals::fresh() || self.asking.is_some() || self.pending.is_some() || self.offering.is_some() {
+            return Ok(false);
+        }
+        if !registry().to_ask(signals::LIST).is_empty() {
+            if self.anticipation_asked {
+                signals::consider_all();
+                return Ok(false);
+            }
+            self.anticipation_asked = true;
+            crate::println!("gen: asking the user whether gen may read notifications");
+            let call = json!({ "id": signals::LIST, "args": {} });
+            show(renderer, &permission_surface(signals::PACKAGE, &call, self.japanese_or_signals()));
+            self.proposing = None;
+            self.asking = Some(Asking {
+                done: Vec::new(),
+                calls: alloc::vec![call],
+                package: String::from(signals::PACKAGE),
+                anticipating: true,
+            });
+            return Ok(true);
+        }
+        let changed = self.propose(renderer);
+        registry().permissions.end_request();
+        changed
+    }
+
+    /// Read the new notifications through `notifications#list`, the
+    /// permission check included, and show what the model proposes.
+    fn propose(&mut self, renderer: &mut Renderer) -> Result<bool, String> {
+        let args = json!({ "since": signals::considered() }).to_string();
+        let read = registry().call(signals::LIST, &args);
+        signals::consider_all();
+        let found = match read {
+            Ok(result) => signals::signals(&result),
+            Err(e) => {
+                crate::println!("gen: anticipation cannot read notifications: {e:?}");
+                return Ok(false);
+            }
+        };
+        if found.is_empty() {
+            return Ok(false);
+        }
+        let message = Message { role: "user", content: anticipate::request(&found) };
+        let reply = self.backend.complete(anticipate::SYSTEM_PROMPT, core::slice::from_ref(&message))?;
+        let proposals = anticipate::parse(&reply, &found);
+        crate::println!("gen: anticipation: {} signal(s), {} proposal(s)", found.len(), proposals.len());
+        if proposals.is_empty() {
+            return Ok(false);
+        }
+        let ja = proposals.iter().any(|p| has_japanese(&p.intent)) || self.japanese();
+        show(renderer, &proposals_surface(&proposals, ja));
+        self.proposing = Some(proposals);
+        Ok(true)
+    }
+
+    /// The user answered gen's question about reading notifications.
+    /// `Some(intent)` if what they did was not an answer: it is then
+    /// handled as usual.
+    fn answer_anticipation(&mut self, asking: Asking, intent: Intent, renderer: &mut Renderer) -> Result<Option<Intent>, String> {
+        let tap = match &intent {
+            Intent::Action(action) => serde_json::from_str::<Value>(action).ok(),
+            Intent::Text(_) => None,
+        };
+        let surface = tap.as_ref().and_then(|v| v.pointer("/action/surfaceId")).and_then(Value::as_str).unwrap_or("");
+        let name = tap.as_ref().and_then(|v| v.pointer("/action/name")).and_then(Value::as_str).unwrap_or("");
+        let Some(answer) = permission::answer(surface, name, asking.package.clone()) else {
+            signals::consider_all();
+            return Ok(Some(intent));
+        };
+        let choice = answer.choice();
+        registry().permissions.record(answer);
+        crate::println!("gen: the user answered {choice:?} for {}", asking.package);
+        if choice == Choice::Deny {
+            signals::consider_all();
+        } else {
+            self.propose(renderer)?;
+        }
+        Ok(None)
+    }
+
+    fn japanese_or_signals(&self) -> bool {
+        // Only to pick the prompt's language: gen looks at the inbox
+        // itself here and hands nothing to anyone.
+        self.japanese() || signals::fresh_texts().iter().any(|t| has_japanese(t))
+    }
+}
+
+enum ProposalTap {
+    Accepted(Proposal),
+    Dismissed,
+    /// Typing, or a tap that is not on the proposals.
+    Other,
+}
+
+const PROPOSAL: &str = "gen_proposal";
+const PROPOSAL_DISMISS: &str = "gen_proposal_dismiss";
+
+/// What a tap or a line typed means while proposals are on screen. Only a
+/// tap on gen's own system surface accepts one: the model cannot draw
+/// there.
+fn proposal_tap(proposals: &[Proposal], intent: &Intent) -> ProposalTap {
+    let Intent::Action(action) = intent else {
+        return ProposalTap::Other;
+    };
+    let Ok(tap) = serde_json::from_str::<Value>(action) else {
+        return ProposalTap::Other;
+    };
+    if tap.pointer("/action/surfaceId").and_then(Value::as_str) != Some(permission::SYSTEM_SURFACE) {
+        return ProposalTap::Other;
+    }
+    match tap.pointer("/action/name").and_then(Value::as_str) {
+        Some(PROPOSAL) => tap
+            .pointer("/action/context/index")
+            .and_then(Value::as_u64)
+            .and_then(|i| proposals.get(i as usize))
+            .map_or(ProposalTap::Dismissed, |p| ProposalTap::Accepted(p.clone())),
+        Some(PROPOSAL_DISMISS) => ProposalTap::Dismissed,
+        _ => ProposalTap::Other,
+    }
+}
+
+fn has_japanese(text: &str) -> bool {
+    text.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+/// gen's proposals: each one a button with the exact text it will send,
+/// and why. Drawn by gen, never the model.
+fn proposals_surface(proposals: &[Proposal], ja: bool) -> String {
+    let t = |ja_text: &'static str, en: &'static str| if ja { ja_text } else { en };
+    let mut children = alloc::vec![json!("title")];
+    let mut components = alloc::vec![];
+    for (i, p) in proposals.iter().enumerate() {
+        children.push(json!(format!("p{i}")));
+        children.push(json!(format!("p{i}_because")));
+        components.push(json!({"id": format!("p{i}"), "component": "Button", "child": format!("p{i}_label"),
+            "variant": if i == 0 { "primary" } else { "default" },
+            "action": {"event": {"name": PROPOSAL, "context": {"index": i}}}}));
+        components.push(json!({"id": format!("p{i}_label"), "component": "Text", "text": p.intent}));
+        components.push(json!({"id": format!("p{i}_because"), "component": "Text", "variant": "caption", "text": p.because}));
+    }
+    children.push(json!("note"));
+    children.push(json!("dismiss"));
+    components.push(json!({"id": "title", "component": "Text", "text": t("# こんなことをしますか?", "# Want to do this?")}));
+    components.push(json!({"id": "note", "component": "Text", "variant": "caption", "text": t(
+        "gen が届いた通知から考えた提案です。タップするまで何も実行しません。",
+        "gen suggests these from your notifications. Nothing runs until you tap one.")}));
+    components.push(json!({"id": "dismiss", "component": "Button", "child": "dismiss_label",
+        "action": {"event": {"name": PROPOSAL_DISMISS, "context": {}}}}));
+    components.push(json!({"id": "dismiss_label", "component": "Text", "text": t("いまはいい", "Not now")}));
+    components.insert(0, json!({"id": "root", "component": "Column", "children": children}));
+    json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": permission::SYSTEM_SURFACE,
+            "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+            "components": components,
+        }
+    })
+    .to_string()
+}
+
 /// Show a contract, with as many examples as fit on the screen.
 fn show_contract(renderer: &mut Renderer, id: &str, draft: &Draft) {
     for density in 0..contract::DENSITIES {
@@ -906,6 +1117,11 @@ fn permission_surface(package: &str, call: &Value, ja: bool) -> String {
     let id = call["id"].as_str().unwrap_or("");
     let what = if id == ASK {
         String::new()
+    } else if package == signals::PACKAGE {
+        String::from(t(
+            "届いた通知をモデルに渡し、あなたがやりたそうなことを提案します。提案はタップするまで何も実行しません。",
+            "gen gives new notifications to the model and suggests what you may want to do. Nothing runs until you tap a suggestion.",
+        ))
     } else {
         let name = id.split_once('#').map_or(id, |(_, n)| n);
         let mut args = call.get("args").cloned().unwrap_or(json!({})).to_string();
@@ -924,7 +1140,9 @@ fn permission_surface(package: &str, call: &Value, ja: bool) -> String {
     };
     let mut components = alloc::vec![
         json!({"id": "root", "component": "Column", "children": ["title", "app", "what", "note", "allow", "once", "deny"]}),
-        json!({"id": "title", "component": "Text", "text": if permission::SENSORS.contains(&package) {
+        json!({"id": "title", "component": "Text", "text": if package == signals::PACKAGE {
+            t("# 通知を読んでよいですか?", "# Let gen read notifications?")
+        } else if permission::SENSORS.contains(&package) {
             t("# カメラの利用を許可しますか?", "# Allow the camera?")
         } else {
             t("# アプリの利用を許可しますか?", "# Allow this app?")

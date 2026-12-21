@@ -19,3 +19,7 @@ board-pixel8 = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[dependencies]
+# For kernel/src/anticipate.rs, which reads the model's JSON as the kernel does.
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

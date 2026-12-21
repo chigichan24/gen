@@ -9,6 +9,7 @@
 extern crate alloc;
 
 mod a2ui;
+mod anticipate;
 mod a2ui_process;
 mod a2ui_schema;
 mod adb_proto;
@@ -63,6 +64,7 @@ mod registry;
 mod rtc;
 mod screen_log;
 mod shell;
+mod signals;
 mod smp;
 #[allow(dead_code)] // the hardware model in it is used only by the proofs
 mod stage2;
@@ -340,6 +342,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     device_functions::register_all(function::registry());
     provider::attach(function::registry());
     camera::init(function::registry());
+    signals::register(function::registry());
     debug_bridge::mark("providers attached (the guest's hello, if any)");
     for f in function::registry().iter() {
         println!(
