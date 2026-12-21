@@ -3,6 +3,7 @@
 
     tools/csis_bringup.py --phy PHY.bin --link 0 [--lanes 4] [--rate 1440]
     tools/csis_bringup.py --phy PHY.bin --all [--cphy] [--state-only]   (find the link)
+    tools/csis_bringup.py --link 1 --dma 0x910000000 [--state-only]     (to memory)
                           [--width 4080 --height 3072] [--state-only]
 
 Everything goes through `adb shell peek/poke/pmu-poke` on a phone running
@@ -235,6 +236,93 @@ def link_on(link, lanes, width, height, cphy=False):
          | ((1 << 21) if cphy else 0))
 
 
+# The ISP front end's CSIS core (isp-fe 0x1c300000 + 0x20000): image
+# logical channels (LoCH) that take one link's data type and write it to
+# memory (omamobile zumapro-csis-core.h; zuma's link is the same version).
+CORE = 0x1C32_0000
+LOCH_INT_ISR, LOCH_INT_IMR, LOCH_EN, LOCH_EN_SET, LOCH_EN_CLR = 0x8C, 0x94, 0x9C, 0xA0, 0xA4
+LOCH_ABORT, FRAME_ID_CLR = 0xAC, 0xB0
+IMG = {
+    "ABORT_DONE_ISR": 0x004, "WDMA_CONTEXT_ENABLE": 0x018, "WDMA_CONFIG_ENABLE": 0x01C,
+    "WDMA_CONFIG_MISS": 0x020, "PROC_ISR": 0x024, "PROC_IER": 0x02C, "PROC_IMR": 0x030,
+    "ERR_ISR": 0x038, "ERR_IMR": 0x044, "MSK_SOF": 0x060, "MSK_EOF": 0x064,
+    "MSK_DMA_DONE": 0x06C, "MSK_FRAME_DONE": 0x070, "ISP_RESOL": 0x074,
+    "AUTO_REC0": 0x078, "AUTO_REC1": 0x07C, "BATCH_CTL": 0x088, "CTL": 0x08C,
+    "FRAME_ID": 0x09C, "LOCH_EN_STATUS": 0x0A8, "SQ_ID_LSB": 0x108, "SQ_ID_MSB": 0x10C,
+    "SQ_BASE_LSB": 0x110, "SQ_BASE_MSB": 0x114, "BAYER_ENABLE": 0x140, "BAYER_CROP_EN": 0x144,
+    "BAYER_MEM_FORMAT": 0x150, "BAYER_STRIDE": 0x154, "ADDR_LSB0": 0x1C0, "ADDR_MSB0": 0x1C4,
+    "WDMA_DBG_INFO": 0x2D0, "AXI_RESP_ERR": 0x2D4, "ACTIVITY": 0x2E4, "DONE_FRAME_ID": 0x2F0,
+}
+# Stage-2 MPUs in front of the ISP front end's DMA: clearing protection for
+# every VID lets its writes through (pkvm-s2mpu kvm_s2mpu.h).
+S2MPUS = [0x1C14_0000, 0x1C18_0000, 0x1C1C_0000]
+S2MPU_PROT_EN_SET, S2MPU_PROT_EN_CLR = 0x50, 0x54
+
+
+def img(loch, name):
+    return CORE + 0x400 + 0x400 * loch + IMG[name]
+
+
+def dma_state(loch):
+    names = ["PROC_ISR", "ERR_ISR", "CTL", "ISP_RESOL", "FRAME_ID", "LOCH_EN_STATUS",
+             "WDMA_DBG_INFO", "AXI_RESP_ERR", "ACTIVITY", "DONE_FRAME_ID", "ADDR_LSB0", "ADDR_MSB0"]
+    print(f"core: LOCH_EN {peek(CORE + LOCH_EN):#x} LOCH_INT_ISR {peek(CORE + LOCH_INT_ISR):#x}")
+    print(f"LoCH {loch}: " + " ".join(f"{n} {peek(img(loch, n)):#x}" for n in names))
+
+
+def dma_on(link, loch, addr, sq, width, height):
+    """Route link's channel 0 (RAW10 on VC 0) through LoCH `loch` to memory
+    at `addr`, packed as on the wire (omamobile's zp_core_route and
+    zp_core_wdma_start)."""
+    stride = (width * 10 // 8 + 63) // 64 * 64
+    for base in S2MPUS:
+        print(f"s2mpu {base:#x}: prot {peek(base + S2MPU_PROT_EN_SET):#x}")
+        poke(base + S2MPU_PROT_EN_CLR, 0xFF)
+    w = lambda n, v: poke(img(loch, n), v)
+    w("WDMA_CONFIG_ENABLE", 0)
+    w("WDMA_CONTEXT_ENABLE", 0)
+    if peek(img(loch, "LOCH_EN_STATUS")) & 0x100:
+        poke(CORE + LOCH_EN_SET, 1 << loch)
+    poke(CORE + LOCH_ABORT, 1 << loch)
+    time.sleep(0.02)
+    poke(CORE + LOCH_EN_CLR, 1 << loch)
+    w("ABORT_DONE_ISR", peek(img(loch, "ABORT_DONE_ISR")))
+    w("PROC_ISR", peek(img(loch, "PROC_ISR")))
+    w("ERR_ISR", peek(img(loch, "ERR_ISR")))
+    poke(CORE + LOCH_INT_ISR, 1 << loch)
+    poke(CORE + FRAME_ID_CLR, 1 << loch)
+    w("AUTO_REC0", 0)
+    w("AUTO_REC1", 0)
+    for n in ("MSK_SOF", "MSK_EOF", "MSK_DMA_DONE", "MSK_FRAME_DONE"):
+        w(n, 1)
+    w("CTL", (link << 24) | (0 << 12) | (2 << 8))  # link, its channel 0, RAW10
+    w("BATCH_CTL", 0)
+    w("ISP_RESOL", (height << 16) | width)
+    w("PROC_IER", 0x1 | 0x2 | 0x8 | 0x10)
+    w("BAYER_MEM_FORMAT", 4)  # RAW10 packed, as on the bus
+    w("BAYER_STRIDE", stride)
+    w("BAYER_CROP_EN", 0)
+    w("BAYER_ENABLE", 1)
+    w("SQ_ID_LSB", 0)
+    w("SQ_ID_MSB", 0)
+    w("SQ_BASE_LSB", sq & 0xFFFF_FFFF)
+    w("SQ_BASE_MSB", sq >> 32)
+    w("ADDR_LSB0", addr & 0xFFFF_FFE0)
+    w("ADDR_MSB0", (addr >> 32) & 0xF)
+    w("PROC_ISR", peek(img(loch, "PROC_ISR")))
+    w("ERR_ISR", peek(img(loch, "ERR_ISR")))
+    w("WDMA_CONFIG_MISS", 1)
+    w("PROC_IMR", 0x1 | 0x2 | 0x10 | 0x20)
+    w("ERR_IMR", 0x3FFF)
+    poke(CORE + LOCH_INT_ISR, 1 << loch)
+    poke(CORE + LOCH_INT_IMR, peek(CORE + LOCH_INT_IMR) | 1 << loch)
+    w("WDMA_CONFIG_ENABLE", 1)
+    w("WDMA_CONTEXT_ENABLE", 1)
+    poke(CORE + LOCH_EN_SET, 1 << loch)
+    print(f"LoCH {loch} <- link {link}, {width}x{height} RAW10, stride {stride}, to {addr:#x} (status queue {sq:#x})")
+    dma_state(loch)
+
+
 def main():
     global ADB
     ap = argparse.ArgumentParser()
@@ -247,6 +335,9 @@ def main():
     ap.add_argument("--width", type=int, default=4080)
     ap.add_argument("--height", type=int, default=3072)
     ap.add_argument("--state-only", action="store_true")
+    ap.add_argument("--dma", type=lambda v: int(v, 0), help="write --link's frames to this physical address (links must be on)")
+    ap.add_argument("--sq", type=lambda v: int(v, 0), default=0x90F000000, help="status queue address for --dma")
+    ap.add_argument("--loch", type=int, default=0)
     ap.add_argument("--serial")
     args = ap.parse_args()
     if args.serial:
@@ -255,6 +346,12 @@ def main():
         sys.exit("--link is 0..11")
     if peek(PD_ISPFE_STATUS) & 1 == 0:
         sys.exit("the ISP-FE power domain is off")
+    if args.dma is not None:
+        if args.state_only:
+            dma_state(args.loch)
+        else:
+            dma_on(args.link, args.loch, args.dma, args.sq, args.width, args.height)
+        return
     if args.all:
         if args.state_only:
             for n in range(12):
