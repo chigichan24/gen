@@ -595,6 +595,10 @@ fn props() -> Vec<(String, String)> {
     // SAFETY: reading this core's identity registers has no side effects.
     unsafe { core::arch::asm!("mrs {}, mpidr_el1", "mrs {}, midr_el1", out(reg) mpidr, out(reg) midr) };
     add("gen.core", format!("mpidr={:#x} midr={:#x}", mpidr & 0xff_00ff_ffff, midr));
+    add(
+        "gen.workers",
+        (0..crate::smp::MAX_WORKERS).filter_map(crate::smp::worker_core).map(|c| format!("{c:#x}")).collect::<Vec<_>>().join(","),
+    );
     if let Some(s) = screen() {
         add("gen.screen.size", format!("{}x{}", s.width(), s.height()));
     }

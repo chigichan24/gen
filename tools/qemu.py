@@ -153,6 +153,8 @@ def main():
                     help="pass a guest bundle as the initial RAM disk, as a phone's bootloader does (implies --el2)")
     ap.add_argument("--args", metavar="WORDS",
                     help="gen's boot arguments (/chosen bootargs), e.g. 'gen.guest_disk=super'; boots as an Image")
+    ap.add_argument("--smp", type=int, default=1, metavar="N",
+                    help="cores (more than one boots gen as an Image, for the device tree's /cpus)")
     ap.add_argument("--guest-gib", type=int, default=0, metavar="N",
                     help="give the guest N GiB more RAM (1-4; QEMU gets 1 GiB + N GiB)")
     ap.add_argument("--guest-disk", metavar="FILE",
@@ -174,7 +176,7 @@ def main():
         memory = f"{1 + args.guest_gib}G"
     else:
         memory = "384M" if args.el2 else "128M"
-    if args.guest_gib or args.guest_initrd or args.args:
+    if args.guest_gib or args.guest_initrd or args.args or args.smp > 1:
         # gen learns how much RAM there is, and where the initrd is, from
         # the device tree, which QEMU passes to an Image, not to an ELF.
         with open(args.kernel, "rb") as f:
@@ -203,7 +205,7 @@ def main():
         "qemu-system-aarch64",
         "-machine", f"virt,gic-version={args.gic}" + (",virtualization=on" if args.el2 else ""),
         # At EL2 gen also keeps guest RAM past its own (docs/hypervisor.md).
-        "-cpu", "cortex-a72", "-m", memory, "-semihosting", "-display", "none",
+        "-cpu", "cortex-a72", "-m", memory, "-smp", str(args.smp), "-semihosting", "-display", "none",
         "-serial", "stdio" if args.interactive else "pipe:" + os.path.join(tmp, "serial"),
         "-monitor", "none",
         "-global", "virtio-mmio.force-legacy=false",

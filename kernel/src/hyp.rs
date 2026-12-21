@@ -157,9 +157,6 @@ const HVC_FLUSH: u64 = 2;
 /// does not answer gen's own SMCs from EL1).
 const HVC_SMC: u64 = 3;
 
-#[unsafe(no_mangle)]
-static mut hyp_host_ctx: Context = Context::zeroed();
-
 unsafe extern "C" {
     /// Set to 1 by `hyp_boot` (in .data, so clearing .bss keeps it).
     static hyp_present: u8;
@@ -196,16 +193,10 @@ pub fn available() -> bool {
     unsafe { (&raw const hyp_present).read_volatile() != 0 }
 }
 
-/// Prepare the context EL2 restores gen from. Call once before `run`.
-pub fn init() {
-    // SAFETY: only the boot core runs, before any guest.
-    unsafe {
-        let host = &mut *(&raw mut hyp_host_ctx);
-        host.hcr = HOST_HCR;
-        host.vttbr = 0;
-        host.cnthctl = HOST_CNTHCTL;
-    }
-}
+/// Nothing to prepare any more: EL2 keeps gen's context on its own stack
+/// while a guest runs (one per core), and fills in gen's EL2
+/// configuration itself.
+pub fn init() {}
 
 /// Run `guest` until it traps. gen's own state, including the stack this
 /// is called on, is saved and restored by EL2 around the guest.
@@ -600,14 +591,21 @@ hyp_self_sync:
     orr     x0, x0, x10
     eret
 
+// gen's context goes on this core's EL2 stack while the guest runs, so
+// each core that runs guests has its own (and finds it again in
+// guest_exit: nothing else uses the stack meanwhile).
 host_run:                           // gen's x1 = the guest's context
     ldp     x0, x1, [sp], #16
-    stp     x2, x3, [sp, #-16]!
-    ldr     x2, =hyp_host_ctx
-    stp     x0, x1, [x2]
-    ldp     x0, x1, [sp], #16
-    stp     x0, x1, [x2, #(2 * 8)]
+    sub     sp, sp, #{ctx_size}
+    stp     x0, x1, [sp]
+    stp     x2, x3, [sp, #(2 * 8)]
+    mov     x2, sp
     SAVE_X4_X30 x2
+    ldr     x3, ={host_hcr}         // what EL2 restores gen with
+    str     x3, [x2, #CTX_HCR]
+    str     xzr, [x2, #(CTX_HCR + 8)]
+    mov     x3, #{host_cnthctl}
+    str     x3, [x2, #(CTX_HCR + 16)]
     mov     x0, x2
     SAVE_EL1
     ldr     x0, [x0, #8]
@@ -631,7 +629,8 @@ guest_exit:                         // x0 = the guest's context
     SAVE_EL1
     SAVE_ICH
     msr     tpidr_el2, xzr
-    ldr     x0, =hyp_host_ctx
+    mov     x0, sp                  // gen's context (host_run)
+    add     sp, sp, #{ctx_size}
     LOAD_EL1
     str     x9, [x0]                // gen's hvc returns the reason in x0
     LOAD_X_AND_ERET
@@ -641,12 +640,12 @@ hyp_panic:                          // a bug in gen or here: stop this core
     wfe
     b       hyp_panic
 
-// Called once from _start at EL2, before the stack or .bss exist. Leaves
-// EL2 ready for `hyp_vectors` and returns; _start then drops to EL1.
+// Called on each core from _start (or smp.rs's _secondary) at EL2, before
+// the stack or .bss exist. Leaves EL2 ready for `hyp_vectors` and returns;
+// the caller then drops to EL1.
 .global hyp_boot
-hyp_boot:
-    ldr     x1, =__hyp_stack_top
-    mov     sp, x1
+hyp_boot:                           // x3 = top of this core's EL2 stack
+    mov     sp, x3
     ldr     x1, =hyp_vectors
     msr     vbar_el2, x1
     // EL2's own translation: identity, from the board (isolation::hyp_l1_table).
@@ -730,7 +729,14 @@ hyp_marker:                         // framebuffer, kick register, kick value
     hvc_run = const HVC_RUN,
     hvc_flush = const HVC_FLUSH,
     hvc_smc = const HVC_SMC,
+    ctx_size = const CTX_SIZE,
+    host_hcr = const HOST_HCR,
+    host_cnthctl = const HOST_CNTHCTL,
 );
+
+/// A Context's size on the EL2 stack, rounded up to keep SP 16-aligned.
+const CTX_SIZE: usize = (core::mem::size_of::<Context>() + 15) & !15;
+const _: () = assert!(CTX_SIZE < 4096); // one SUB/ADD immediate
 
 /// `hyp_boot`'s level 1 table, built from the board's memory layout.
 #[repr(C, align(4096))]

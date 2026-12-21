@@ -60,6 +60,7 @@ mod provider;
 mod rtc;
 mod screen_log;
 mod shell;
+mod smp;
 #[allow(dead_code)] // the hardware model in it is used only by the proofs
 mod stage2;
 mod store;
@@ -159,6 +160,7 @@ relocate:
 2:  mrs     x1, CurrentEL           // started at EL2: set up the hypervisor
     cmp     x1, #(2 << 2)           // (hyp.rs), then continue at EL1
     b.ne    5f
+    ldr     x3, =__hyp_stack_top
     bl      hyp_boot
     adr     x1, 5f
     msr     elr_el2, x1
@@ -313,6 +315,10 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
         }
         vm::self_test();
     debug_bridge::smc_probe("the guest self test");
+        // The other cores, as workers (smp.rs).
+        if smp::start_workers() > 0 {
+            smp::self_test();
+        }
         gic::enable(vm::TIMER_IRQ);
         // `gen.guest=off`: everything but the guest (for bisecting).
         if guest::args().get("guest") != Some("off") {
@@ -493,6 +499,7 @@ fn check_memory(device_tree: usize) -> (u64, Option<fdt_read::Range>, fdt_read::
         }
         gibs += 1;
     }
+    smp::set_cpus(memory.cpus);
     (gibs, memory.initrd, memory.args, memory.fast_cpu)
 }
 

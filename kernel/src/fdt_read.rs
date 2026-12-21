@@ -88,6 +88,33 @@ pub struct Memory {
     /// the core with the largest `capacity-dmips-mhz`: the fastest core of
     /// a phone's big.LITTLE cluster (the Pixel 8's X4, cpu@800).
     pub fast_cpu: Option<u64>,
+    /// Every core in `/cpus`: its MPIDR and capacity-dmips-mhz (0 if the
+    /// tree gives none).
+    pub cpus: CpuList,
+}
+
+/// Up to 16 cores, kept without allocating.
+#[derive(Clone, Copy)]
+pub struct CpuList {
+    list: [(u64, u32); 16],
+    len: usize,
+}
+
+impl CpuList {
+    pub const fn new() -> CpuList {
+        CpuList { list: [(0, 0); 16], len: 0 }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.list[..self.len].iter().copied()
+    }
+
+    fn push(&mut self, cpu: (u64, u32)) {
+        if self.len < self.list.len() {
+            self.list[self.len] = cpu;
+            self.len += 1;
+        }
+    }
 }
 
 /// Space-separated `gen.*` words, kept without allocating (gen reads the
@@ -172,7 +199,7 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
     let strings = be32(blob, 12).ok_or(BAD)? as usize;
     let rsvmap = be32(blob, 16).ok_or(BAD)? as usize;
 
-    let mut out = Memory { ram: Ranges::new(), reserved: Ranges::new(), initrd: None, args: Args::new(), fast_cpu: None };
+    let mut out = Memory { ram: Ranges::new(), reserved: Ranges::new(), initrd: None, args: Args::new(), fast_cpu: None, cpus: CpuList::new() };
     let (mut initrd_start, mut initrd_end) = (None, None);
     let mut at = rsvmap;
     loop {
@@ -245,6 +272,7 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
                         out.fast_cpu = cpu_reg;
                     }
                     if let Some(reg) = cpu_reg {
+                        out.cpus.push((reg, cpu_cap));
                         if cpu_cap > biggest.map_or(0, |(cap, _)| cap) {
                             biggest = Some((cpu_cap, reg));
                         }
