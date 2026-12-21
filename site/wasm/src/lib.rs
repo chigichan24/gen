@@ -48,6 +48,8 @@ mod gfx;
 mod isolation;
 #[path = "../../../kernel/src/permission.rs"]
 mod permission;
+#[path = "../../../kernel/src/photo.rs"]
+mod photo;
 #[path = "../../../kernel/src/store.rs"]
 mod store;
 

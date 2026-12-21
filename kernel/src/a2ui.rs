@@ -2,7 +2,9 @@
 //!
 //! Supported agent-to-renderer messages: `createSurface`, `updateComponents`,
 //! `updateDataModel`, `deleteSurface`. Supported Basic Catalog components:
-//! Column, Row, Card, Text, Button, Divider, TextField, CheckBox, Icon.
+//! Column, Row, Card, Text, Button, Divider, TextField, CheckBox, Icon,
+//! Image (only `gen-photo:` URLs, gen's own photos: see `photo.rs`; gen
+//! fetches nothing from the network).
 //! Anything else draws as a labelled placeholder, as the spec asks for
 //! progressive rendering. Taps on a Button with an `event` action produce an
 //! A2UI `action` message for the agent.
@@ -387,6 +389,31 @@ impl Layout<'_, '_> {
                     self.text(x + 24, y + i as u32 * line_h, line, BODY, ink, x + w);
                 }
                 (lines.len() as u32 * line_h).saturating_sub(line_h - BODY).max(16)
+            }
+            "Image" => {
+                let url = self.surface.text(&c["url"]);
+                // `variant` hints at the size; a photo is never taller
+                // than it is wide on screen, nor taller than this.
+                let max_h = match c["variant"].as_str() {
+                    Some("icon") => 24,
+                    Some("avatar") => 48,
+                    Some("smallFeature") => 120,
+                    Some("largeFeature" | "header") => 480,
+                    _ => 240,
+                };
+                let Some(photo) = crate::photo::album().get(&url) else {
+                    let label = self.surface.text(&c["description"]);
+                    let label = if label.is_empty() { url } else { label };
+                    self.outline(x, y, w, 28, BORDER);
+                    self.text(x + 6, y + 8, &format!("[{label}]"), CAPTION, QUIET, x + w);
+                    return 28;
+                };
+                let (pw, ph) = crate::photo::fit(photo.width, photo.height, w, max_h.min(w));
+                if !self.dry {
+                    let (width, height) = (self.canvas.width, self.canvas.height);
+                    crate::photo::blit(self.canvas.pixels, width, height, x + (w - pw) / 2, y, pw, ph, photo);
+                }
+                ph
             }
             "Icon" => {
                 let name = self.surface.text(&c["name"]);

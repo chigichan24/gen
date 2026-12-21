@@ -12,6 +12,9 @@ extern crate alloc;
 #[path = "../../kernel/src/permission.rs"]
 pub mod permission;
 
+#[path = "../../kernel/src/photo.rs"]
+pub mod photo;
+
 #[path = "../../kernel/src/goodix_proto.rs"]
 pub mod goodix_proto;
 
