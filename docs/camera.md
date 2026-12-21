@@ -95,6 +95,36 @@ not `rgb888`, not valid base64, or whose data is not exactly
 | Denied before the user's yes, capture within the asked size, bad arguments, revocation (model and Cell), no link means no Functions | Conformance suite `camera` (`conformance/cases/camera.yaml`) against `tools/camera_stub.py` |
 | A frame source speaks `gen-camera/1` correctly | gen-camera's `tools/camera_check.py` |
 
+## Pixel 8: the phone's own cameras
+
+The plan (chosen 2026-12-21): take the sensors' RAW frames directly and
+develop them (demosaic, white balance) on the CPU in gen, the way blob-free
+Linux phones and libcamera's software ISP do. Google's camera HAL and ISP
+firmware stay out; the kernel side (LWIS) is GPL and public, and how each
+part is wired comes from the phone's device tree (dtbo SHIBA MP,
+`fragment@lwiscamera`).
+
+| Camera | LWIS name | I2C bus, address | Register / value width | Power-up order (delays) |
+| --- | --- | --- | --- | --- |
+| Main (wide) | sensor-boitata | hsi2c_1 (0x10880000), 0x3d | 16 / 16 | SLG ldo1, S2MPG15 GPIO2 enable, SLG ldo8, S2MPG15 LDO12S, SLG ldo4, reset gpp2-2, MCLK gpp9-0 (CIS_CLK3) |
+| Front | sensor-dokkaebi | hsi2c_2 (0x10890000), 0x10 | 16 / 16 | SLG ldo1, ldo8, LDO12S, SLG ldo3, ldo7, MCLK gpp5-0 (CIS_CLK1), reset gpp4-2 |
+| Ultra wide | sensor-sandworm | hsi2c_3 (0x108A0000), 0x1a | 16 / 8 | SLG ldo1, ldo8, LDO12S, SLG ldo6, ldo4, ldo2, MCLK gpp3-0 (CIS_CLK0), reset gpp6-3 |
+
+The camera power chip is a Dialog SLG51002 at 0x75 on hsi2c_14
+(0x10980000); its buck, bypass and chip-select lines are S2MPG15 (sub
+PMIC) GPIOs 3, 1 and 0. The sensor clocks are CMU_TOP's CIS_CLK0/1/3
+(mux 0x26041010.., divider 0x26041810.., gate 0x26042038..).
+
+Steps, each checked on the phone over adb (`adb shell i2c ...`,
+`kernel/src/zuma_i2c.rs`):
+
+1. I2C works: read the USB-C controller (always powered) on hsi2c_11.
+2. Power the SLG51002 and read it back.
+3. Power one sensor, start its clock, release reset, read its chip id.
+4. Stream: the MIPI CSI-2 receiver (CSIS) writes RAW frames to memory.
+5. Develop RAW to RGB in gen and hand it to `camera#capture` as a frame
+   source inside gen.
+
 ## Next
 
 - A sensor driver on the Pixel 8. The camera there (Tensor G3's ISP and
