@@ -516,6 +516,10 @@ fn guest_command(args: &[&str]) -> String {
                 ms(d.write_ticks),
                 d.flushes
             ) + &ufs_line(ms)
+                + &crate::vm::remote_stats()
+                    .iter()
+                    .map(|(v, g, w, e)| format!("\nvCPU {v}: in guest {} ms, waiting {} ms, exits to gen {e}", ms(*g), ms(*w)))
+                    .collect::<String>()
         }
         ["console"] | ["console", _] => {
             let n = args.get(1).and_then(|a| a.parse::<usize>().ok()).unwrap_or(40);

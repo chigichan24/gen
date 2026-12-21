@@ -257,6 +257,14 @@ pub fn boot(bundle: &Bundle) -> Result<Vm, String> {
     }
     // Copy the kernel, then the initrd, out of the bundle. Every range is
     // inside guest RAM and none overlaps the bundle (checked above).
+    // vCPUs: one on gen's core, and with GICv3 one more per worker core
+    // (smp.rs) up to `gen.vcpus=N` (default 1).
+    let want = args().get("vcpus").and_then(|n| n.parse().ok()).unwrap_or(1usize);
+    let vcpus = if v3 { want.min(1 + crate::smp::up()) } else { 1 };
+    vgic::set_vcpus(vcpus);
+    if vcpus > 1 {
+        crate::println!("gen: the guest gets {vcpus} vCPUs");
+    }
     let mut vm = Vm::new(entry, DTB_IPA);
     // Two log consoles: hvc1, unused, and hvc2, where an Android guest
     // writes its log (logcat, as on Cuttlefish); gen prints its warnings
@@ -399,12 +407,15 @@ pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>, gic3: bool) -> Vec
     dt.begin("cpus");
     dt.u32("#address-cells", 1);
     dt.u32("#size-cells", 0);
-    dt.begin("cpu@0");
-    dt.str("device_type", "cpu");
-    dt.str("compatible", "arm,armv8");
-    dt.u32("reg", 0);
-    dt.str("enable-method", "psci");
-    dt.end();
+    let vcpus = if gic3 { vgic::vcpus() } else { 1 };
+    for v in 0..vcpus {
+        dt.begin(&format!("cpu@{v}"));
+        dt.str("device_type", "cpu");
+        dt.str("compatible", "arm,armv8");
+        dt.u32("reg", v as u32);
+        dt.str("enable-method", "psci");
+        dt.end();
+    }
     dt.end();
 
     dt.begin("psci");
@@ -415,7 +426,7 @@ pub fn device_tree(cmdline: &str, initrd: Option<(u64, u64)>, gic3: bool) -> Vec
     dt.begin("intc@8000000");
     if gic3 {
         dt.str("compatible", "arm,gic-v3");
-        dt.u64s("reg", &[vgic::GICD_IPA, vgic::GICD_SIZE, vgic::GICR_IPA, vgic::GICR_SIZE]);
+        dt.u64s("reg", &[vgic::GICD_IPA, vgic::GICD_SIZE, vgic::GICR_IPA, vgic::gicr_size(vcpus)]);
     } else {
         dt.str("compatible", "arm,cortex-a15-gic");
         dt.u64s("reg", &[vgic::GICD_IPA, vgic::GICD_SIZE, stage2::GICC_IPA, stage2::GICV_SIZE]);

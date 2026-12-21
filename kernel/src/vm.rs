@@ -16,12 +16,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use crate::hyp::{self, sys, Context, Exit};
 use crate::stage2::{self, GUEST_IPA_BASE};
 use crate::vconsole::{Pipe, VirtioConsole};
 use crate::vpci::Pci;
-use crate::vgic::{self, Distributor};
+use crate::vgic::{self, Distributor, MAX_VCPUS};
 
 /// The guest's view of its devices, as on QEMU `virt`.
 pub const UART_IPA: u64 = 0x0900_0000;
@@ -78,6 +79,51 @@ pub struct Vm {
     /// Bytes for the guest to read from its UART (`type_line`).
     uart_in: alloc::collections::VecDeque<u8>,
     pub stats: Stats,
+    /// The other vCPUs' contexts (index = vCPU; 0 is a spare that `serve`
+    /// swaps with `ctx`). Worker cores run them (`vcpu_main`).
+    vcpu_ctx: Vec<Box<Context>>,
+    /// The vCPU whose exit gen is handling: 0, or one a worker forwarded.
+    cur: usize,
+}
+
+/// What gen's core and the worker running vCPU n (1..) share.
+struct Remote {
+    ctx: AtomicPtr<Context>,
+    /// 1: the worker posted an exit for gen to handle; 2: handled.
+    exit: AtomicU64,
+    running: AtomicBool,
+    /// The vCPU turned itself off (PSCI CPU_OFF): its worker stops.
+    park: AtomicBool,
+    in_guest: AtomicU64,
+    waiting: AtomicU64,
+    exits: AtomicU64,
+}
+
+#[allow(clippy::declare_interior_mutable_const)]
+const REMOTE_RESET: Remote = Remote {
+    ctx: AtomicPtr::new(core::ptr::null_mut()),
+    exit: AtomicU64::new(0),
+    running: AtomicBool::new(false),
+    park: AtomicBool::new(false),
+    in_guest: AtomicU64::new(0),
+    waiting: AtomicU64::new(0),
+    exits: AtomicU64::new(0),
+};
+static REMOTE: [Remote; MAX_VCPUS] = [REMOTE_RESET; MAX_VCPUS];
+/// The guest stopped for good: workers stop running its vCPUs.
+static VM_STOPPED: AtomicBool = AtomicBool::new(false);
+/// gen's core, which workers kick when they post an exit.
+static GEN_CORE: AtomicU64 = AtomicU64::new(0);
+
+/// Time the other vCPUs spent: (in guest, waiting, exits handled by gen),
+/// in counter ticks, for `guest stats`.
+pub fn remote_stats() -> Vec<(usize, u64, u64, u64)> {
+    (1..vgic::vcpus())
+        .map(|v| {
+            let r = &REMOTE[v];
+            (v, r.in_guest.load(Ordering::Relaxed), r.waiting.load(Ordering::Relaxed), r.exits.load(Ordering::Relaxed))
+        })
+        .collect()
 }
 
 /// Where a guest's time goes, in counter ticks (`cntpct`), for the debug
@@ -123,6 +169,13 @@ impl Vm {
         let mut pci = Pci::default();
         pci.add(Box::new(VirtioConsole { pipe: link.clone() }));
         let gic = if v2 || v3 { Some(Distributor::new(v3, &mut ctx)) } else { None };
+        VM_STOPPED.store(false, Ordering::Relaxed);
+        GEN_CORE.store(crate::smp::mpidr(), Ordering::Relaxed);
+        for r in &REMOTE {
+            r.running.store(false, Ordering::Relaxed);
+            r.park.store(false, Ordering::Relaxed);
+            r.exit.store(0, Ordering::Relaxed);
+        }
         Vm {
             ctx,
             _tables: tables,
@@ -138,6 +191,8 @@ impl Vm {
             echo: None,
             uart_in: alloc::collections::VecDeque::new(),
             stats: Stats { in_guest: 0, in_gen: 0, waiting: 0, exits: [0; 64], irq_exits: 0 },
+            vcpu_ctx: (0..MAX_VCPUS).map(|_| Box::new(Context::zeroed())).collect(),
+            cur: 0,
         }
     }
 
@@ -199,6 +254,12 @@ impl Vm {
             if self.yield_on_line && self.link.borrow().from_guest.contains(&b'\n') {
                 return Stop::Line;
             }
+            if let Some(stop) = self.serve() {
+                self.flush_line();
+                self.stopped = Some(stop.clone());
+                VM_STOPPED.store(true, Ordering::Release);
+                return stop;
+            }
             self.raise_interrupts();
             self.print_logs();
             let entered = counter();
@@ -223,6 +284,7 @@ impl Vm {
                 if !matches!(stop, Stop::OutOfTime | Stop::Line) {
                     self.flush_line();
                     self.stopped = Some(stop.clone());
+                    VM_STOPPED.store(true, Ordering::Release);
                 }
                 return stop;
             }
@@ -250,6 +312,9 @@ impl Vm {
                 ctx.sys[sys::CNTV_CTL] |= 0b10;
             }
         }
+        if gic.is_v3() {
+            vgic::raise_sgis(ctx, 0);
+        }
         if uart {
             gic.raise(ctx, UART_IRQ);
         }
@@ -262,7 +327,7 @@ impl Vm {
     /// happen, which is an interrupt of gen's or its own timer expiring.
     fn wait(&mut self) {
         self.raise_interrupts();
-        if self.gic.as_ref().is_some_and(|g| g.any_pending(&self.ctx)) {
+        if self.gic.as_ref().is_some_and(|g| g.any_pending(&self.ctx)) || vgic::sgis_waiting(0) || remote_posted() {
             return;
         }
         let ctl = self.ctx.sys[sys::CNTV_CTL];
@@ -330,10 +395,9 @@ impl Vm {
                 if let (Some(value), false) = (id_register(esr), write) {
                     self.set_reg(rt, value);
                 } else if esr & 0x3f_fc1e == ICC_SGI1R_EL1 && write {
-                    let id = ((self.reg(rt) >> 24) & 0xf) as u32;
-                    if let Some(gic) = self.gic.as_mut() {
-                        gic.sgi(&mut self.ctx, id);
-                    }
+                    // To any vCPU: pending until each raises it; a vCPU on
+                    // a worker core is kicked out of the guest to do so.
+                    kick(vgic::send_sgi(self.cur, self.reg(rt)), false);
                 } else if !write {
                     self.set_reg(rt, 0);
                 }
@@ -356,7 +420,7 @@ impl Vm {
         let gicd = self.gic.is_some() && (vgic::GICD_IPA..vgic::GICD_IPA + vgic::GICD_SIZE).contains(&ipa);
         let gicr = crate::gic::version() == 3
             && self.gic.is_some()
-            && (vgic::GICR_IPA..vgic::GICR_IPA + vgic::GICR_SIZE).contains(&ipa);
+            && (vgic::GICR_IPA..vgic::GICR_IPA + vgic::gicr_size(vgic::vcpus())).contains(&ipa);
         let pci = self.pci.claims(ipa);
         if !uart && !gicd && !gicr && !pci {
             return Some(Stop::Fault(format!(
@@ -397,23 +461,53 @@ impl Vm {
         None
     }
 
-    /// PSCI 1.0 for one CPU, called with SMC Calling Convention: function
-    /// id in x0, result in x0.
+    /// PSCI 1.0, called with SMC Calling Convention: function id in x0,
+    /// result in x0. vCPU 0 runs on gen's core; CPU_ON starts another on a
+    /// worker core (`start_vcpu`).
     fn psci(&mut self) -> Option<Stop> {
         const NOT_SUPPORTED: u64 = -1i64 as u64;
+        const INVALID_PARAMETERS: u64 = -2i64 as u64;
+        const ALREADY_ON: u64 = -4i64 as u64;
+        const INTERNAL_FAILURE: u64 = -6i64 as u64;
         let function = self.ctx.x[0] as u32;
+        let vcpus = vgic::vcpus();
         let (result, stop) = match function {
             0x8400_0000 => (0x1_0000, None),                // PSCI_VERSION: 1.0
+            0x8400_0002 if self.cur != 0 => {
+                // CPU_OFF on another vCPU: its worker stops running it.
+                REMOTE[self.cur].park.store(true, Ordering::Release);
+                (0, None)
+            }
             0x8400_0002 => (0, Some(Stop::PowerOff)),       // CPU_OFF
+            0x8400_0003 | 0xc400_0003 => {
+                // CPU_ON: target (MPIDR, Aff0 = vCPU), entry, context id.
+                let target = self.ctx.x[1];
+                let v = (target & 0xff) as usize;
+                if target & !0xff != 0 || v == 0 || v >= vcpus {
+                    (INVALID_PARAMETERS, None)
+                } else if REMOTE[v].running.load(Ordering::Acquire) {
+                    (ALREADY_ON, None)
+                } else if self.start_vcpu(v, self.ctx.x[2], self.ctx.x[3]) {
+                    (0, None)
+                } else {
+                    (INTERNAL_FAILURE, None)
+                }
+            }
             0x8400_0006 => (2, None),                       // MIGRATE_INFO_TYPE: no trusted OS
             0x8400_0008 => (0, Some(Stop::PowerOff)),       // SYSTEM_OFF
             0x8400_0009 => (0, Some(Stop::Reset)),          // SYSTEM_RESET
-            0x8400_0004 | 0xc400_0004 => (0, None),         // AFFINITY_INFO: on
+            0x8400_0004 | 0xc400_0004 => {
+                // AFFINITY_INFO: 0 on, 1 off.
+                let v = (self.ctx.x[1] & 0xff) as usize;
+                let on = v == 0 || (v < vcpus && REMOTE[v].running.load(Ordering::Acquire));
+                (if on { 0 } else { 1 }, None)
+            }
             0x8400_000a => {
                 // PSCI_FEATURES
                 let known = matches!(
                     self.ctx.x[1] as u32,
-                    0x8400_0000 | 0x8400_0002 | 0x8400_0006 | 0x8400_0008 | 0x8400_0009 | 0x8400_0004 | 0xc400_0004 | 0x8400_000a
+                    0x8400_0000 | 0x8400_0002 | 0x8400_0003 | 0xc400_0003 | 0x8400_0006 | 0x8400_0008 | 0x8400_0009
+                        | 0x8400_0004 | 0xc400_0004 | 0x8400_000a
                 );
                 (if known { 0 } else { NOT_SUPPORTED }, None)
             }
@@ -421,6 +515,66 @@ impl Vm {
         };
         self.ctx.x[0] = result;
         stop
+    }
+
+    /// Start vCPU `v` at `entry` with `context` in x0, on worker `v - 1`.
+    fn start_vcpu(&mut self, v: usize, entry: u64, context: u64) -> bool {
+        if crate::smp::worker_core(v - 1).is_none() {
+            return false;
+        }
+        let mut ctx = Context::zeroed();
+        ctx.pc = entry;
+        ctx.pstate = 0x3c5; // EL1h, DAIF masked
+        ctx.x[0] = context;
+        ctx.sys[sys::SCTLR] = 0x30d0_0800;
+        ctx.hcr = self.ctx.hcr;
+        ctx.vttbr = self.ctx.vttbr;
+        ctx.cnthctl = self.ctx.cnthctl;
+        ctx.vmpidr = 0x8000_0000 | v as u64;
+        vgic::init_context(&mut ctx);
+        // `cur` is 0 here or the swap in `serve` put another vCPU's box
+        // in its place; either way slot `v` is not running.
+        let slot = if self.cur == v { &mut self.ctx } else { &mut self.vcpu_ctx[v] };
+        **slot = ctx;
+        let r = &REMOTE[v];
+        r.ctx.store(&raw mut **slot, Ordering::Relaxed);
+        r.park.store(false, Ordering::Relaxed);
+        r.exit.store(0, Ordering::Relaxed);
+        r.running.store(true, Ordering::Release);
+        if !crate::smp::post(v - 1, vcpu_main, v as u64) {
+            r.running.store(false, Ordering::Release);
+            return false;
+        }
+        crate::println!("gen: guest vCPU {v} started on core {:#x}", crate::smp::worker_core(v - 1).unwrap_or(0));
+        true
+    }
+
+    /// Handle the exits worker cores posted (`vcpu_main`): each with the
+    /// vCPU's context in `ctx` for the time being. A stop that ends the
+    /// guest is returned.
+    fn serve(&mut self) -> Option<Stop> {
+        for v in 1..vgic::vcpus() {
+            let r = &REMOTE[v];
+            if r.exit.load(Ordering::Acquire) != 1 {
+                continue;
+            }
+            core::mem::swap(&mut self.ctx, &mut self.vcpu_ctx[v]);
+            self.cur = v;
+            let stop = self.on_trap();
+            self.cur = 0;
+            core::mem::swap(&mut self.ctx, &mut self.vcpu_ctx[v]);
+            r.exits.fetch_add(1, Ordering::Relaxed);
+            r.exit.store(2, Ordering::Release);
+            // SAFETY: wakes the worker waiting in WFE.
+            unsafe { asm!("dsb ish", "sev") };
+            if let Some(stop) = stop {
+                return Some(match stop {
+                    Stop::Fault(why) => Stop::Fault(format!("vCPU {v}: {why}")),
+                    other => other,
+                });
+            }
+        }
+        None
     }
 
     /// The UART's raw interrupt status: its transmit FIFO is always empty,
@@ -493,6 +647,126 @@ impl Vm {
         }
         self.console.push(line);
     }
+}
+
+/// Has a worker posted an exit gen has not handled?
+fn remote_posted() -> bool {
+    (1..vgic::vcpus()).any(|v| REMOTE[v].exit.load(Ordering::Acquire) == 1)
+}
+
+/// Kick the vCPUs in `mask` out of the guest (or out of WFI) so they raise
+/// what was just made pending for them. vCPU 0 is on gen's core: kicked
+/// only from a worker (`from_worker`).
+fn kick(mask: u32, from_worker: bool) {
+    for v in 0..vgic::vcpus() {
+        if mask & (1 << v) == 0 {
+            continue;
+        }
+        if v == 0 {
+            if from_worker {
+                crate::gic::send_sgi(crate::gic::KICK, GEN_CORE.load(Ordering::Relaxed));
+            }
+        } else if let Some(core) = crate::smp::worker_core(v - 1) {
+            crate::gic::send_sgi(crate::gic::KICK, core);
+        }
+    }
+}
+
+/// A worker core's life as vCPU `v`: run it, handle what needs no device
+/// (WFI, the timer, SGIs, ID registers) here, and post everything else to
+/// gen's core (`Vm::serve`). Runs on the worker: no heap, no printing.
+extern "C" fn vcpu_main(v: u64) -> u64 {
+    let v = v as usize;
+    let r = &REMOTE[v];
+    crate::gic::init_this_core();
+    crate::gic::enable(TIMER_IRQ);
+    crate::gic::enable(crate::gic::KICK);
+    // SAFETY: `start_vcpu` stored the vCPU's context, which gen's core
+    // touches only while this worker waits for a posted exit.
+    let ctx = unsafe { &mut *r.ctx.load(Ordering::Acquire) };
+    while !r.park.load(Ordering::Acquire) && !VM_STOPPED.load(Ordering::Acquire) {
+        let ctl = ctx.sys[sys::CNTV_CTL];
+        if ctl & 0b11 == 0b01 && ctx.sys[sys::CNTV_CVAL] <= counter() && vgic::raise_private(ctx, v, TIMER_IRQ, true) {
+            ctx.sys[sys::CNTV_CTL] |= 0b10;
+        }
+        vgic::raise_sgis(ctx, v);
+        let entered = counter();
+        let exit = hyp::run(ctx);
+        r.in_guest.fetch_add(counter() - entered, Ordering::Relaxed);
+        drain_interrupts();
+        if !matches!(exit, Exit::Sync) {
+            continue; // an interrupt: the loop raises what it meant
+        }
+        let esr = ctx.esr;
+        let rt = ((esr >> 5) & 0x1f) as usize;
+        match (esr >> 26) & 0x3f {
+            0x01 => {
+                ctx.pc += 4;
+                if esr & 1 == 0 {
+                    let start = counter();
+                    worker_wait(ctx, v);
+                    r.waiting.fetch_add(counter() - start, Ordering::Relaxed);
+                }
+            }
+            0x18 if esr & 1 != 0 && id_register(esr).is_some() => {
+                if rt != 31 {
+                    ctx.x[rt] = id_register(esr).unwrap_or(0);
+                }
+                ctx.pc += 4;
+            }
+            0x18 if esr & 0x3f_fc1e == (3 << 20) | (5 << 17) | (12 << 10) | (11 << 1) && esr & 1 == 0 => {
+                let value = if rt == 31 { 0 } else { ctx.x[rt] };
+                kick(vgic::send_sgi(v, value), true);
+                ctx.pc += 4;
+            }
+            _ => {
+                // gen's core handles it with its devices; wait for it.
+                r.exit.store(1, Ordering::Release);
+                crate::gic::send_sgi(crate::gic::KICK, GEN_CORE.load(Ordering::Relaxed));
+                while r.exit.load(Ordering::Acquire) != 2 {
+                    // SAFETY: sleeps until gen's SEV (or any event).
+                    unsafe { asm!("wfe") };
+                }
+                r.exit.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+    r.running.store(false, Ordering::Release);
+    0
+}
+
+/// Acknowledge and complete whatever interrupts reached this worker core
+/// (its timer, kicks): they only made it leave the guest or WFI.
+fn drain_interrupts() {
+    loop {
+        let id = crate::gic::acknowledge();
+        if id >= crate::gic::SPURIOUS {
+            return;
+        }
+        crate::gic::end_of_interrupt(id);
+    }
+}
+
+/// vCPU `v` executed WFI: sleep on the worker until its timer is due or a
+/// kick comes.
+fn worker_wait(ctx: &mut Context, v: usize) {
+    if vgic::lr3::any_pending(ctx) || vgic::sgis_waiting(v) {
+        return;
+    }
+    let ctl = ctx.sys[sys::CNTV_CTL];
+    let armed = ctl & 0b11 == 0b01 && vgic::wants_private(v, TIMER_IRQ);
+    // SAFETY: this core's own virtual timer, used only here; the
+    // hypervisor saves it with the worker's state around the guest.
+    unsafe {
+        if armed {
+            asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb", in(reg) ctx.sys[sys::CNTV_CVAL], in(reg) 1u64);
+        }
+        if !vgic::sgis_waiting(v) {
+            asm!("wfi");
+        }
+        asm!("msr cntv_ctl_el0, xzr", "isb");
+    }
+    drain_interrupts();
 }
 
 /// gen's physical address for a range of the guest's RAM, or `None` if the

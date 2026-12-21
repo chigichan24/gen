@@ -13,14 +13,216 @@
 //! guest's `Context` and EL2 loads them on entry and saves them on exit
 //! (`hyp.rs`). Virtual interrupts are delivered only while a guest runs.
 
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
 use crate::hyp::{Context, ICH_LRS};
 
 /// The guest's distributor, as on QEMU `virt`.
 pub const GICD_IPA: u64 = 0x0800_0000;
 pub const GICD_SIZE: u64 = 0x1_0000;
-/// GICv3: the guest's one redistributor (RD_base and SGI_base frames).
+/// GICv3: the guest's redistributors, one per vCPU (RD_base and SGI_base
+/// frames, `GICR_STRIDE` apart).
 pub const GICR_IPA: u64 = 0x080a_0000;
-pub const GICR_SIZE: u64 = 0x2_0000;
+pub const GICR_STRIDE: u64 = 0x2_0000;
+/// How many vCPUs a guest can have: gen's core and one per worker.
+pub const MAX_VCPUS: usize = 1 + crate::smp::MAX_WORKERS;
+/// The redistributor region of a guest with `vcpus` vCPUs.
+pub fn gicr_size(vcpus: usize) -> u64 {
+    GICR_STRIDE * vcpus as u64
+}
+
+/// GICv3: each vCPU's private interrupts (SGIs and PPIs), configured in
+/// its redistributor. Shared with the worker cores that run vCPUs (vm.rs),
+/// which read what their vCPU enabled, so these are atomics.
+struct Private {
+    enabled: AtomicU32,
+    group: AtomicU32,
+    /// Four priorities per word, as in GICR_IPRIORITYR.
+    priority: [AtomicU32; 8],
+    config: [AtomicU32; 2],
+    asleep: AtomicBool,
+}
+
+#[allow(clippy::declare_interior_mutable_const)]
+const PRIVATE_RESET: Private = Private {
+    enabled: AtomicU32::new(0),
+    group: AtomicU32::new(0),
+    priority: [const { AtomicU32::new(0) }; 8],
+    config: [const { AtomicU32::new(0) }; 2],
+    asleep: AtomicBool::new(true),
+};
+static PRIVATE: [Private; MAX_VCPUS] = [PRIVATE_RESET; MAX_VCPUS];
+/// GICv3 GICD_CTLR.EnableGrp1, which every vCPU's delivery depends on.
+static GROUP1: AtomicBool = AtomicBool::new(false);
+/// How many vCPUs the guest has (`set_vcpus`).
+static VCPUS: AtomicUsize = AtomicUsize::new(1);
+
+pub fn set_vcpus(n: usize) {
+    VCPUS.store(n.clamp(1, MAX_VCPUS), Ordering::Relaxed);
+}
+
+pub fn vcpus() -> usize {
+    VCPUS.load(Ordering::Relaxed)
+}
+
+/// GICv3: does `vcpu` want its private interrupt `id` (below 32)?
+pub fn wants_private(vcpu: usize, id: u32) -> bool {
+    let p = &PRIVATE[vcpu];
+    id < 32 && GROUP1.load(Ordering::Relaxed) && p.enabled.load(Ordering::Relaxed) & (1 << id) != 0
+}
+
+fn private_priority(vcpu: usize, id: u32) -> u8 {
+    (PRIVATE[vcpu].priority[id as usize / 4].load(Ordering::Relaxed) >> (8 * (id % 4))) as u8
+}
+
+/// GICv3 list registers of a context, for any vCPU (also on a worker core).
+pub mod lr3 {
+    use super::*;
+
+    fn state(ctx: &Context, i: usize) -> (u32, u64) {
+        let v = ctx.ich_lr[i];
+        (v as u32, v >> 62)
+    }
+
+    pub fn in_flight(ctx: &Context, id: u32) -> bool {
+        (0..ICH_LRS).any(|i| {
+            let (lid, st) = state(ctx, i);
+            st != 0 && lid == id
+        })
+    }
+
+    pub fn any_pending(ctx: &Context) -> bool {
+        (0..ICH_LRS).any(|i| state(ctx, i).1 == 1)
+    }
+
+    /// Make `id` pending in a free list register, unless it is in flight.
+    pub fn raise(ctx: &mut Context, id: u32, priority: u8) -> bool {
+        if in_flight(ctx, id) {
+            return true;
+        }
+        let Some(slot) = (0..ICH_LRS).find(|&i| state(ctx, i).1 == 0) else {
+            return false;
+        };
+        ctx.ich_lr[slot] = (0b01 << 62) | (1 << 60) | ((priority as u64) << 48) | id as u64;
+        true
+    }
+
+    /// As `Distributor::raise_event`.
+    pub fn raise_event(ctx: &mut Context, id: u32, priority: u8) -> bool {
+        if let Some(i) = (0..ICH_LRS).find(|&i| {
+            let (lid, st) = state(ctx, i);
+            st != 0 && lid == id
+        }) {
+            if state(ctx, i).1 == 2 {
+                ctx.ich_lr[i] |= 0b01 << 62;
+            }
+            return true;
+        }
+        raise(ctx, id, priority)
+    }
+}
+
+/// GICv3: raise private interrupt `id` in `vcpu`'s context, if it wants it.
+pub fn raise_private(ctx: &mut Context, vcpu: usize, id: u32, event: bool) -> bool {
+    if !wants_private(vcpu, id) {
+        return false;
+    }
+    let pr = private_priority(vcpu, id);
+    if event { lr3::raise_event(ctx, id, pr) } else { lr3::raise(ctx, id, pr) }
+}
+
+/// SGIs sent to each vCPU and not yet raised in it.
+static SGI_PENDING: [AtomicU32; MAX_VCPUS] = [const { AtomicU32::new(0) }; MAX_VCPUS];
+
+/// GICv3: ICC_SGI1R_EL1 as `from` wrote it: mark the SGI pending for its
+/// targets. Returns the vCPUs it went to, as a bit mask (to kick).
+pub fn send_sgi(from: usize, value: u64) -> u32 {
+    let id = ((value >> 24) & 0xf) as u32;
+    let all_but_self = value & (1 << 40) != 0;
+    let aff1 = (value >> 16) & 0xff;
+    let n = vcpus();
+    let mut mask = 0u32;
+    for v in 0..n {
+        let hit = if all_but_self { v != from } else { aff1 == 0 && value & (1 << v) != 0 };
+        if hit {
+            SGI_PENDING[v].fetch_or(1 << id, Ordering::AcqRel);
+            mask |= 1 << v;
+        }
+    }
+    mask
+}
+
+/// Raise in `vcpu`'s context the SGIs sent to it.
+pub fn raise_sgis(ctx: &mut Context, vcpu: usize) {
+    let pending = SGI_PENDING[vcpu].swap(0, Ordering::AcqRel);
+    let mut left = 0;
+    for id in 0..16 {
+        if pending & (1 << id) != 0 && wants_private(vcpu, id) && !raise_private(ctx, vcpu, id, false) {
+            left |= 1 << id; // no free list register: next time
+        }
+    }
+    if left != 0 {
+        SGI_PENDING[vcpu].fetch_or(left, Ordering::AcqRel);
+    }
+}
+
+/// Are SGIs waiting for `vcpu`?
+pub fn sgis_waiting(vcpu: usize) -> bool {
+    SGI_PENDING[vcpu].load(Ordering::Acquire) != 0
+}
+
+fn reset_private() {
+    for p in &PRIVATE {
+        p.enabled.store(0, Ordering::Relaxed);
+        p.group.store(0, Ordering::Relaxed);
+        for w in &p.priority {
+            w.store(0, Ordering::Relaxed);
+        }
+        for w in &p.config {
+            w.store(0, Ordering::Relaxed);
+        }
+        p.asleep.store(true, Ordering::Relaxed);
+    }
+    for s in &SGI_PENDING {
+        s.store(0, Ordering::Relaxed);
+    }
+    GROUP1.store(false, Ordering::Relaxed);
+}
+
+fn read_private(vcpu: usize, s: usize) -> u64 {
+    let p = &PRIVATE[vcpu];
+    (match s {
+        0x080 => p.group.load(Ordering::Relaxed),
+        0x100 | 0x180 => p.enabled.load(Ordering::Relaxed),
+        0x400..=0x41f => p.priority[(s - 0x400) / 4].load(Ordering::Relaxed),
+        0xc00 | 0xc04 => p.config[(s - 0xc00) / 4].load(Ordering::Relaxed),
+        _ => 0,
+    }) as u64
+}
+
+fn write_private(vcpu: usize, s: usize, size: u64, value: u64) {
+    let p = &PRIVATE[vcpu];
+    let v = value as u32;
+    match s {
+        0x080 => p.group.store(v, Ordering::Relaxed),
+        0x100 => {
+            p.enabled.fetch_or(v, Ordering::Relaxed);
+        }
+        0x180 => {
+            p.enabled.fetch_and(!v, Ordering::Relaxed);
+        }
+        0x400..=0x41f => {
+            // Byte or word writes.
+            let w = &p.priority[(s - 0x400) / 4];
+            let shift = 8 * (s % 4) as u32;
+            let m = if size >= 4 { u32::MAX } else { ((1u64 << (8 * size)) - 1) as u32 } << shift;
+            let old = w.load(Ordering::Relaxed);
+            w.store((old & !m) | ((v << shift) & m), Ordering::Relaxed);
+        }
+        0xc00 | 0xc04 => p.config[(s - 0xc00) / 4].store(v, Ordering::Relaxed),
+        _ => {}
+    }
+}
 /// Interrupts the guest's distributor has: SGIs, PPIs, and 32 SPIs.
 pub const LINES: usize = 64;
 
@@ -38,10 +240,16 @@ pub struct Distributor {
     priority: [u8; LINES],
     targets: [u8; LINES],
     config: [u32; LINES / 16],
-    /// GICv3 redistributor: GICR_WAKER.ProcessorSleep.
-    asleep: bool,
     /// GICv2: how many list registers GICH has.
     gich_lrs: usize,
+}
+
+/// GICv3: turn on a vCPU's virtual CPU interface, list registers empty.
+pub fn init_context(ctx: &mut Context) {
+    ctx.gic3 = 1;
+    ctx.ich_hcr = 1; // En
+    ctx.ich_vmcr = 0;
+    ctx.ich_lr = [0; ICH_LRS];
 }
 
 fn gich_read(offset: usize) -> u32 {
@@ -69,10 +277,8 @@ impl Distributor {
     pub fn new(v3: bool, ctx: &mut Context) -> Distributor {
         let mut gich_lrs = 0;
         if v3 {
-            ctx.gic3 = 1;
-            ctx.ich_hcr = 1; // En
-            ctx.ich_vmcr = 0;
-            ctx.ich_lr = [0; ICH_LRS];
+            init_context(ctx);
+            reset_private();
         } else {
             gich_lrs = (gich_read(GICH_VTR) & 0x3f) as usize + 1;
             for i in 0..gich_lrs {
@@ -88,7 +294,6 @@ impl Distributor {
             priority: [0; LINES],
             targets: [0; LINES],
             config: [0; LINES / 16],
-            asleep: true,
             gich_lrs,
         }
     }
@@ -122,6 +327,9 @@ impl Distributor {
 
     /// Does the guest want interrupt `id` delivered?
     pub fn wants(&self, id: u32) -> bool {
+        if self.v3 && id < 32 {
+            return wants_private(0, id);
+        }
         let id = id as usize;
         // GICv2: Enable (bit 0). GICv3 with affinity routing: EnableGrp1
         // (bit 1); Linux uses group 1 only.
@@ -155,7 +363,8 @@ impl Distributor {
         let Some(slot) = (0..self.lr_count()).find(|&i| self.lr(ctx, i).state == 0) else {
             return false; // all busy: raised again on a later exit
         };
-        self.set_pending(ctx, slot, id, self.priority[id as usize]);
+        let priority = if self.v3 && id < 32 { private_priority(0, id) } else { self.priority[id as usize] };
+        self.set_pending(ctx, slot, id, priority);
         true
     }
 
@@ -271,7 +480,7 @@ impl Distributor {
                 0x084..=0x0bf | 0x104..=0x17f | 0x184..=0x1ff | 0x420..=0x7ff | 0xc08..=0xcff => {
                     self.read_common(o, size).unwrap_or(0)
                 }
-                0x6000..=0x7fff => 0, // IROUTER: every SPI goes to CPU 0
+                0x6000..=0x7fff => 0, // IROUTER: every SPI goes to vCPU 0
                 0xffe8 => 0x30,       // PIDR2: architecture version 3
                 _ => 0,
             };
@@ -301,7 +510,10 @@ impl Distributor {
         let o = offset as usize;
         if self.v3 {
             match o {
-                0x000 => self.ctlr = value as u32 & 0b11,
+                0x000 => {
+                    self.ctlr = value as u32 & 0b11;
+                    GROUP1.store(self.ctlr & 0b10 != 0, Ordering::Relaxed);
+                }
                 0x084..=0x0bf | 0x104..=0x17f | 0x184..=0x1ff | 0x420..=0x7ff | 0xc08..=0xcff => {
                     self.write_common(o, size, value);
                 }
@@ -319,39 +531,38 @@ impl Distributor {
         }
     }
 
-    /// GICv3: a trapped read of the redistributor at `offset` (RD_base
-    /// frame, then SGI_base frame at 0x10000).
-    pub fn read_redist(&self, offset: u64, size: u64) -> u64 {
-        let o = offset as usize;
+    /// GICv3: a trapped read at `offset` into the redistributor region:
+    /// vCPU `offset / GICR_STRIDE`'s RD_base frame, then its SGI_base
+    /// frame at 0x10000.
+    pub fn read_redist(&self, offset: u64, _size: u64) -> u64 {
+        let vcpu = (offset / GICR_STRIDE) as usize;
+        let o = (offset % GICR_STRIDE) as usize;
+        if vcpu >= vcpus() {
+            return 0;
+        }
+        let last = if vcpu + 1 == vcpus() { 1 << 4 } else { 0 };
         match o {
-            0x0000 => 0,               // CTLR, RWP clear
-            0x0004 => 0x0300_043b,     // IIDR
-            0x0008 => 1 << 4,          // TYPER: Last, CPU 0, affinity 0
-            0x000c => 0,               // TYPER, upper half: affinity 0
-            0x0014 => if self.asleep { 0b110 } else { 0 }, // WAKER
-            0xffe8 => 0x30,            // PIDR2: architecture version 3
-            0x1_0000.. => {
-                let s = o - 0x1_0000;
-                match s {
-                    // Only the private interrupts' registers are here.
-                    0x080 | 0x100 | 0x180 | 0x400..=0x41f | 0xc00 | 0xc04 => self.read_common(s, size).unwrap_or(0),
-                    _ => 0,
-                }
-            }
+            0x0000 => 0,           // CTLR, RWP clear
+            0x0004 => 0x0300_043b, // IIDR
+            // TYPER: Processor_Number, Last; upper half: affinity (Aff0).
+            0x0008 => ((vcpu as u64) << 8) | last | ((vcpu as u64) << 32),
+            0x000c => vcpu as u64,
+            0x0014 => if PRIVATE[vcpu].asleep.load(Ordering::Relaxed) { 0b110 } else { 0 }, // WAKER
+            0xffe8 => 0x30,        // PIDR2: architecture version 3
+            0x1_0000.. => read_private(vcpu, o - 0x1_0000),
             _ => 0,
         }
     }
 
     pub fn write_redist(&mut self, offset: u64, size: u64, value: u64) {
-        let o = offset as usize;
+        let vcpu = (offset / GICR_STRIDE) as usize;
+        let o = (offset % GICR_STRIDE) as usize;
+        if vcpu >= vcpus() {
+            return;
+        }
         match o {
-            0x0014 => self.asleep = value & 0b10 != 0,
-            0x1_0000.. => {
-                let s = o - 0x1_0000;
-                if matches!(s, 0x080 | 0x100 | 0x180 | 0x400..=0x41f | 0xc00 | 0xc04) {
-                    self.write_common(s, size, value);
-                }
-            }
+            0x0014 => PRIVATE[vcpu].asleep.store(value & 0b10 != 0, Ordering::Relaxed),
+            0x1_0000.. => write_private(vcpu, o - 0x1_0000, size, value),
             _ => {}
         }
     }

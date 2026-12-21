@@ -58,6 +58,9 @@ pub struct Context {
     pub ich_ap0r0: u64,
     pub ich_ap1r0: u64,
     pub ich_lr: [u64; ICH_LRS],
+    /// The MPIDR a guest context reads (VMPIDR_EL2); gen's own context
+    /// gets the core's real one.
+    pub vmpidr: u64,
 }
 
 /// List registers EL2 switches. GICv3 CPU interfaces have at least this
@@ -98,6 +101,7 @@ impl Context {
             ich_ap0r0: 0,
             ich_ap1r0: 0,
             ich_lr: [0; ICH_LRS],
+            vmpidr: 0x8000_0000,
         }
     }
 }
@@ -258,6 +262,7 @@ global_asm!(
 .equ CTX_FPCR,    {fpcr}
 .equ CTX_FP,      {fp}
 .equ CTX_HCR,     {hcr}
+.equ CTX_VMPIDR,  {vmpidr}
 .equ CTX_ESR,     {esr}
 .equ CTX_GIC3,    {gic3}
 
@@ -325,13 +330,13 @@ global_asm!(
 .macro LOAD_EL1
     ldr     x2, [x0, #CTX_HCR]
     msr     hcr_el2, x2
-    // MPIDR as EL1 reads it: a guest (stage 2 on) has one vCPU, CPU 0
-    // (affinity 0, matching the virtual redistributor's GICR_TYPER),
-    // whatever core gen runs on; gen sees the real one, which its GIC
+    // MPIDR as EL1 reads it: a guest (stage 2 on) gets its vCPU's
+    // (Context::vmpidr, matching the virtual redistributor's GICR_TYPER),
+    // whatever core it runs on; gen sees the real one, which its GIC
     // setup needs to find this core's redistributor.
     mrs     x3, mpidr_el1
     tbz     x2, #0, 1f
-    mov     x3, #0x80000000
+    ldr     x3, [x0, #CTX_VMPIDR]
 1:  msr     vmpidr_el2, x3
     ldr     x2, [x0, #(CTX_HCR + 8)]
     msr     vttbr_el2, x2
@@ -723,6 +728,7 @@ hyp_marker:                         // framebuffer, kick register, kick value
     fpcr = const offset_of!(Context, fpcr),
     fp = const offset_of!(Context, fp),
     hcr = const offset_of!(Context, hcr),
+    vmpidr = const offset_of!(Context, vmpidr),
     esr = const offset_of!(Context, esr),
     gic3 = const offset_of!(Context, gic3),
     ich_lrs = const ICH_LRS,

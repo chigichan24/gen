@@ -132,6 +132,27 @@ pub fn worker_core(i: usize) -> Option<u64> {
     (s.state.load(Ordering::Acquire) != OFF).then(|| affinity(s.mpidr.load(Ordering::Relaxed)))
 }
 
+/// Start `job(arg)` on worker `i` without waiting for it (a job that runs
+/// for long: a guest vCPU). False if the worker is not up or busy.
+pub fn post(i: usize, job: extern "C" fn(u64) -> u64, arg: u64) -> bool {
+    let Some(slot) = SLOTS.get(i) else { return false };
+    let state = slot.state.load(Ordering::Acquire);
+    if state != IDLE && state != DONE {
+        return false;
+    }
+    slot.job.store(job as usize as u64, Ordering::Relaxed);
+    slot.arg.store(arg, Ordering::Relaxed);
+    slot.state.store(POSTED, Ordering::Release);
+    // SAFETY: wakes cores waiting in WFE; no other effect.
+    unsafe { asm!("dsb ish", "sev") };
+    true
+}
+
+/// How many workers are up.
+pub fn up() -> usize {
+    (0..MAX_WORKERS).filter(|&i| worker_core(i).is_some()).count()
+}
+
 /// Run `job(arg)` on worker `i` and wait for its result (at most
 /// `timeout_us`). None if the worker is not up, busy, or too slow.
 pub fn run_on(i: usize, job: extern "C" fn(u64) -> u64, arg: u64, timeout_us: u64) -> Option<u64> {

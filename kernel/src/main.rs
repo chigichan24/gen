@@ -320,6 +320,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
             smp::self_test();
         }
         gic::enable(vm::TIMER_IRQ);
+        gic::enable(gic::KICK);
         // `gen.guest=off`: everything but the guest (for bisecting).
         if guest::args().get("guest") != Some("off") {
             boot_guest();

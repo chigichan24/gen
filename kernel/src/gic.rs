@@ -96,6 +96,26 @@ pub fn init() {
 }
 
 /// Enable one interrupt id at the highest priority, delivered to this core.
+/// The SGI cores send each other to make one leave a guest or wake from
+/// WFI (smp.rs, vm.rs); its handler does nothing.
+pub const KICK: u32 = 8;
+
+/// GICv3: set up this core's redistributor and CPU interface (a worker
+/// core; gen's own is done by `init`).
+pub fn init_this_core() {
+    if version() == 3 {
+        v3::init_this_core();
+    }
+}
+
+/// GICv3: send SGI `id` to the core with MPIDR `mpidr` (Aff0 below 16).
+pub fn send_sgi(id: u32, mpidr: u64) {
+    let aff = |n: u32| (mpidr >> (8 * n)) & 0xff;
+    let value = ((mpidr >> 32) & 0xff) << 48 | aff(2) << 32 | (id as u64 & 0xf) << 24 | aff(1) << 16 | 1 << (aff(0) & 0xf);
+    // SAFETY: generates an interrupt; no other effect.
+    unsafe { asm!("dsb ish", "msr icc_sgi1r_el1, {}", "isb", in(reg) value) };
+}
+
 pub fn enable(id: u32) {
     let gicd = board::GIC.distributor;
     let i = id as usize;
@@ -180,7 +200,12 @@ mod v3 {
         // with and without a separate secure world.
         write(gicd + GICD_CTLR, (1 << 4) | 0b11);
         while read(gicd + GICD_CTLR) & (1 << 31) != 0 {} // RWP: write pending
+        init_this_core();
+    }
 
+    /// This core's redistributor and CPU interface (every core that takes
+    /// interrupts: gen's, and workers', smp.rs).
+    pub fn init_this_core() {
         let rd = redistributor();
         // Wake the redistributor so it forwards interrupts to the core.
         write(rd + GICR_WAKER, read(rd + GICR_WAKER) & !GICR_WAKER_PROCESSOR_SLEEP);

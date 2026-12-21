@@ -51,6 +51,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONF = os.path.join(ROOT, "conformance")
 BASELINE = os.path.join(CONF, "expected_failures.txt")
 TARGET_DIR = os.path.join(ROOT, "kernel", "target", "conformance")
+SMP = 1
 KERNEL = os.path.join(TARGET_DIR, "aarch64-unknown-none", "debug", "gen-kernel")
 # One app for the whole run: like a real app, its state outlives gen's reboots.
 PROVIDER_APP = provider_stub.NotesApp()
@@ -490,6 +491,18 @@ def boot_and_serve(queue, results, log, timeout, provider_mode="stub", guest=Non
         # stub on the host (docs/hypervisor.md); gen finds the bundle at
         # guest physical 0x5400_0000 (kernel/src/guest.rs).
         cmd += ["-device", f"loader,file={guest},addr=0x54000000,force-raw=on"]
+        if SMP > 1:
+            # The guest gets SMP vCPUs, which needs GICv3, and gen the
+            # device tree (an Image) to find the other cores (smp.rs).
+            from image import raw_image  # noqa: PLC0415
+            with open(KERNEL, "rb") as k:
+                kernel = raw_image(k.read())
+            image = os.path.join(tmp, "Image")
+            with open(image, "wb") as k:
+                k.write(kernel)
+            cmd[cmd.index("virt,virtualization=on")] = "virt,virtualization=on,gic-version=3"
+            cmd[cmd.index("-kernel") + 1] = image
+            cmd += ["-smp", str(SMP), "-append", f"gen.vcpus={SMP}"]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     srv.settimeout(timeout)
     current = None
@@ -548,6 +561,8 @@ def main():
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--timeout", type=float, default=30, help="seconds the kernel may stay silent")
     ap.add_argument("--report", help="write a JSON report here")
+    ap.add_argument("--smp", type=int, default=1,
+                    help="with --guest: cores, and as many vCPUs for the guest (GICv3)")
     ap.add_argument("--guest", help="a guest bundle whose provider replaces the stub (gen-AppFunctions "
                     "builds it); use with -k provider")
     args = ap.parse_args()
@@ -558,6 +573,8 @@ def main():
     if not args.no_build:
         build()
     started = time.time()
+    global SMP
+    SMP = args.smp
     results, log = run(cases, args.timeout, args.guest and os.path.abspath(args.guest))
 
     outcome = {}
