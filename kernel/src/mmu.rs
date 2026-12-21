@@ -120,6 +120,52 @@ pub fn with_mapped_read_only<R>(start: u64, end: u64, f: impl FnOnce() -> R) -> 
     r
 }
 
+/// Run `f` with a cacheable view of `len` bytes of RAM at `pa` that gen
+/// maps as device memory (a DMA buffer): reads of device memory are
+/// uncached and one at a time, about a hundred times slower than a cached
+/// copy. The view is a 1 GiB block at a free top-level slot, gen's EL1
+/// only, never executable; its cache lines are invalidated first, so `f`
+/// sees what the device wrote, and `f` must not write through it.
+#[cfg_attr(not(feature = "board-pixel8"), allow(dead_code))]
+pub fn with_cached_view<R>(pa: u64, len: usize, f: impl FnOnce(*const u8) -> R) -> R {
+    const G: u64 = crate::isolation::BLOCK_1G;
+    let gib = pa / G;
+    assert!(len > 0 && (pa + len as u64 - 1) / G == gib, "the range must lie in one GiB");
+    // SAFETY: one core; the slot is empty and emptied again below.
+    let slot = unsafe {
+        let l1 = &mut *(&raw mut LEVEL1);
+        let slot = (64..512).rev().find(|&i| l1.0[i] == 0).expect("a free top-level slot");
+        l1.0[slot] = (gib * G)
+            | crate::isolation::VALID_BLOCK
+            | crate::isolation::ATTR_NORMAL
+            | crate::isolation::INNER_SHAREABLE
+            | crate::isolation::ACCESSED
+            | crate::isolation::PXN
+            | crate::isolation::UXN;
+        asm!("dsb ishst", "isb");
+        slot
+    };
+    let va = slot as u64 * G + (pa - gib * G);
+    // Lines from an earlier view may still be cached: drop them (DC IVAC
+    // counts as a write for permissions, so the view is writable).
+    let mut line = va & !63;
+    while line < va + len as u64 {
+        // SAFETY: the line is mapped by the view.
+        unsafe { asm!("dc ivac, {}", in(reg) line) };
+        line += 64;
+    }
+    // SAFETY: completes the invalidation before the reads.
+    unsafe { asm!("dsb sy") };
+    let r = f(va as *const u8);
+    // SAFETY: as above.
+    unsafe {
+        let l1 = &mut *(&raw mut LEVEL1);
+        l1.0[slot] = 0;
+        asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb");
+    }
+    r
+}
+
 /// Ask the MMU how it would translate `va` for a kernel read.
 /// Returns the physical address, or `None` if the access would fault.
 pub fn translate(va: u64) -> Option<u64> {

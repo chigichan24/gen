@@ -461,6 +461,18 @@ fn functions_text() -> String {
     lines.join("\n")
 }
 
+#[cfg(feature = "board-pixel8")]
+fn ufs_line(ms: impl Fn(u64) -> u64) -> String {
+    // SAFETY: one core.
+    let (n, t) = unsafe { *(&raw const crate::ufs::COMMANDS) };
+    format!("\nufs commands {n} ({} ms)", ms(t))
+}
+
+#[cfg(not(feature = "board-pixel8"))]
+fn ufs_line(_: impl Fn(u64) -> u64) -> String {
+    String::new()
+}
+
 /// `guest stats`: where the guest's time goes and its disk traffic;
 /// `guest console [N]`: its last N console lines; `guest type TEXT`: a
 /// line for its console (a shell on Android userdebug).
@@ -503,7 +515,7 @@ fn guest_command(args: &[&str]) -> String {
                 d.write_bytes / 1024,
                 ms(d.write_ticks),
                 d.flushes
-            )
+            ) + &ufs_line(ms)
         }
         ["console"] | ["console", _] => {
             let n = args.get(1).and_then(|a| a.parse::<usize>().ok()).unwrap_or(40);

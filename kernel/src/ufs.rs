@@ -654,7 +654,22 @@ static mut TAG: u8 = 0;
 
 /// Send one request through slot `SLOT` and wait for it. Returns the
 /// response UPIU (64 bytes).
+/// Requests sent and counter ticks spent in them, for `guest stats`.
+pub static mut COMMANDS: (u64, u64) = (0, 0);
+
 fn transfer(req: Upiu) -> Result<[u8; 64], String> {
+    let start = crate::zuma::counter();
+    let result = transfer_now(req);
+    // SAFETY: one core.
+    unsafe {
+        let c = &mut *(&raw mut COMMANDS);
+        c.0 += 1;
+        c.1 += crate::zuma::counter() - start;
+    }
+    result
+}
+
+fn transfer_now(req: Upiu) -> Result<[u8; 64], String> {
     let tag = {
         // SAFETY: one core.
         let t = unsafe { &mut *(&raw mut TAG) };
@@ -791,17 +806,15 @@ pub fn read(lun: u8, lba: u32, blocks: u16) -> Result<(), String> {
     scsi(lun, &cdb, len)
 }
 
-/// Copy `len` bytes from the buffer with aligned 64-bit reads.
+/// Copy `len` bytes from the buffer, through a cached view of it
+/// (`mmu::with_cached_view`; reading device memory directly costs about
+/// 1 ms per 8 KiB).
 pub fn copy_out(len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len + 8);
-    for i in (0..len).step_by(8) {
-        // SAFETY: as `r`; the buffer is 8-byte aligned, 64-bit reads of
-        // device memory are allowed.
-        let v = unsafe { ((BUFFER + i) as *const u64).read_volatile() };
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out.truncate(len);
-    out
+    let len = len.min(BUFFER_SIZE);
+    crate::mmu::with_cached_view(BUFFER as u64, len, |p| {
+        // SAFETY: the view maps `len` bytes of the buffer.
+        unsafe { core::slice::from_raw_parts(p, len) }.to_vec()
+    })
 }
 
 /// Copy `data` into the buffer with aligned word writes.

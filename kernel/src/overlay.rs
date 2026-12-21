@@ -115,8 +115,8 @@ pub struct ReadCache<S> {
     max_chunks: usize,
 }
 
-/// Sectors in one cached piece: 256 KiB.
-pub const CACHE_CHUNK: u64 = 512;
+/// Sectors in one cached piece: 64 KiB.
+pub const CACHE_CHUNK: u64 = 128;
 
 impl<S: Storage> ReadCache<S> {
     pub fn new(base: S, max_bytes: usize) -> ReadCache<S> {

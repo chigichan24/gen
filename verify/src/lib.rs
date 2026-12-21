@@ -642,11 +642,11 @@ mod overlay_tests {
         let mut plain = ram(n);
         let mut c = ReadCache::new(ram(n), 2 * CACHE_CHUNK as usize * SECTOR);
         // Small reads within one piece: one read of the base.
-        for s in 0..64 {
+        for s in 0..(n as u64 / 8) {
             assert_eq!(c.read(s * 8, 8).unwrap(), plain.read(s * 8, 8).unwrap());
         }
         // Across pieces, and the short last piece.
-        for (s, k) in [(500u64, 30usize), (1000, 600), (n as u64 - 50, 50)] {
+        for (s, k) in [(CACHE_CHUNK - 10, 30usize), (CACHE_CHUNK + 5, 2 * CACHE_CHUNK as usize), (n as u64 - 50, 50)] {
             assert_eq!(c.read(s, k).unwrap(), plain.read(s, k).unwrap(), "{s}+{k}");
         }
     }

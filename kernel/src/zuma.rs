@@ -32,7 +32,7 @@ fn dsb() {
     unsafe { asm!("dsb sy") };
 }
 
-fn counter() -> u64 {
+pub fn counter() -> u64 {
     let c: u64;
     // SAFETY: the virtual counter is readable at EL1.
     unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) c) };
