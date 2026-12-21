@@ -16,6 +16,8 @@ mod adb_proto;
 mod lastlog;
 mod appfunctions;
 mod blk;
+#[cfg(feature = "board-pixel8")]
+mod bigcore;
 mod board;
 mod cell;
 mod cells_builtin;
@@ -183,16 +185,27 @@ relocate:
 
 #[unsafe(no_mangle)]
 extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
+    // On the core gen moved to (bigcore.rs), the bootloader's arguments.
+    #[cfg(feature = "board-pixel8")]
+    let (device_tree, loaded_at, moved) = bigcore::arrived(device_tree, loaded_at);
     println!("gen: hello from the kernel");
+    #[cfg(feature = "board-pixel8")]
+    if moved {
+        println!("gen: started again on core {:#x}", bigcore::affinity(bigcore::mpidr()));
+    }
     println!("gen: running at EL{} on {}", current_el(), board::NAME);
     debug_bridge::early_smc_probe();
     // Without a device tree (QEMU booting gen's ELF) gen does not know
     // what RAM there is, so it uses only the memory it always needs.
-    let (guest_gibs, initrd, args) = if device_tree != 0 { check_memory(device_tree) } else { (0, None, fdt_read::Args::new()) };
+    let (guest_gibs, initrd, args, _fast_cpu) =
+        if device_tree != 0 { check_memory(device_tree) } else { (0, None, fdt_read::Args::new(), None) };
     if !args.as_str().is_empty() {
         println!("gen: boot arguments: {}", args.as_str());
     }
     guest::set_args(args);
+    // gen runs on one core: the fastest one (Pixel 8: the Cortex-X4).
+    #[cfg(feature = "board-pixel8")]
+    bigcore::move_to(_fast_cpu, device_tree, loaded_at);
     // Why the last boot stopped, if it panicked (Pixel 8, warm reset).
     #[cfg(feature = "board-pixel8")]
     // SAFETY: the MMU is off and nothing has used guest RAM yet.
@@ -424,7 +437,7 @@ fn boot_guest() {
 /// reserved, counted from the first, up to `GUEST_HIGH_GIBS_MAX`; and where
 /// the initial RAM disk is, if the bootloader loaded one; and gen's boot
 /// arguments.
-fn check_memory(device_tree: usize) -> (u64, Option<fdt_read::Range>, fdt_read::Args) {
+fn check_memory(device_tree: usize) -> (u64, Option<fdt_read::Range>, fdt_read::Args, Option<u64>) {
     use fdt_read::{CheckError, Range};
     // SAFETY: the bootloader passes a device tree here; its header is read
     // first and only `total_size` bytes after it.
@@ -469,7 +482,7 @@ fn check_memory(device_tree: usize) -> (u64, Option<fdt_read::Range>, fdt_read::
         }
         gibs += 1;
     }
-    (gibs, memory.initrd, memory.args)
+    (gibs, memory.initrd, memory.args, memory.fast_cpu)
 }
 
 /// Run Cells that break the rules and check that each one is stopped the

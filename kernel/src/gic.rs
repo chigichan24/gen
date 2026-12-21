@@ -112,9 +112,13 @@ pub fn enable(id: u32) {
     if version() == 3 {
         let group = gicd + GICD_IGROUPR + (i / 32) * 4;
         write(group, read(group) | 1 << (i % 32));
-        // Route to core 0 (affinity 0.0.0.0); gen runs on one core.
+        // Route to the core gen runs on (its affinity, Aff3 at bit 32).
+        let mpidr: u64;
+        // SAFETY: reading MPIDR_EL1 has no side effects.
+        unsafe { asm!("mrs {}, mpidr_el1", out(reg) mpidr) };
+        let route = mpidr & 0xff_00ff_ffff;
         // SAFETY: GICD_IROUTER<n> is a 64-bit register in the distributor.
-        unsafe { ((gicd + GICD_IROUTER + i * 8) as *mut u64).write_volatile(0) };
+        unsafe { ((gicd + GICD_IROUTER + i * 8) as *mut u64).write_volatile(route) };
     }
     write(gicd + GICD_ISENABLER + (i / 32) * 4, 1 << (i % 32));
 }
@@ -145,9 +149,27 @@ pub fn end_of_interrupt(id: u32) {
 mod v3 {
     use super::*;
 
-    /// This core's redistributor. gen runs on core 0, whose frame is first;
-    /// walking the frames and matching affinity would be needed for others.
+    /// This core's redistributor: the frame whose GICR_TYPER affinity is
+    /// this core's (gen may run on any core: bigcore.rs). Frames are two
+    /// 64 KiB pages, four with virtual LPIs (TYPER.VLPIS); the last one
+    /// says so (TYPER.Last). Falls back to the first frame.
     pub fn redistributor() -> usize {
+        let mpidr: u64;
+        // SAFETY: reading MPIDR_EL1 has no side effects.
+        unsafe { asm!("mrs {}, mpidr_el1", out(reg) mpidr) };
+        let me = ((mpidr >> 32) & 0xff) << 24 | (mpidr & 0xff_ffff);
+        let mut rd = board::GIC.redistributors;
+        for _ in 0..64 {
+            // SAFETY: GICR_TYPER is a 64-bit register of a redistributor frame.
+            let typer = unsafe { ((rd + 0x8) as *const u64).read_volatile() };
+            if typer >> 32 == me {
+                return rd;
+            }
+            if typer & (1 << 4) != 0 {
+                break;
+            }
+            rd += if typer & (1 << 1) != 0 { 0x40000 } else { 0x20000 };
+        }
         board::GIC.redistributors
     }
 

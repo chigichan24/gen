@@ -84,6 +84,9 @@ pub struct Memory {
     /// line on a phone, QEMU's `-append`), for settings such as
     /// `gen.guest_disk=super`.
     pub args: Args,
+    /// The MPIDR of the first "arm,cortex-x*" core in `/cpus`: the
+    /// fastest core of a phone's big.LITTLE cluster (the Pixel 8's X4).
+    pub fast_cpu: Option<u64>,
 }
 
 /// Space-separated `gen.*` words, kept without allocating (gen reads the
@@ -168,7 +171,7 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
     let strings = be32(blob, 12).ok_or(BAD)? as usize;
     let rsvmap = be32(blob, 16).ok_or(BAD)? as usize;
 
-    let mut out = Memory { ram: Ranges::new(), reserved: Ranges::new(), initrd: None, args: Args::new() };
+    let mut out = Memory { ram: Ranges::new(), reserved: Ranges::new(), initrd: None, args: Args::new(), fast_cpu: None };
     let (mut initrd_start, mut initrd_end) = (None, None);
     let mut at = rsvmap;
     loop {
@@ -190,7 +193,12 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
         ReservedMemory,
         Reserved,
         Chosen,
+        Cpus,
+        Cpu,
     }
+    // The `/cpus/cpu@...` node being read: its reg, and whether it is a
+    // Cortex-X core.
+    let (mut cpu_reg, mut cpu_fast) = (None, false);
     const DEPTH: usize = 32;
     let mut stack = [Node::Other; DEPTH];
     // #address-cells and #size-cells that apply to a node's children.
@@ -211,6 +219,8 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
                     (1, b"memory", _) => Node::Memory,
                     (1, b"reserved-memory", _) => Node::ReservedMemory,
                     (1, b"chosen", _) => Node::Chosen,
+                    (1, b"cpus", _) => Node::Cpus,
+                    (2, b"cpu", Node::Cpus) => Node::Cpu,
                     (2, _, Node::ReservedMemory) => Node::Reserved,
                     _ => Node::Other,
                 };
@@ -218,11 +228,17 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
                     return Err("device tree nests too deeply");
                 }
                 stack[depth] = kind;
+                if kind == Node::Cpu {
+                    (cpu_reg, cpu_fast) = (None, false);
+                }
                 child_cells[depth] = (2, 1); // defaults from the spec
                 depth += 1;
             }
             END_NODE => {
                 depth = depth.checked_sub(1).ok_or(BAD)?;
+                if stack[depth] == Node::Cpu && cpu_fast && out.fast_cpu.is_none() {
+                    out.fast_cpu = cpu_reg;
+                }
             }
             PROP => {
                 let len = be32(blob, at).ok_or(BAD)? as usize;
@@ -262,6 +278,10 @@ pub fn memory(blob: &[u8]) -> Result<Memory, &'static str> {
                     b"linux,initrd-start" if stack[node] == Node::Chosen => initrd_start = Some(cells(value, 0, len as u32 / 4).ok_or(BAD)?),
                     b"linux,initrd-end" if stack[node] == Node::Chosen => initrd_end = Some(cells(value, 0, len as u32 / 4).ok_or(BAD)?),
                     b"bootargs" if stack[node] == Node::Chosen => out.args = Args::from_cmdline(value),
+                    b"reg" if stack[node] == Node::Cpu => cpu_reg = cells(value, 0, len as u32 / 4),
+                    b"compatible" if stack[node] == Node::Cpu => {
+                        cpu_fast = value.split(|&c| c == 0).any(|c| c.starts_with(b"arm,cortex-x"));
+                    }
                     _ => {}
                 }
             }
