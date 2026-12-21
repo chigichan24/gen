@@ -255,6 +255,9 @@
       With a sample notes app installed in the guest, a request typed into gen made the model
       call the app's <code>createNote</code>; gen asked the user on its own permission screen,
       and after Allow the app inside Android added the note.</p>
+    <p>The same now works on the Pixel 8: Android runs inside gen from the phone's own storage,
+      and "メモを追加して" on the phone reaches the notes app inside it, through gen's permission
+      screen.</p>
   </div>
   <figure class="shots"><figure style="flex-basis:220px">
     <img src="../images/android-guest-note.png" alt="gen's screen: メモを追加しました: 牛乳を買う (note added: buy milk)" loading="lazy">
@@ -266,12 +269,11 @@
     itself. The hypervisor uses only what the Arm architecture defines for EL2 and a GICv3,
     which phones have, and it needs a phone that hands the OS control at EL2. The Pixel 8 does,
     and gen already runs there (<a href="hardware.html">next chapter</a>). Running Android on
-    it is the work in progress. The phone's CPU is newer than the one QEMU emulates (Armv9,
-    with pointer authentication, SVE2 and MTE), so gen decides which of those features a guest
-    may see; with that, a small Linux guest already runs on the phone. Android's disk images
-    have to come from the phone's own storage: gen now reads the phone's flash itself and hands
-    a guest one partition as its disk, without ever writing to it. What is left is putting
-    Android's images on the phone, then booting them.</p>
+    it works. The phone's CPU is newer than the one QEMU emulates (Armv9, with pointer
+    authentication, SVE2 and MTE), so gen decides which of those features a guest may see.
+    Android's disk images come from the phone's own storage: gen drives the phone's flash
+    itself and gives Android one partition as its disk. Booting takes minutes, not half an
+    hour, and most of that is still gen reading the disk.</p>
 </section>
 
 <nav class="pager">

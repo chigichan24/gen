@@ -30,9 +30,13 @@ the phone, and it is driven from a Mac over the USB cable.
   gen's RAM. The link runs at HS-G4 rate B on two lanes; a guest reads
   about 4.5 MB/s so far (gen's side is the limit, not the link).
 
-Not yet: writable storage (so the Store does not persist on the phone), a clock,
-the network, typing on the phone itself, more than one CPU core, and an
-Android guest ([hypervisor.md](hypervisor.md#real-hardware)).
+- **Android inside gen.** Cuttlefish Android runs as a guest under gen's
+  hypervisor, from the phone's `userdata` partition, and a request on the
+  phone calls an Android app's AppFunction through gen's permission
+  screen ([hypervisor.md](hypervisor.md#real-hardware)).
+
+Not yet: a Store partition (so gen's own Cells do not persist on the phone), a clock,
+the network, typing on the phone itself, and more than one CPU core.
 
 ## Why the Pixel 8
 

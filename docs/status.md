@@ -13,13 +13,13 @@ What gen can do, where it runs, and what comes next. The design is in
 | Generator and model backend | host bridge over virtio-console | host bridge over USB (adb) | in the page |
 | Generated screens (a tap counter generated from a tap) | yes | yes | yes |
 | Function fault: Cells generated, test-run, repaired, registered | yes | same code, not yet tried on the phone | yes (Cells interpreted) |
-| Store: Cells and the last screen survive a reboot | virtio-blk | not yet (no storage driver) | localStorage |
+| Store: Cells and the last screen survive a reboot | virtio-blk | not yet (UFS works; no Store partition yet) | localStorage |
 | Per-language CJK glyphs | yes | yes | yes |
-| Permissions held by the user, gen's own prompt screens | yes | same code, not yet tried | no |
+| Permissions held by the user, gen's own prompt screens | yes | yes (an Android app's Function) | no |
 | Proof-carrying Cells (Lean) and contracts | yes | not tried | no |
 | Debug bridge (adb: screenshots, taps, memory, reboot) | TCP | USB | no |
-| EL2 hypervisor and guest VMs | Linux and Android guests | Linux guest (busybox, 3 GiB) with its provider | no |
-| AppFunctions of real apps (external provider) | host process or Android guest | not yet | no |
+| EL2 hypervisor and guest VMs | Linux and Android guests | Linux and Android guests (3 GiB; Android's disk on the phone's userdata) | no |
+| AppFunctions of real apps (external provider) | host process or Android guest | Android guest (sample notes app) | no |
 
 Every part above is checked without a phone: `tools/conformance.py`
 (A2UI and AppFunctions conformance, providers), `tools/kani_check.py`
@@ -30,13 +30,6 @@ and [compatibility.md](compatibility.md).
 
 ## Not done yet
 
-- **Android on the Pixel 8.** The Android guest boots to completion under
-  gen on QEMU and answers AppFunctions calls, but QEMU emulates every
-  instruction, so a boot takes about half an hour. The phone does this in
-  hardware. A small Linux guest already runs there, with the Armv9 CPU
-  features handled and 3 GiB of guest RAM, and reads a partition of the
-  phone's UFS storage as its disk (read-only, HS-G4 link). Left: the
-  Android images on the phone, and booting them ([hypervisor.md](hypervisor.md#real-hardware)).
 - **A model on the device.** Today the model runs on a computer: Claude,
   a deterministic fake for tests, or a person or isolated agent writing
   each answer by hand. The model backend is one small interface so an

@@ -273,7 +273,7 @@ that reason: it copies registers and nothing else.
 | M4b | PCI host bridge and virtio-pci, which Cuttlefish's kernel needs | **Done** (the Linux guest uses it) |
 | M4c | virtio-blk with Cuttlefish's disks; gen boots its boot, init_boot and vendor_boot images | **Done** (Android's init reaches zygote) |
 | M4d | Android boots (headless) and the AppFunctions bridge answers from inside | **Done** (boot completes; gen attaches to the bridge and calls `sample/notes`' `createNote` in the guest) |
-| M5 | The same on the Pixel 8 | In progress (see Real hardware) |
+| M5 | The same on the Pixel 8 | Done (see Real hardware) |
 
 The guest images and their build live in
 [gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions), not
@@ -316,9 +316,18 @@ On the Pixel 8 gen enters at EL2, and its SMCs already pass through
    so the phone is never changed. The busybox guest reads the phone's
    `super` partition this way, with the link at HS-G4 (about 4.5 MB/s
    for the guest so far).
-5. **Android, then a real app's AppFunction**, as M4 did on QEMU. The
-   Cuttlefish images go to the phone's `userdata` partition, which erases
-   the phone's own Android data. Android
+5. **Android, then a real app's AppFunction.** Done. The Cuttlefish disk
+   (`cf_disk.py`, as an Android sparse image) is flashed to the phone's
+   `userdata` partition, which erases the phone's own Android data, and
+   gen boots with `gen.guest_disk=userdata`: the one partition gen may
+   write (`ufs::WRITABLE`). Android boots to `sys.boot_completed`, the
+   bridge attaches (about 8 minutes from `fastboot boot`, most of it disk
+   reads at about 4.5 MB/s), and "メモを追加して" on the phone goes
+   through gen's permission screen to `createNote` in the sample notes app
+   inside Android. The first boot after flashing took longer than an hour
+   (first-boot work on one CPU). Android runs headless; gen keeps the
+   screen. `adb shell guest stats|console|type` and `adb shell functions`
+   show what the guest does. Android
    runs headless; gen keeps the screen.
 
 `tools/qemu.py --guest-initrd BUNDLE` passes a bundle as the initial RAM
