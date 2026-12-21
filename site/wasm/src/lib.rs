@@ -30,6 +30,8 @@ mod a2ui;
 mod a2ui_process;
 #[path = "../../../kernel/src/a2ui_schema.rs"]
 mod a2ui_schema;
+#[path = "../../../kernel/src/anticipate.rs"]
+mod anticipate;
 #[path = "../../../kernel/src/contract.rs"]
 mod contract;
 #[path = "../../../kernel/src/device_functions.rs"]
@@ -52,6 +54,8 @@ mod permission;
 mod photo;
 #[path = "../../../kernel/src/registry.rs"]
 mod registry;
+#[path = "../../../kernel/src/signals.rs"]
+mod signals;
 #[path = "../../../kernel/src/store.rs"]
 mod store;
 

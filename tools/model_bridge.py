@@ -198,7 +198,28 @@ def fake_proved_cell(messages):
         "program": program, "proof": proof}})
 
 
+def fake_anticipate(messages):
+    """Proposals for notifications (kernel/src/anticipate.rs): a shopping
+    list when something runs out, a photo when one is asked for."""
+    signals = json.loads(messages[-1]["content"][len("Signals:"):])
+    proposals = []
+    for s in signals:
+        text = s["text"]
+        if "牛乳" in text or "買" in text:
+            proposals.append({"intent": "買い物リストを作って",
+                              "because": f"{s['from']} から「{text}」と届いたため", "signals": [s["id"]]})
+        elif "写真" in text:
+            proposals.append({"intent": "写真を撮って",
+                              "because": f"{s['from']} から写真を頼まれたため", "signals": [s["id"]]})
+        elif "milk" in text.lower():
+            proposals.append({"intent": "Make a shopping list",
+                              "because": f"{s['from']} says: {text}", "signals": [s["id"]]})
+    return json.dumps({"proposals": proposals[:3]}, ensure_ascii=False)
+
+
 def fake_complete(system, messages):
+    if system.startswith("You anticipate"):
+        return fake_anticipate(messages)
     if system.startswith("You write specs"):
         return fake_spec(messages)
     if system.startswith("You write proof-carrying Cells"):
@@ -301,7 +322,7 @@ def fake_complete(system, messages):
         action = json.loads(m.group(1))["action"]
         text = action.get("context", {}).get("text", "")
     else:
-        text = re.sub(r"^Intent \(typed by the user\): ", "", last)
+        text = re.sub(r"^Intent \([^)]*\): ", "", last)
 
     if action and action["name"] == "increment":
         count = int(action["context"].get("count", 0)) + 1

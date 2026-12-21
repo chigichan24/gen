@@ -79,6 +79,9 @@ pub fn run(
             match crate::debug_bridge::next_event() {
                 Some(crate::debug_bridge::Event::Tap(x, y)) => tap = Some((x, y)),
                 Some(crate::debug_bridge::Event::Text(line)) => intent = Some(Intent::Text(line)),
+                Some(crate::debug_bridge::Event::Notification(app, text)) => {
+                    crate::signals::post(&app, &text);
+                }
                 None => {}
             }
         }
@@ -89,6 +92,14 @@ pub fn run(
             }
         }
         let Some(intent) = intent else {
+            // Nothing asked: gen may propose something from what came in.
+            if let Some(generator) = generator.as_mut().filter(|_| crate::signals::fresh()) {
+                match generator.anticipate(&mut renderer) {
+                    Ok(true) => draw(&mut renderer, &mut gpu),
+                    Ok(false) => {}
+                    Err(e) => crate::println!("gen: anticipation: {e}"),
+                }
+            }
             continue;
         };
         let Some(generator) = generator.as_mut() else {
