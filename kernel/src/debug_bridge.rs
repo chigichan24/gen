@@ -356,6 +356,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   functions                 the Functions gen holds, and the provider's state
   guest stats|console [N]|type TEXT   the guest's time, disk, console
   ufs init [hsN|pwmN]|status|gpt N|cap N|read N LBA BLOCKS   the Pixel 8's storage, read-only
+  i2c BUS up|state|scan|read ADDR REG[/16] N|write ADDR REG[/16] BYTE..   the Pixel 8's I2C buses
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
 
@@ -480,6 +481,7 @@ impl Services for Commands<'_> {
             ["functions"] => text(functions_text()),
             #[cfg(feature = "board-pixel8")]
             ["ufs", rest @ ..] => text(ufs_command(rest)),
+            ["i2c", rest @ ..] => text(i2c_command(rest)),
             ["reboot", rest @ ..] => reboot(rest.first() == Some(&"bootloader")),
             [cmd, ..] => text(format!("{cmd}: not a gen command; run `adb shell help`")),
         }
@@ -588,6 +590,17 @@ fn guest_command(args: &[&str]) -> String {
         _ => String::from("guest stats | exits [N] | console [N] | type TEXT"),
     });
     result.unwrap_or_else(|| String::from("no guest"))
+}
+
+/// `i2c ...`: the Pixel 8's I2C buses (`zuma_i2c`).
+#[cfg(feature = "board-pixel8")]
+fn i2c_command(args: &[&str]) -> String {
+    crate::zuma_i2c::command(args)
+}
+
+#[cfg(not(feature = "board-pixel8"))]
+fn i2c_command(_: &[&str]) -> String {
+    String::from("i2c: only on the Pixel 8")
 }
 
 /// `ufs init`, `ufs gpt LUN`, `ufs cap LUN`, `ufs read LUN LBA BLOCKS`

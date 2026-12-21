@@ -81,6 +81,8 @@ mod vm;
 mod ufs;
 #[cfg(feature = "board-pixel8")]
 mod zuma;
+#[cfg(feature = "board-pixel8")]
+mod zuma_i2c;
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
