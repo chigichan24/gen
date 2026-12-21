@@ -272,8 +272,9 @@
     it works. The phone's CPU is newer than the one QEMU emulates (Armv9, with pointer
     authentication, SVE2 and MTE), so gen decides which of those features a guest may see.
     Android's disk images come from the phone's own storage: gen drives the phone's flash
-    itself and gives Android one partition as its disk. Booting takes minutes, not half an
-    hour, and most of that is still gen reading the disk.</p>
+    itself and gives Android one partition as its disk. gen also moves itself to the phone's
+    fastest core before starting anything. Android is ready for gen's calls a little over a
+    minute after the phone starts gen, and most of that is Android's own work.</p>
 </section>
 
 <nav class="pager">
