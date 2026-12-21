@@ -81,7 +81,8 @@ real MPIDR, which gen's GIC code needs. EL2 keeps gen's context on the
 core's EL2 stack while a guest runs, so every core can run one.
 
 On the Pixel 8, Android with five vCPUs (X3 + four A715) is ready to be
-called 69 s after `fastboot boot`, against 86 s with one.
+called 69 s after `fastboot boot`, against 86 s with one (the same build;
+later boot fixes brought it to 45 s, see Real hardware).
 `tools/qemu.py --smp N --gic 3` and `tools/conformance.py --smp N` try it
 on QEMU.
 
@@ -349,21 +350,20 @@ On the Pixel 8 gen enters at EL2, and its SMCs already pass through
    `userdata` partition, which erases the phone's own Android data, and
    gen boots with `gen.guest_disk=userdata`: the one partition gen may
    write (`ufs::WRITABLE`). Android boots to `sys.boot_completed`, the
-   bridge attaches within 80 s of `fastboot boot` (adb at 50 s; the
-   guest's own CPU time is most of the rest, its disk reads take about
-   6 s). gen moves itself to the SoC's fastest core (cpu@800, a
+   bridge attaches 45 s after `fastboot boot` returns: about 14 s of
+   that is the bootloader before gen starts, gen's own boot to USB takes
+   about 3 s (`adb shell boottimes` lists each step), and adb shows up
+   about 26 s in; Android's disk reads take about 6 s. gen moves itself to the SoC's fastest core (cpu@800, a
    Cortex-X3; `kernel/src/bigcore.rs`) before it starts anything, which
-   cut the guest's CPU time from 93 s to 36 s. The other cores run more
-   vCPUs (below): with five, Android is ready 69 s after `fastboot boot`
-   (86 s with one). Then "メモを追加して" on the phone goes
+   cut the guest's CPU time from 93 s to 36 s, and the other cores run
+   four more vCPUs (More than one core). Then "メモを追加して" on the phone goes
    through gen's permission screen to `createNote` in the sample notes app
    inside Android. The first boot after flashing takes about 7 minutes.
    The Cuttlefish disk declares the radios gen's guest lacks (NFC,
    Bluetooth, telephony, UWB, Thread) unavailable, or Android looks for
    their HALs every second. Android runs headless; gen keeps the
    screen. `adb shell guest stats|console|type` and `adb shell functions`
-   show what the guest does. Android
-   runs headless; gen keeps the screen.
+   show what the guest does; `guest exits` lists the exits gen handled.
 
 `tools/qemu.py --guest-initrd BUNDLE` passes a bundle as the initial RAM
 disk instead, which gen also looks in (`guest::load_from_initrd`).
