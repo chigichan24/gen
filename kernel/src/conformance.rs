@@ -202,6 +202,26 @@ fn run_op(op: &Value, renderer: &mut Renderer) -> Value {
                 Err(e) => json!({ "error": alloc::format!("{e}") }),
             }
         }
+        // A registry's bundle for `id`, checked as on a function fault
+        // (kernel/src/registry.rs); with "pull", also run its examples and
+        // install it, as after the user's "Use it".
+        "registry.check" | "registry.pull" => {
+            let id = op["id"].as_str().unwrap_or("");
+            match crate::registry::check(&op["bundle"].to_string(), id) {
+                Err(why) => json!({ "refused": why }),
+                Ok(c) if op["op"] == "registry.check" => json!({ "ok": {
+                    "publisher": c.origin.publisher, "kind": c.kind(), "digest": c.origin.digest,
+                    "examples": c.examples.len(), "grants": c.grants(),
+                }}),
+                Ok(c) => match crate::registry::run_examples(&c) {
+                    Err(why) => json!({ "refused": why }),
+                    Ok(_) => {
+                        crate::registry::install(c);
+                        json!({ "installed": id })
+                    }
+                },
+            }
+        }
         other => json!({ "error": String::from("unsupported op ") + other }),
     }
 }

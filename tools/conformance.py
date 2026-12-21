@@ -16,6 +16,8 @@ Suites:
                         without any provider
   provider-protocol     tools/provider_check.py run on the stub provider
   appfunctions-describe the same golden files, described for the model
+  registry              signed Function bundles (docs/registry.md): honest
+                        ones install, tampered ones are refused
 
 conformance/expected_failures.txt lists the cases gen fails today. The run
 fails on any other failure (a regression) and on any listed case that now
@@ -43,6 +45,7 @@ import xml.etree.ElementTree as ET
 import provider_check
 import camera_stub
 import provider_stub
+import registry
 
 try:
     import yaml
@@ -409,6 +412,78 @@ def gen_cases():
     return cases
 
 
+def registry_cases():
+    """Bundles built here and signed with a throwaway key: one honest, the
+    rest each broken in one way gen must notice (kernel/src/registry.rs)."""
+    import model_bridge  # noqa: PLC0415  the host's assembler
+    try:
+        code = model_bridge.assemble(model_bridge.DICE_CELL.replace("{BUG}", "nop")).hex()
+    except (RuntimeError, ValueError) as e:
+        return [Case("registry/all", [], lambda obs: None, skip=f"no assembler: {e}")]
+    seed, other = bytes(range(32)), bytes(range(1, 33))
+    dice = {"id": "dice#roll", "kind": "cell", "instructions": "Rolls a die. Result: {\"value\": 1..6}.",
+            "grants": ["clock#now"], "code": code}
+    example = [{"args": {}, "result": {"value": 4}, "exact": False}]
+
+    def bundle(function=dice, examples=example, key=seed, publisher="conformance"):
+        b = registry.make_bundle(function, examples, key, publisher)
+        b.pop("note")
+        return b
+
+    honest = bundle()
+    flipped = json.loads(json.dumps(honest))
+    flipped["function"]["code"] = ("ff" if code[:2] != "ff" else "00") + code[2:]
+    resigned_by_nobody = json.loads(json.dumps(flipped))
+    resigned_by_nobody["digest"] = registry.digest_of(resigned_by_nobody)
+    renamed = json.loads(json.dumps(honest))
+    renamed["publisher"]["name"] = "gen official"
+    foreign_key = json.loads(json.dumps(honest))
+    foreign_key["publisher"]["key"] = registry.public_key(other).hex()
+    proved = dict(dice, kind="proved", params=["total"], spec=None)
+    proved.pop("grants")
+
+    def case(name, ops, expect):
+        def grade(obs):
+            for i, (exp, got) in enumerate(zip(expect, obs)):
+                why = match(exp, got)
+                if why:
+                    return f"op {i}: {why} (observed {json.dumps(got)[:200]})"
+            return None if len(obs) >= len(expect) else f"only {len(obs)} results"
+        return Case("registry/" + name, ops, grade, provider="none")
+
+    check = lambda b, fid="dice#roll", op="registry.check": {"op": op, "id": fid, "bundle": b}  # noqa: E731
+    return [
+        case("honest_bundle_installs",
+             [check(honest), check(honest, op="registry.pull"),
+              {"op": "function.call", "id": "dice#roll", "args": {}},
+              {"op": "function.call", "id": "registry#settings", "args": {}}],
+             [{"ok": {"publisher": "conformance", "kind": "cell", "grants": ["clock#now"]}},
+              {"installed": "dice#roll"},
+              {"result": {"value": {"$type": "integer"}}},
+              {"result": {"mode": "ask", "pulled": [{"id": "dice#roll", "publisher": "conformance"}]}}]),
+        case("changed_code_is_refused", [check(flipped)], [{"refused": {"$contains": "digest"}}]),
+        case("changed_code_with_new_digest_is_refused", [check(resigned_by_nobody)],
+             [{"refused": {"$contains": "signature"}}]),
+        case("renamed_publisher_is_refused", [check(renamed)], [{"refused": {"$contains": "digest"}}]),
+        case("someone_elses_key_is_refused", [check(foreign_key)], [{"refused": {"$contains": "digest"}}]),
+        case("wrong_function_is_refused", [check(honest, fid="dice#rolls")],
+             [{"refused": {"$contains": "not dice#rolls"}}]),
+        case("unknown_grant_is_refused", [check(bundle(dict(dice, grants=["net#send"])))],
+             [{"refused": {"$contains": "net#send"}}]),
+        case("proved_cell_needs_its_proof", [check(bundle(proved))],
+             [{"refused": {"$contains": "proof"}}]),
+        case("no_examples_is_refused", [check(bundle(examples=[]))], [{"refused": {"$contains": "examples"}}]),
+        case("example_that_does_not_hold_is_refused",
+             [check(bundle(dict(dice, id="dice#d6"), [{"args": {}, "result": {"value": "four"}, "exact": False}]),
+                    fid="dice#d6", op="registry.pull"),
+              {"op": "function.call", "id": "dice#d6", "args": {}}],
+             [{"refused": {"$contains": "example 1"}}, {"error": {"$contains": "NotFound"}}]),
+        case("registries_can_be_turned_off",
+             [{"op": "function.call", "id": "registry#set", "args": {"mode": "off"}}],
+             [{"result": {"mode": "off"}}]),
+    ]
+
+
 def match(exp, got, path=""):
     if isinstance(exp, dict) and "$none" in exp:
         if not isinstance(got, list):
@@ -581,7 +656,7 @@ def main():
                     "builds it); use with -k provider")
     args = ap.parse_args()
 
-    cases = a2ui_cases() + metadata_cases() + gen_cases()
+    cases = a2ui_cases() + metadata_cases() + gen_cases() + registry_cases()
     if args.filter:
         cases = [c for c in cases if args.filter in c.name]
     if not args.no_build:
