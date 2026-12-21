@@ -755,7 +755,11 @@ fn permission_surface(package: &str, call: &Value, ja: bool) -> String {
     };
     let mut components = alloc::vec![
         json!({"id": "root", "component": "Column", "children": ["title", "app", "what", "note", "allow", "once", "deny"]}),
-        json!({"id": "title", "component": "Text", "text": t("# アプリの利用を許可しますか?", "# Allow this app?")}),
+        json!({"id": "title", "component": "Text", "text": if permission::SENSORS.contains(&package) {
+            t("# カメラの利用を許可しますか?", "# Allow the camera?")
+        } else {
+            t("# アプリの利用を許可しますか?", "# Allow this app?")
+        }}),
         json!({"id": "app", "component": "Text", "text": package}),
         json!({"id": "what", "component": "Text", "variant": "caption", "text": what}),
         json!({"id": "note", "component": "Text", "variant": "caption", "text": t(

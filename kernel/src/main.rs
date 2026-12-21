@@ -18,6 +18,7 @@ mod appfunctions;
 mod blk;
 #[cfg(feature = "board-pixel8")]
 mod bigcore;
+mod camera;
 mod board;
 mod cell;
 mod cells_builtin;
@@ -54,6 +55,7 @@ mod isolation;
 mod mmu;
 mod overlay;
 mod permission;
+mod photo;
 mod png;
 mod model;
 mod provider;
@@ -332,6 +334,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
 
     device_functions::register_all(function::registry());
     provider::attach(function::registry());
+    camera::init(function::registry());
     debug_bridge::mark("providers attached (the guest's hello, if any)");
     for f in function::registry().iter() {
         println!(
@@ -352,6 +355,8 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     conformance::boot();
 
     debug_bridge::init();
+    // On the phone the frame source comes over the bridge.
+    camera::attach_bridge(function::registry());
     debug_bridge::mark("the debug bridge (USB)");
     screen_log::progress("gen is starting");
     let gpu = gpu::Gpu::init(generator::SCREEN_WIDTH, generator::SCREEN_HEIGHT);

@@ -19,6 +19,8 @@
 //! localabstract:gen-model`, then `tools/model_bridge.py
 //! tcp:127.0.0.1:7001 fake`), and gen's Generator sends its JSON lines
 //! there (`model_link`). On the phone that is how gen reaches the model.
+//! A camera's frame source rides the same way on
+//! `localabstract:gen-camera` (`camera_link`, docs/camera.md).
 //!
 //! Coordinates are the screenshot's pixels: what `screencap` returns is
 //! what `input tap` takes, on QEMU and on a phone's full-resolution panel.
@@ -136,10 +138,12 @@ struct Bridge {
     session: Session,
     events: VecDeque<Event>,
     model: Rc<RefCell<Pipe>>,
+    /// The camera's frame source (`localabstract:gen-camera`, docs/camera.md).
+    camera: Rc<RefCell<Pipe>>,
 }
 
-/// The model stream's two directions, shared by the stream (the host's
-/// side) and `ModelLink` (the Generator's side).
+/// A line stream's two directions, shared by the stream (the host's side)
+/// and `PipeLink` (gen's side): the model's, and the camera's.
 #[derive(Default)]
 struct Pipe {
     /// Lines from the host, not yet read.
@@ -152,13 +156,13 @@ struct Pipe {
     generation: u32,
 }
 
-/// The host's end of the model link: an adb stream that stays open.
-struct ModelStream {
+/// The host's end of a line link: an adb stream that stays open.
+struct PipeStream {
     pipe: Rc<RefCell<Pipe>>,
     generation: u32,
 }
 
-impl Stream for ModelStream {
+impl Stream for PipeStream {
     fn next(&mut self, max: usize) -> Option<Vec<u8>> {
         let mut p = self.pipe.borrow_mut();
         if p.generation != self.generation {
@@ -176,7 +180,7 @@ impl Stream for ModelStream {
     }
 }
 
-impl Drop for ModelStream {
+impl Drop for PipeStream {
     fn drop(&mut self) {
         let mut p = self.pipe.borrow_mut();
         if p.generation == self.generation {
@@ -185,15 +189,20 @@ impl Drop for ModelStream {
     }
 }
 
-/// The Generator's end of the model link (`model::LineLink`).
-pub struct ModelLink(Rc<RefCell<Pipe>>);
+/// gen's end of a line link (`model::LineLink`).
+pub struct PipeLink(Rc<RefCell<Pipe>>);
 
 /// The model link over the bridge, if there is a bridge.
-pub fn model_link() -> Option<ModelLink> {
-    Some(ModelLink(bridge()?.model.clone()))
+pub fn model_link() -> Option<PipeLink> {
+    Some(PipeLink(bridge()?.model.clone()))
 }
 
-impl crate::model::LineLink for ModelLink {
+/// The camera's link over the bridge, if there is a bridge.
+pub fn camera_link() -> Option<PipeLink> {
+    Some(PipeLink(bridge()?.camera.clone()))
+}
+
+impl crate::model::LineLink for PipeLink {
     fn send_line(&mut self, line: &str) {
         let mut p = self.0.borrow_mut();
         p.outbound.extend_from_slice(line.as_bytes());
@@ -251,6 +260,7 @@ pub fn init() {
         session: Session::new(&banner),
         events: VecDeque::new(),
         model: Rc::new(RefCell::new(Pipe::default())),
+        camera: Rc::new(RefCell::new(Pipe::default())),
     };
     // A hang inside the monitor can't be reported over the bridge; let EL2
     // show on screen how far an SMC got (hyp.rs, host_smc).
@@ -284,7 +294,7 @@ pub fn service() {
     loop {
         incoming.clear();
         b.link.read(&mut incoming);
-        let mut commands = Commands { events: &mut b.events, model: &b.model };
+        let mut commands = Commands { events: &mut b.events, model: &b.model, camera: &b.camera };
         if incoming.is_empty() {
             b.session.pump(&mut out);
         } else {
@@ -298,11 +308,11 @@ pub fn service() {
             // The host has the answer to `reboot`; now do it.
             restart();
         }
-        // Queued model lines go out on the next pump.
-        let model_waiting = {
-            let m = b.model.borrow();
-            m.open && !m.outbound.is_empty()
-        };
+        // Queued model and camera lines go out on the next pump.
+        let model_waiting = [&b.model, &b.camera].iter().any(|pipe| {
+            let p = pipe.borrow();
+            p.open && !p.outbound.is_empty()
+        });
         if !b.session.busy() && !model_waiting || counter().0 - start > 2 * freq {
             return;
         }
@@ -318,6 +328,7 @@ pub fn next_event() -> Option<Event> {
 struct Commands<'a> {
     events: &'a mut VecDeque<Event>,
     model: &'a Rc<RefCell<Pipe>>,
+    camera: &'a Rc<RefCell<Pipe>>,
 }
 
 fn text(s: impl Into<String>) -> Option<Box<dyn Stream>> {
@@ -355,15 +366,20 @@ impl Services for Commands<'_> {
             // `adb reboot [bootloader]`.
             return reboot(mode == "bootloader");
         }
-        if service == "localabstract:gen-model" {
-            let mut p = self.model.borrow_mut();
+        let pipe = match service {
+            "localabstract:gen-model" => Some(self.model),
+            "localabstract:gen-camera" => Some(self.camera),
+            _ => None,
+        };
+        if let Some(pipe) = pipe {
+            let mut p = pipe.borrow_mut();
             p.generation = p.generation.wrapping_add(1);
             p.open = true;
-            // A request half sent to an earlier host is lost; the
-            // Generator's wait for it ends when that host goes away.
+            // A request half sent to an earlier host is lost; the wait
+            // for it ends when that host goes away.
             p.inbound.clear();
             p.outbound.clear();
-            return Some(Box::new(ModelStream { pipe: self.model.clone(), generation: p.generation }));
+            return Some(Box::new(PipeStream { pipe: pipe.clone(), generation: p.generation }));
         }
         let line = service.strip_prefix("shell:").or_else(|| service.strip_prefix("exec:"))?;
         let args = words(line);

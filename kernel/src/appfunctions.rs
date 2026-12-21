@@ -37,6 +37,9 @@ pub mod code {
     pub const INVALID_ARGUMENT: u32 = 1001;
     pub const DISABLED: u32 = 1002;
     pub const FUNCTION_NOT_FOUND: u32 = 1003;
+    /// The system could not do it (`ERROR_SYSTEM_ERROR`): here, a device
+    /// such as the camera is not there or failed.
+    pub const SYSTEM_ERROR: u32 = 2000;
     pub const APP_UNKNOWN_ERROR: u32 = 3000;
 }
 

@@ -198,7 +198,10 @@ impl Registry {
     pub fn subject(function: &Function) -> (String, Kind) {
         match &function.implementation {
             Implementation::External { package } => (package.clone(), Kind::App),
-            Implementation::Device(_) => (String::from(package_of(&function.id)), Kind::Core),
+            Implementation::Device(_) => {
+                let package = package_of(&function.id);
+                (String::from(package), permission::device_kind(package))
+            }
             Implementation::Cell { .. } | Implementation::ProvedCell { .. } => {
                 (String::from(package_of(&function.id)), Kind::Generated)
             }

@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use serde_json::{json, Value};
 
 use crate::function::{registry, Error, Function, Implementation, Param, Registry, Type};
-use crate::permission::{self, Entry, Kind};
+use crate::permission::{self, Entry};
 use crate::timer;
 
 pub fn register_all(registry: &mut Registry) {
@@ -77,7 +77,7 @@ fn register_permissions(target: &mut Registry) {
             let mut packages: Vec<String> = Vec::new();
             for f in r.iter() {
                 let (package, kind) = Registry::subject(f);
-                if kind == Kind::App && !packages.contains(&package) {
+                if permission::asks_first(kind) && !packages.contains(&package) {
                     packages.push(package);
                 }
             }

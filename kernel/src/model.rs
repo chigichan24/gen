@@ -140,6 +140,11 @@ impl HostLink {
         Rc::new(RefCell::new(HostLink { console, next_id: 1, sent: String::new() }))
     }
 
+    /// Is the other end there now?
+    pub fn connected(&self) -> bool {
+        self.console.connected()
+    }
+
     pub fn request(&mut self, request: Value) -> Result<Value, String> {
         self.request_within(request, None)
     }

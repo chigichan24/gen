@@ -2,11 +2,12 @@
 //! for an external provider (messages are lines of JSON), and for the
 //! debug bridge (raw bytes; `debug_bridge.rs`).
 //!
-//! The debug bridge's console is told apart by its bus: QEMU is started
-//! with `virtio-serial-device,max_ports=1` for it (`tools/qemu.py
-//! --bridge`), and every other bus keeps QEMU's default of 31 ports. The
-//! host links are counted without it, so adding the bridge does not move
-//! them.
+//! The debug bridge's console and the camera's are told apart by their
+//! bus: QEMU is started with `virtio-serial-device,max_ports=1` for the
+//! bridge (`tools/qemu.py --bridge`) and `max_ports=2` for the camera
+//! (`--camera`), and every other bus keeps QEMU's default of 31 ports. The
+//! host links are counted without them, so adding either does not move
+//! the others.
 
 use alloc::alloc::{alloc_zeroed, Layout};
 use alloc::string::String;
@@ -21,18 +22,31 @@ const RX_COUNT: u16 = 16;
 /// fills it in for every bus, and offers the multiport feature only when
 /// it is more than one.
 const CONFIG_MAX_NR_PORTS: usize = 4;
-/// The bus size that marks the debug bridge's console.
-const BRIDGE_PORTS: u32 = 1;
 
-fn is_bridge(device: &Device) -> bool {
-    device.config(CONFIG_MAX_NR_PORTS) == BRIDGE_PORTS
+/// What a console is for, by the size of its bus.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// A host link: the model, then the external provider.
+    Host,
+    /// The debug bridge (`max_ports=1`).
+    Bridge,
+    /// A camera's frame source (`max_ports=2`, docs/camera.md).
+    Camera,
 }
 
-/// The `n`th console with (`bridge`) or without the bridge mark.
-fn find(n: usize, bridge: bool) -> Option<Device> {
+fn role(device: &Device) -> Role {
+    match device.config(CONFIG_MAX_NR_PORTS) {
+        1 => Role::Bridge,
+        2 => Role::Camera,
+        _ => Role::Host,
+    }
+}
+
+/// The `n`th console with this role.
+fn find(n: usize, wanted: Role) -> Option<Device> {
     (0..)
         .map_while(|i| Device::find_nth(DEVICE_CONSOLE, i))
-        .filter(|d| is_bridge(d) == bridge)
+        .filter(|d| role(d) == wanted)
         .nth(n)
 }
 
@@ -53,12 +67,17 @@ impl Console {
     /// The `n`th console in QEMU command-line order. The second one, if
     /// present, is the external provider link (docs/providers.md).
     pub fn init_nth(n: usize) -> Option<Console> {
-        Self::open(find(n, false)?)
+        Self::open(find(n, Role::Host)?)
     }
 
     /// The debug bridge's console, if QEMU was given one.
     pub fn init_bridge() -> Option<Console> {
-        Self::open(find(0, true)?)
+        Self::open(find(0, Role::Bridge)?)
+    }
+
+    /// The camera's console, if QEMU was given one.
+    pub fn init_camera() -> Option<Console> {
+        Self::open(find(0, Role::Camera)?)
     }
 
     fn open(device: Device) -> Option<Console> {

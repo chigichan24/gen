@@ -12,6 +12,8 @@
 //!   the user revoked them.
 //! - An app's package (an AppFunction behind the external provider) runs
 //!   only after the user allowed it, always or only this time.
+//! - So does a sensor's (the camera): a device Function, but one that sees
+//!   the world around the user (GrapheneOS asks for sensors too).
 //! - Only an answer the user tapped on the system surface can allow
 //!   anything. The model draws every other surface and can only revoke.
 //!
@@ -50,6 +52,22 @@ pub enum Kind {
     Generated,
     /// An existing app's AppFunction, run outside gen.
     App,
+    /// A device Function that reads a sensor (`SENSORS`).
+    Sensor,
+}
+
+/// gen's own packages that read a sensor: they ask the user first, like
+/// an app.
+pub const SENSORS: [&str; 1] = ["camera"];
+
+/// The kind of a device Function of `package`.
+pub fn device_kind(package: &str) -> Kind {
+    if SENSORS.contains(&package) { Kind::Sensor } else { Kind::Core }
+}
+
+/// Does this kind wait for the user's yes before its first call?
+pub fn asks_first(kind: Kind) -> bool {
+    matches!(kind, Kind::App | Kind::Sensor)
 }
 
 /// What may happen to a call right now.
@@ -123,7 +141,7 @@ impl Entry {
             (Entry::Denied, _) => Verdict::Denied,
             (Entry::Allowed | Entry::Once, _) => Verdict::Run,
             (Entry::Unset, Kind::Core | Kind::Generated) => Verdict::Run,
-            (Entry::Unset, Kind::App) => Verdict::Ask,
+            (Entry::Unset, Kind::App | Kind::Sensor) => Verdict::Ask,
         }
     }
 
@@ -227,9 +245,10 @@ mod proofs {
     const ACTIONS: [&str; 5] = [ALLOW, ALLOW_ONCE, DENY, "gen_permission_allow ", "home"];
 
     fn any_kind() -> Kind {
-        match kani::any::<u8>() % 3 {
+        match kani::any::<u8>() % 4 {
             0 => Kind::Core,
             1 => Kind::Generated,
+            2 => Kind::Sensor,
             _ => Kind::App,
         }
     }
@@ -283,9 +302,10 @@ mod proofs {
         kani::cover!(answers == 3);
     }
 
-    /// An app's Function never runs unless the user allowed its package on
-    /// the system surface, whatever else happened before: other packages'
-    /// prompts, revocations, requests ending. Starts from a new device.
+    /// An app's or a sensor's Function never runs unless the user allowed
+    /// its package on the system surface, whatever else happened before:
+    /// other packages' prompts, revocations, requests ending. Starts from a
+    /// new device.
     #[kani::proof]
     #[kani::unwind(6)]
     fn apps_run_only_with_the_users_yes() {
@@ -297,8 +317,9 @@ mod proofs {
             user_allowed |= allowed;
         }
         let permissions: bool = kani::any();
-        let verdict = entry.verdict(Kind::App, permissions);
-        kani::cover!(verdict == Verdict::Run);
+        let kind = if kani::any() { Kind::App } else { Kind::Sensor };
+        let verdict = entry.verdict(kind, permissions);
+        kani::cover!(verdict == Verdict::Run && kind == Kind::Sensor);
         kani::cover!(verdict == Verdict::Ask);
         kani::cover!(verdict == Verdict::Denied);
         if verdict == Verdict::Run {
@@ -367,7 +388,19 @@ mod proofs {
         let permissions: bool = kani::any();
         let verdict = Entry::Unset.verdict(kind, permissions);
         kani::cover!(kind == Kind::Generated);
-        assert!((verdict == Verdict::Run) == (kind != Kind::App));
+        kani::cover!(kind == Kind::Sensor && verdict == Verdict::Ask);
+        assert!((verdict == Verdict::Run) == !asks_first(kind));
         assert!(verdict != Verdict::Denied);
+    }
+
+    /// The camera is a sensor, so it asks first; the clock does not.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn the_camera_asks_first() {
+        let kind = device_kind("camera");
+        kani::cover!(Entry::Unset.verdict(kind, false) == Verdict::Ask, "a new device asks before the first photo");
+        assert!(asks_first(kind));
+        assert!(!asks_first(device_kind("clock")));
+        assert!(!asks_first(device_kind(PERMISSIONS)));
     }
 }
