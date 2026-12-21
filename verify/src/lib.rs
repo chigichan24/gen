@@ -162,6 +162,34 @@ mod develop_tests {
         assert!(develop(&pack(&px, w, stride), raw, 5, 2).is_err());
         assert!(develop(&pack(&px, w, stride), raw, 0, 2).is_err());
     }
+
+    /// A frame whose green steps from `low` to `high` across a ramp
+    /// `blur` cells wide, in the middle.
+    fn edge(w: usize, h: usize, low: u16, high: u16, blur: usize) -> Vec<u16> {
+        let mut px = flat(w, h, 64, 64, 64);
+        for y in 0..h {
+            for x in 0..w {
+                if (x % 2) == (y % 2) {
+                    let c = (x / 2) as i64 - (w / 4) as i64;
+                    let t = (c + blur as i64 / 2).clamp(0, blur as i64);
+                    px[y * w + x] = low + ((high - low) as i64 * t / blur.max(1) as i64) as u16;
+                }
+            }
+        }
+        px
+    }
+
+    #[test]
+    fn a_sharper_edge_scores_higher() {
+        let (w, h, stride) = (64, 32, 80);
+        let raw = Raw10 { width: w as u32, height: h as u32, stride: stride as u32 };
+        let score = |px: &[u16]| sharpness(&pack(px, w, stride), raw).unwrap();
+        assert_eq!(score(&flat(w, h, 300, 200, 100)), 0);
+        let sharp = score(&edge(w, h, 100, 900, 1));
+        let soft = score(&edge(w, h, 100, 900, 8));
+        assert!(sharp > soft && soft > 0, "{sharp} {soft}");
+        assert!(sharpness(&pack(&flat(w, h, 1, 1, 1), w, stride)[..100], raw).is_err());
+    }
 }
 
 #[path = "../../kernel/src/goodix_proto.rs"]

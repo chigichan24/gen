@@ -125,6 +125,35 @@ pub fn develop(data: &[u8], raw: Raw10, out_w: u32, out_h: u32) -> Result<Vec<u8
     Ok(out)
 }
 
+/// How sharp the middle of a frame is, for focusing: the sum of squared
+/// differences between neighbouring cells' green over the central half of
+/// the frame (each way). Larger is sharper; only comparable between frames
+/// of one scene and exposure.
+pub fn sharpness(data: &[u8], raw: Raw10) -> Result<u64, &'static str> {
+    raw.check(data.len())?;
+    let (cells_w, cells_h) = (raw.width as usize / 2, raw.height as usize / 2);
+    let green = |cx: usize, cy: usize| -> i64 {
+        (raw.pixel(data, cx * 2, cy * 2) + raw.pixel(data, cx * 2 + 1, cy * 2 + 1)) as i64
+    };
+    let (x0, x1) = (cells_w / 4, cells_w - cells_w / 4);
+    let (y0, y1) = (cells_h / 4, cells_h - cells_h / 4);
+    let mut sum = 0u64;
+    for cy in y0..y1 {
+        for cx in x0..x1 {
+            let g = green(cx, cy);
+            if cx + 1 < cells_w {
+                let d = green(cx + 1, cy) - g;
+                sum += (d * d) as u64;
+            }
+            if cy + 1 < cells_h {
+                let d = green(cx, cy + 1) - g;
+                sum += (d * d) as u64;
+            }
+        }
+    }
+    Ok(sum)
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;
