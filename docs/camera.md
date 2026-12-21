@@ -116,20 +116,43 @@ PMIC) GPIOs 3, 1 and 0. The sensor clocks are CMU_TOP's CIS_CLK0/1/3
 (mux 0x26041010.., divider 0x26041810.., gate 0x26042038..).
 
 Steps, each checked on the phone over adb (`adb shell i2c ...`,
-`kernel/src/zuma_i2c.rs`):
+`adb shell campower ...`; `kernel/src/zuma_i2c.rs`,
+`kernel/src/zuma_camera.rs`):
 
-1. I2C works: read the USB-C controller (always powered) on hsi2c_11.
-2. Power the SLG51002 and read it back.
-3. Power one sensor, start its clock, release reset, read its chip id.
+1. Done: I2C works. The USB-C controller (always powered) on hsi2c_11
+   answers 0x25 with its vendor and product id, `6a 0b 59 77`.
+2. Done: `campower pmic` powers the SLG51002. S2MPG15 is reached through
+   the same ACPM channel as the main PMIC, on bus 1 (block 1 regulators,
+   block 0x0C GPIOs; GPIOn_SET is 0x08 + n, 0x60 = output high). LDO12S
+   ("CAMIO", register 0x3A) at 1.85 V, then GPIOs bb, buck, cs with
+   2, 2 and 10 ms waits; the chip then answers with id bytes `03 31 b1`
+   (revision AB).
+3. Done: `campower sensor wide|main|front` sets the SLG51002 LDOs to the
+   device tree's voltages (1.2 V + 10 mV x selector on LDO1-5, 0.4 V +
+   5 mV x selector on LDO6-8; enables in 0x110D), follows the sensor's
+   power-up order, forces its CIS_CLK gate on (the boot leaves the mux on
+   the 26 MHz oscillator, divider 1) and releases reset. All three answer:
+
+   | Camera | Id register | Read | Sensor |
+   | --- | --- | --- | --- |
+   | Ultra wide, i2c3 0x1a | 0x0016 | `03 86` | Sony IMX386 |
+   | Main, i2c1 0x3d | 0x0000 | `08 ef` | Samsung GN2 (S5KGN2) |
+   | Front, i2c2 0x10 | 0x0000 | `30 a1` | Samsung 3J1 (S5K3J1) |
+
+   Also on those buses: EEPROMs (i2c3 0x50, i2c2 0x51) and the main
+   camera's lens or OIS parts (i2c1 0x0c, i2c3 0x0f).
 4. Stream: the MIPI CSI-2 receiver (CSIS) writes RAW frames to memory.
+   Prior art: omamobile's mainline Linux for the Pixel 7 Pro
+   (`drivers/media/platform/samsung/gs201-csis`, CSIS + WDMA to memory
+   without the ISP; `drivers/media/i2c/s5kgn1.c`, which also knows the
+   S5K3J1).
 5. Develop RAW to RGB in gen and hand it to `camera#capture` as a frame
    source inside gen.
 
 ## Next
 
-- A sensor driver on the Pixel 8. The camera there (Tensor G3's ISP and
-  sensors) has no public driver; it replaces the frame source, not the
-  Functions.
+- Steps 4 and 5 above on the Pixel 8. They replace the frame source, not
+  the Functions.
 - Lean, where gen-camera's Functions are published: Cells that use the
   camera go to gen-registry like any other, with their proofs (see the
   registry's format). The camera Functions themselves are device Functions

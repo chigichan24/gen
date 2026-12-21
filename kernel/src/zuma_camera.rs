@@ -108,7 +108,8 @@ fn slg_ldo_on(n: usize) -> Result<String, String> {
     let en = slg_read(SLG_LDO_ENABLE, 1)?[0];
     slg_write(SLG_LDO_ENABLE, en | 1 << (n - 1))?;
     let mut status = 0;
-    for _ in 0..20 {
+    // LDO8 once needed more than 2 ms.
+    for _ in 0..100 {
         delay_us(100);
         status = slg_read(vsel + SLG_STATUS, 1)?[0];
         if status & SLG_VOUT_OK != 0 {
