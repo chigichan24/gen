@@ -62,18 +62,41 @@ pub fn early_smc_probe() {
     crate::println!("gen: early SMC through EL2: SMCCC_VERSION -> {:#x}", r[0]);
 }
 
-/// Bisect which part of gen's start breaks SMCs on the Pixel 8: ask the
-/// monitor its version again after `stage`. The line naming the stage is
-/// on screen before the call, so a hang shows where it happened. Only on
-/// the Pixel 8; a no-op elsewhere.
-pub fn smc_probe(stage: &str) {
-    if !cfg!(feature = "board-pixel8") || !crate::hyp::available() {
-        return;
+/// Note that gen's boot reached `stage`, with the time since the SoC came
+/// out of reset (the physical counter), for `adb shell boottimes`. Cheap:
+/// no output, nothing drawn.
+pub fn mark(stage: &'static str) {
+    let c: u64;
+    // SAFETY: reading the physical counter has no side effects.
+    unsafe { core::arch::asm!("isb", "mrs {}, cntpct_el0", out(reg) c) };
+    // SAFETY: only gen's core marks, during its boot.
+    unsafe {
+        let m = &mut *(&raw mut MARKS);
+        if m.1 < m.0.len() {
+            m.0[m.1] = (stage, c);
+            m.1 += 1;
+        }
     }
-    crate::println!("smc probe: after {stage} ...");
-    crate::screen_log::show("smc probe", false);
-    let r = crate::hyp::smc([0x8000_0000, 0, 0, 0, 0]);
-    crate::println!("smc probe: after {stage}: {:#x}", r[0]);
+}
+
+static mut MARKS: ([(&str, u64); 32], usize) = ([("", 0); 32], 0);
+
+fn boottimes() -> String {
+    let f: u64;
+    // SAFETY: reading the counter frequency has no side effects.
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
+    // SAFETY: written only during boot, before the bridge answers.
+    let m = unsafe { &*(&raw const MARKS) };
+    let mut prev = None;
+    m.0[..m.1]
+        .iter()
+        .map(|&(stage, c)| {
+            let line = format!("{:>8} ms (+{:>6} ms) {stage}", c * 1000 / f, prev.map_or(0, |p: u64| (c - p) * 1000 / f));
+            prev = Some(c);
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Something the host asked gen's shell to do.
@@ -311,6 +334,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   input tap X Y             tap at screencap pixel (X, Y)
   input text TEXT           type a line, as on the serial console
   dmesg | logcat            the kernel log (the last 16 KiB)
+  boottimes                 how long each step of gen's boot took
   getprop [NAME]            device properties
   peek ADDR [WORDS]         read 32-bit words (hex)
   poke ADDR VALUE           write one 32-bit word
@@ -375,6 +399,7 @@ impl Services for Commands<'_> {
                 log.retain(|&b| b != b'\r');
                 Some(Box::new(Bytes::new(log)))
             }
+            ["boottimes"] => text(boottimes()),
             ["getprop"] => text(props().iter().map(|(k, v)| format!("[{k}]: [{v}]")).collect::<Vec<_>>().join("\n")),
             ["getprop", name] => text(props().into_iter().find(|(k, _)| k == name).map(|(_, v)| v).unwrap_or_default()),
             ["peek", addr, rest @ ..] => {

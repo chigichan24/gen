@@ -190,6 +190,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     // On the core gen moved to (bigcore.rs), the bootloader's arguments.
     #[cfg(feature = "board-pixel8")]
     let (device_tree, loaded_at, moved) = bigcore::arrived(device_tree, loaded_at);
+    debug_bridge::mark("kmain");
     println!("gen: hello from the kernel");
     #[cfg(feature = "board-pixel8")]
     if moved {
@@ -228,7 +229,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
 
     exceptions::init();
     mmu::init(guest_gibs);
-    debug_bridge::smc_probe("the MMU");
+    debug_bridge::mark("the MMU");
     // A guest bundle may come after gen's own image (a phone's boot image:
     // the Pixel 8's bootloader passes only the board's ramdisks under
     // `fastboot boot`) or as the initial RAM disk (QEMU); copy it into guest
@@ -269,14 +270,14 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
 
     gic::init();
     println!("gen: interrupt controller GICv{}", gic::version());
-    debug_bridge::smc_probe("the GIC");
+    debug_bridge::mark("the GIC");
     timer::init();
     irq::enable();
     while timer::ticks() < 3 {
         // SAFETY: sleeps until the next interrupt.
         unsafe { asm!("wfi") };
     }
-    debug_bridge::smc_probe("the timer and interrupts");
+    debug_bridge::mark("the timer and interrupts");
     println!(
         "gen: timer ticked {} times at {} Hz (timer: {})",
         timer::ticks(),
@@ -295,7 +296,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     );
     println!("gen: running Cell 'hello'");
     println!("gen: -> {}", cell::run(cells_builtin::hello(), &[]));
-    debug_bridge::smc_probe("a Cell at EL0");
+    debug_bridge::mark("a Cell at EL0");
     isolation_self_test();
     // A guest has the virtual timer, so gen must tick with the physical one.
     let tick_physical = matches!(board::TIMER, board::Timer::Physical { .. });
@@ -304,7 +305,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     }
     if hyp::available() && tick_physical {
         hyp::init();
-    debug_bridge::smc_probe("hyp::init");
+    debug_bridge::mark("hyp::init");
         println!("gen: hypervisor at EL2, guest RAM {:#x}..{:#x}", isolation::GUEST_RAM_START, isolation::GUEST_RAM_END);
         if mmu::guest_gibs() > 0 {
             println!(
@@ -314,11 +315,12 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
             );
         }
         vm::self_test();
-    debug_bridge::smc_probe("the guest self test");
+    debug_bridge::mark("the guest self test");
         // The other cores, as workers (smp.rs).
         if smp::start_workers() > 0 {
             smp::self_test();
         }
+        debug_bridge::mark("workers");
         gic::enable(vm::TIMER_IRQ);
         gic::enable(gic::KICK);
         // `gen.guest=off`: everything but the guest (for bisecting).
@@ -327,11 +329,12 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
         } else {
             println!("gen: gen.guest=off, not booting the guest");
         }
-    debug_bridge::smc_probe("boot_guest");
+    debug_bridge::mark("boot_guest");
     }
 
     device_functions::register_all(function::registry());
     provider::attach(function::registry());
+    debug_bridge::mark("providers attached (the guest's hello, if any)");
     for f in function::registry().iter() {
         println!(
             "gen: function {} ({} params, returns {:?}): {}",
@@ -351,13 +354,13 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     conformance::boot();
 
     debug_bridge::init();
-    debug_bridge::smc_probe("the debug bridge (USB)");
+    debug_bridge::mark("the debug bridge (USB)");
     if board::FRAMEBUFFER.is_some() {
         screen_log::show("gen is starting", false);
     }
     let gpu = gpu::Gpu::init(generator::SCREEN_WIDTH, generator::SCREEN_HEIGHT);
     let input = gpu.as_ref().and_then(|g| input::Input::init(g.width, g.height));
-    debug_bridge::smc_probe("the display and touch");
+    debug_bridge::mark("the display and touch");
     #[cfg(feature = "board-pixel8")]
     {
         // Touch and USB work now: go straight to the home screen (the log
