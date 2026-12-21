@@ -2,6 +2,7 @@
 """Bring up one Pixel 8 camera receive path over gen's debug bridge.
 
     tools/csis_bringup.py --phy PHY.bin --link 0 [--lanes 4] [--rate 1440]
+    tools/csis_bringup.py --phy PHY.bin --all [--state-only]   (find the link)
                           [--width 4080 --height 3072] [--state-only]
 
 Everything goes through `adb shell peek/poke/pmu-poke` on a phone running
@@ -180,6 +181,30 @@ def phy_on(sections, link, lanes, rate):
     time.sleep(0.001)
 
 
+# Every PHY slave in the phone's DT (offset, data lanes; 0 = clock lane only).
+SLAVES = [(0x1200, 4), (0x1700, 4), (0x2200, 4), (0x2700, 4), (0x2C00, 0),
+          (0x3100, 4), (0x3600, 0), (0x3700, 4), (0x3C00, 0)]
+
+
+def phy_all_on(sections, rate):
+    """Every slave out of reset and on (clock lane, then its data lanes), for
+    finding a sensor's link when the wiring is unknown."""
+    ops, rows, lo, hi = sections[0]
+    cols = [r for r in rows if r[0] <= rate][-1][1:]
+    if peek(PMU_PHY_ISO) & 1 == 0:
+        alias = (PMU_PHY_ISO & ~0xFFFF) | (PMU_PHY_ISO & 0x3FFF) | 0xC000
+        print("smc:", shell("smc", "0x82000504", hex(alias), "1", "0"))
+        if peek(PMU_PHY_ISO) & 1 == 0:
+            sys.exit("DC-PHY isolation still on")
+    update(SYSREG_RESET, 0x1FF, 0x1FF)
+    run_block(ops, cols, 0, BIAS)
+    for off, lanes in SLAVES:
+        clk = PHY + off
+        run_block(ops, cols, 2, clk)
+        for i in range(lanes):
+            run_block(ops, cols, 1, clk + LANE * (i + 1))
+
+
 def link_on(link, lanes, width, height):
     b = link_base(link)
     poke(b + CMN_CTRL, peek(b + CMN_CTRL) | 2)  # soft reset
@@ -205,7 +230,8 @@ def main():
     global ADB
     ap = argparse.ArgumentParser()
     ap.add_argument("--phy")
-    ap.add_argument("--link", type=int, required=True)
+    ap.add_argument("--link", type=int, default=0)
+    ap.add_argument("--all", action="store_true", help="every PHY slave and all 12 links at once")
     ap.add_argument("--lanes", type=int, default=4)
     ap.add_argument("--rate", type=int, default=1440, help="Mbps a lane")
     ap.add_argument("--width", type=int, default=4080)
@@ -219,6 +245,19 @@ def main():
         sys.exit("--link is 0..11")
     if peek(PD_ISPFE_STATUS) & 1 == 0:
         sys.exit("the ISP-FE power domain is off")
+    if args.all:
+        if args.state_only:
+            for n in range(12):
+                b = link_base(n)
+                r = peek(b, 12)
+                print(f"link {n:2}: CMN {r[1]:#x} SRC0 {r[5]:#x} SRC1 {r[7]:#x} FS {r[9]:#x} FE {r[11]:#x} "
+                      f"frames {peek(b + FRM_CNT(0))} last pkt {peek(b + 0x6A0):#x}")
+            return
+        phy_all_on(load_phy(args.phy), args.rate)
+        for n in range(12):
+            link_on(n, args.lanes, args.width, args.height)
+        print("all slaves and links on")
+        return
     if args.state_only:
         state(args.link)
         return
