@@ -57,6 +57,8 @@ pub struct Generator {
     /// gen asked once, since boot, to read notifications and the user did
     /// not answer: it does not ask again until the next boot.
     anticipation_asked: bool,
+    /// The model failed on the last look: not before this tick again.
+    anticipation_retry: u64,
 }
 
 /// Function calls held back until the user answers a registry's offer.
@@ -114,6 +116,7 @@ impl Generator {
             build_here: Vec::new(),
             proposing: None,
             anticipation_asked: false,
+            anticipation_retry: 0,
         }
     }
 
@@ -895,7 +898,12 @@ impl Generator {
     /// Functions here: nothing runs until the user taps a proposal.
     /// Returns whether the screen changed.
     pub fn anticipate(&mut self, renderer: &mut Renderer) -> Result<bool, String> {
-        if !signals::fresh() || self.asking.is_some() || self.pending.is_some() || self.offering.is_some() {
+        if !signals::fresh()
+            || self.asking.is_some()
+            || self.pending.is_some()
+            || self.offering.is_some()
+            || crate::timer::ticks() < self.anticipation_retry
+        {
             return Ok(false);
         }
         if !registry().to_ask(signals::LIST).is_empty() {
@@ -924,7 +932,8 @@ impl Generator {
     /// Read the new notifications through `notifications#list`, the
     /// permission check included, and show what the model proposes.
     fn propose(&mut self, renderer: &mut Renderer) -> Result<bool, String> {
-        let args = json!({ "since": signals::considered() }).to_string();
+        let before = signals::considered();
+        let args = json!({ "since": before }).to_string();
         let read = registry().call(signals::LIST, &args);
         signals::consider_all();
         let found = match read {
@@ -938,7 +947,16 @@ impl Generator {
             return Ok(false);
         }
         let message = Message { role: "user", content: anticipate::request(&found) };
-        let reply = self.backend.complete(anticipate::SYSTEM_PROMPT, core::slice::from_ref(&message))?;
+        let reply = match self.backend.complete(anticipate::SYSTEM_PROMPT, core::slice::from_ref(&message)) {
+            Ok(reply) => reply,
+            Err(e) => {
+                // No model now: these notifications wait for the next
+                // look instead of being lost.
+                signals::reconsider(before);
+                self.anticipation_retry = crate::timer::ticks() + ANTICIPATION_RETRY_TICKS;
+                return Err(e);
+            }
+        };
         let proposals = anticipate::parse(&reply, &found);
         crate::println!("gen: anticipation: {} signal(s), {} proposal(s)", found.len(), proposals.len());
         if proposals.is_empty() {
@@ -990,6 +1008,8 @@ enum ProposalTap {
 }
 
 const PROPOSAL: &str = "gen_proposal";
+/// How long anticipation waits after the model failed.
+const ANTICIPATION_RETRY_TICKS: u64 = 30 * crate::timer::TICK_HZ;
 const PROPOSAL_DISMISS: &str = "gen_proposal_dismiss";
 
 /// What a tap or a line typed means while proposals are on screen. Only a

@@ -56,7 +56,9 @@ marked *enforced* are in the code today.
    when nothing comes back. gen asks to read notifications once per boot;
    "Don't allow" is remembered. *Enforced*.
 6. **Each signal is read once.** Anticipation reads only what came in
-   since it last looked. *Enforced*: `signals::considered`.
+   since it last looked; if the model could not be reached, the same
+   notifications are tried again 30 seconds later instead of being lost.
+   *Enforced*: `signals::considered`, `signals::reconsider`.
 7. **The closer to the body, the closer to the device.** Today signals go
    to whichever model backend gen uses, and the prompt says so. Step 2
    signals should go only to an on-device model, and step 3 signals must
@@ -130,8 +132,9 @@ inbox).
 
 ## Next steps
 
-1. **Android apps' notifications on the Pixel 8**: built (gen-AppFunctions
-   reads `dumpsys notification`); not yet tried on the phone.
+1. **Android apps' notifications on the Pixel 8**: works. An app in the
+   Android guest posts a notification (`cmd notification post`), gen
+   gets it about 5 s later, asks, and proposes about 2 s after "Allow".
 2. **Mail and calendar** as their own sources (their own packages and
    permissions), through an app's AppFunctions or a connector.
 3. **Learning from "Not now"**, kept on the device: what the user declines

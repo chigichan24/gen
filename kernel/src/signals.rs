@@ -100,6 +100,13 @@ pub fn fresh_texts() -> Vec<String> {
     inbox.items.iter().filter(|n| n.id > inbox.considered).map(|n| format!("{} {}", n.app, n.text)).collect()
 }
 
+/// Anticipation could not finish: the notifications after `id` are new
+/// again for its next look.
+pub fn reconsider(id: u64) {
+    let inbox = inbox();
+    inbox.considered = inbox.considered.min(id);
+}
+
 /// Forget everything, as on a new device (the conformance suite).
 #[cfg_attr(not(feature = "conformance"), allow(dead_code))]
 pub fn clear() {
