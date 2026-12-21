@@ -423,63 +423,113 @@ fn lens_move(pos: u16) -> Result<(), String> {
 const RAW: Raw10 = Raw10 { width: WIDTH, height: HEIGHT, stride: (WIDTH * 10 / 8).div_ceil(64) * 64 };
 const FRAME_LEN: u64 = RAW.stride as u64 * RAW.height as u64;
 
-/// One frame into `FRAME`, the sensor powered and loaded first if need be.
-fn capture(log: &mut Vec<String>) -> Result<&'static [u8], String> {
+/// Has the PHY, the links and the WDMA been set since the sensor was
+/// loaded? Then a frame needs only the WDMA re-armed.
+static mut SET: bool = false;
+
+/// The sensor, PHY, links and WDMA set for a frame into `FRAME`; the
+/// sensor not streaming yet.
+fn setup(log: &mut Vec<String>) -> Result<(), String> {
     if !ready() {
         return Err(String::from("the camera's tables are not loaded (tools/camtable.py)"));
     }
     if r32(PD_ISPFE_STATUS) & 1 == 0 {
         return Err(String::from("the ISP front end's power domain is off"));
     }
-    let (raw, len) = (RAW, FRAME_LEN);
-    if !crate::debug_bridge::range_mapped(FRAME, len, true) || !crate::debug_bridge::range_mapped(STATUS_QUEUE, 0x1000, true) {
+    if !crate::debug_bridge::range_mapped(FRAME, FRAME_LEN, true) || !crate::debug_bridge::range_mapped(STATUS_QUEUE, 0x1000, true) {
         return Err(String::from("the frame buffer is not mapped"));
     }
-    let result = (|| {
-        sensor_on(log)?;
-        write8(0x0100, 0)?;
-        write16(0xFCFC, 0x4000)?;
-        for (reg, value) in OVERRIDES {
-            write16(reg, value)?;
+    sensor_on(log)?;
+    write8(0x0100, 0)?;
+    write16(0xFCFC, 0x4000)?;
+    for (reg, value) in OVERRIDES {
+        write16(reg, value)?;
+    }
+    phy_on(RATE_MSPS, log)?;
+    for n in 0..LINKS {
+        link_on(n, TRIOS, RAW.width, RAW.height);
+    }
+    dcinval(FRAME, FRAME_LEN);
+    dcinval(STATUS_QUEUE, 0x1000);
+    dma_on(FRAME, STATUS_QUEUE, RAW);
+    // SAFETY: as in `tables`.
+    unsafe { SET = true };
+    Ok(())
+}
+
+/// Let the WDMA take the next frame that starts: clear its status and
+/// enable its configuration again (it takes one frame per enable).
+fn rearm() {
+    for reg in [PROC_ISR, ERR_ISR] {
+        w32(img(reg), r32(img(reg)));
+    }
+    w32(img(WDMA_CONFIG_ENABLE), 1);
+}
+
+/// A session of frames: the sensor streams while it lives.
+struct Stream;
+
+impl Stream {
+    /// Start streaming, setting everything up unless it already is.
+    fn start(log: &mut Vec<String>) -> Result<Stream, String> {
+        // SAFETY: as in `tables`.
+        if !unsafe { SET } {
+            setup(log)?;
         }
-        phy_on(RATE_MSPS, log)?;
-        for n in 0..LINKS {
-            link_on(n, TRIOS, raw.width, raw.height);
-        }
-        dcinval(FRAME, len);
-        dcinval(STATUS_QUEUE, 0x1000);
-        dma_on(FRAME, STATUS_QUEUE, raw);
         write8(0x0100, 1)?;
+        Ok(Stream)
+    }
+
+    /// The next frame that starts from now, in `FRAME`: valid until the
+    /// next call.
+    fn frame(&mut self, log: &mut Vec<String>) -> Result<&'static [u8], String> {
+        rearm();
         let done = wait_for(3_000_000, || r32(img(PROC_ISR)) & DMA_DONE != 0);
-        write8(0x0100, 0)?;
-        let b = link_base(LINK);
-        log.push(format!(
-            "link {LINK}: SRC0 {:#x} SRC1 {:#x}; LoCH {LOCH}: PROC {:#x} ERR {:#x}",
-            r32(b + INT_SRC0),
-            r32(b + INT_SRC1),
-            r32(img(PROC_ISR)),
-            r32(img(ERR_ISR))
-        ));
+        let (proc_, err) = (r32(img(PROC_ISR)), r32(img(ERR_ISR)));
+        if !done || err & !0x10 != 0 {
+            let b = link_base(LINK);
+            log.push(format!(
+                "link {LINK}: SRC0 {:#x} SRC1 {:#x}; LoCH {LOCH}: PROC {proc_:#x} ERR {err:#x}",
+                r32(b + INT_SRC0),
+                r32(b + INT_SRC1)
+            ));
+        }
         if !done {
             return Err(String::from("no frame reached memory in 3 s"));
         }
-        dcinval(FRAME, len);
-        Ok(())
-    })();
-    if let Err(e) = result {
-        // SAFETY: as in `tables`; load the sensor afresh next time.
-        unsafe { LOADED = false };
-        return Err(e);
+        dcinval(FRAME, FRAME_LEN);
+        // SAFETY: mapped (checked by `setup`), written by the WDMA and
+        // invalidated; it writes no more until the next `rearm`.
+        Ok(unsafe { core::slice::from_raw_parts(FRAME as *const u8, FRAME_LEN as usize) })
     }
-    // SAFETY: mapped (checked above), written by the WDMA and invalidated;
-    // nothing else uses it until the next capture.
-    Ok(unsafe { core::slice::from_raw_parts(FRAME as *const u8, len as usize) })
 }
 
-/// The frame's sharpness with the lens at `pos`.
-fn sharpness_at(pos: u16, log: &mut Vec<String>) -> Result<u64, String> {
+impl Drop for Stream {
+    fn drop(&mut self) {
+        write8(0x0100, 0).ok();
+    }
+}
+
+/// Run `f` on a stream; if it fails, set everything up afresh next time.
+fn with_stream<T>(log: &mut Vec<String>, f: impl FnOnce(&mut Stream, &mut Vec<String>) -> Result<T, String>) -> Result<T, String> {
+    let r = Stream::start(log).and_then(|mut s| f(&mut s, log));
+    if r.is_err() {
+        // SAFETY: as in `tables`.
+        unsafe {
+            SET = false;
+            LOADED = false;
+        }
+    }
+    r
+}
+
+/// The sharpness of the next frame with the lens at `pos`. That frame's
+/// first lines were already exposing while the lens moved (measured: after
+/// a jump from 1920 to 704 the next frame scores a third of a settled one),
+/// which matters little for the sweep's small steps.
+fn sharpness_at(stream: &mut Stream, pos: u16, log: &mut Vec<String>) -> Result<u64, String> {
     lens_move(pos)?;
-    let s = develop::sharpness(capture(log)?, RAW)?;
+    let s = develop::sharpness(stream.frame(log)?, RAW)?;
     log.push(format!("lens {pos}: sharpness {s}"));
     Ok(s)
 }
@@ -487,15 +537,15 @@ fn sharpness_at(pos: u16, log: &mut Vec<String>) -> Result<u64, String> {
 /// Focus by contrast: the sharpest of a coarse sweep, then of finer steps
 /// around it. Returns the position. The peak is narrow (measured on the
 /// GN2: about 300 of 4096 wide close up), so the coarse steps are 256.
-fn autofocus(log: &mut Vec<String>) -> Result<u16, String> {
+fn autofocus(stream: &mut Stream, log: &mut Vec<String>) -> Result<u16, String> {
     let mut best = (0u64, 0u16);
     for pos in (0..=LENS_MAX).step_by(256) {
-        best = best.max((sharpness_at(pos, log)?, pos));
+        best = best.max((sharpness_at(stream, pos, log)?, pos));
     }
     let around = best.1;
     for pos in [around.saturating_sub(128), around.saturating_sub(64), around + 64, around + 128] {
         if pos <= LENS_MAX {
-            best = best.max((sharpness_at(pos, log)?, pos));
+            best = best.max((sharpness_at(stream, pos, log)?, pos));
         }
     }
     log.push(format!("focused at {}", best.1));
@@ -508,19 +558,35 @@ pub fn shoot(max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32,
     if !ready() {
         return Err(String::from("the camera's tables are not loaded (tools/camtable.py)"));
     }
-    // The lens is powered with the sensor.
-    sensor_on(log)?;
-    // SAFETY: as in `tables`.
-    let pos = match unsafe { FOCUS } {
-        Some(pos) => pos,
-        None => autofocus(log)?,
-    };
-    lens_move(pos)?;
-    let data = capture(log)?;
+    let start = crate::zuma::counter();
     let (w, h) = crate::photo::fit(RAW.width / 2, RAW.height / 2, max_w, max_h);
-    let rgb = develop::develop(data, RAW, w, h)?;
-    log.push(format!("developed {w}x{h}"));
+    let rgb = with_stream(log, |stream, log| {
+        // SAFETY: as in `tables`.
+        let pos = match unsafe { FOCUS } {
+            Some(pos) => pos,
+            None => autofocus(stream, log)?,
+        };
+        lens_move(pos)?;
+        // The next frame was already exposing while the lens moved.
+        stream.frame(log)?;
+        Ok(develop::develop(stream.frame(log)?, RAW, w, h)?)
+    })?;
+    log.push(format!("developed {w}x{h} in {} ms", (crate::zuma::counter() - start) * 1000 / crate::zuma::frequency()));
     Ok((w, h, rgb))
+}
+
+/// `camera burst N`: N frames in a row, the lens alternating between two
+/// positions so they tell apart; their times and sharpness.
+fn burst(n: u32, log: &mut Vec<String>) -> Result<(), String> {
+    let ms = |c: u64| c * 1000 / crate::zuma::frequency();
+    with_stream(log, |stream, log| {
+        let t0 = crate::zuma::counter();
+        for i in 0..n {
+            let s = sharpness_at(stream, if i % 2 == 0 { 704 } else { 1920 }, log)?;
+            log.push(format!("frame {i}: {} ms, sharpness {s}", ms(crate::zuma::counter() - t0)));
+        }
+        Ok(())
+    })
 }
 
 /// `camera shoot`: a photo into gen's album.
@@ -552,13 +618,21 @@ pub fn camera_command(args: &[&str]) -> String {
         ["sweep", step] => {
             let Ok(step) = step.parse::<u16>() else { return String::from("sweep STEP") };
             let mut log = Vec::new();
-            let r = if ready() { sensor_on(&mut log) } else { Err(String::from("tables missing")) }.and_then(|_| {
+            let r = with_stream(&mut log, |stream, log| {
                 for pos in (0..=LENS_MAX).step_by(step.max(16) as usize) {
-                    sharpness_at(pos, &mut log)?;
+                    sharpness_at(stream, pos, log)?;
                 }
                 Ok(())
             });
             if let Err(e) = r {
+                log.push(format!("camera: {e}"));
+            }
+            log.join("\n")
+        }
+        ["burst", n] => {
+            let Ok(n) = n.parse::<u32>() else { return String::from("burst N") };
+            let mut log = Vec::new();
+            if let Err(e) = burst(n.min(64), &mut log) {
                 log.push(format!("camera: {e}"));
             }
             log.join("\n")
@@ -570,6 +644,6 @@ pub fn camera_command(args: &[&str]) -> String {
             unsafe { LENS_AT },
             unsafe { FOCUS }
         ),
-        _ => String::from("camera shoot|focus N|auto|sweep STEP|state"),
+        _ => String::from("camera shoot|focus N|auto|sweep STEP|burst N|state"),
     }
 }
