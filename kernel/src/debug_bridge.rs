@@ -485,6 +485,14 @@ fn guest_command(args: &[&str]) -> String {
     };
     let ms = |t: u64| t * 1000 / hz;
     let result = crate::guest::with_guest(|vm| match args {
+        ["exits"] | ["exits", _] => {
+            let n = args.get(1).and_then(|a| a.parse::<usize>().ok()).unwrap_or(20);
+            vm.top_exits(n)
+                .iter()
+                .map(|(v, class, detail, count)| format!("vCPU {v} class {class:#x} {detail:#x}: {count}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
         ["stats"] => {
             let s = &vm.stats;
             let d = crate::vblk::stats();
@@ -518,7 +526,13 @@ fn guest_command(args: &[&str]) -> String {
             ) + &ufs_line(ms)
                 + &crate::vm::remote_stats()
                     .iter()
-                    .map(|(v, g, w, e)| format!("\nvCPU {v}: in guest {} ms, waiting {} ms, exits to gen {e}", ms(*g), ms(*w)))
+                    .map(|(v, g, w, [e, i, wfi, sgi, k])| {
+                        format!(
+                            "\nvCPU {v}: in guest {} ms, waiting {} ms, exits to gen {e} (kicks {k}), irq {i}, wfi {wfi}, sgi {sgi}",
+                            ms(*g),
+                            ms(*w)
+                        )
+                    })
                     .collect::<String>()
         }
         ["console"] | ["console", _] => {
@@ -530,7 +544,7 @@ fn guest_command(args: &[&str]) -> String {
             vm.type_line(&words.join(" "));
             String::from("typed; see `guest console`")
         }
-        _ => String::from("guest stats | console [N] | type TEXT"),
+        _ => String::from("guest stats | exits [N] | console [N] | type TEXT"),
     });
     result.unwrap_or_else(|| String::from("no guest"))
 }

@@ -84,6 +84,34 @@ pub struct Vm {
     vcpu_ctx: Vec<Box<Context>>,
     /// The vCPU whose exit gen is handling: 0, or one a worker forwarded.
     cur: usize,
+    /// Exits gen handled, by vCPU and what they were (`exit_key`), for
+    /// the debug bridge's `guest exits`.
+    pub profile: alloc::collections::BTreeMap<(usize, u64), u64>,
+}
+
+/// What a trapped exit was, for `Vm::profile`: its class, and for a system
+/// register the register, for MMIO the 4 KiB page.
+fn exit_key(ctx: &Context) -> u64 {
+    let esr = ctx.esr;
+    let class = (esr >> 26) & 0x3f;
+    let detail = match class {
+        0x18 => esr & 0x3f_fc1e | (esr & 1),
+        0x24 => (((ctx.hpfar >> 4) << 12) | (ctx.far & 0xfff)) >> 12,
+        0x16 | 0x17 => ctx.x[0] & 0xffff_ffff,
+        _ => 0,
+    };
+    class << 56 | detail
+}
+
+impl Vm {
+    /// The most frequent exits so far, most first: (vCPU, class, detail,
+    /// count).
+    pub fn top_exits(&self, n: usize) -> Vec<(usize, u64, u64, u64)> {
+        let mut all: Vec<_> = self.profile.iter().map(|(&(v, k), &c)| (v, k >> 56, k & ((1 << 56) - 1), c)).collect();
+        all.sort_by(|a, b| b.3.cmp(&a.3));
+        all.truncate(n);
+        all
+    }
 }
 
 /// What gen's core and the worker running vCPU n (1..) share.
@@ -97,6 +125,12 @@ struct Remote {
     in_guest: AtomicU64,
     waiting: AtomicU64,
     exits: AtomicU64,
+    /// Exits the worker handled itself: interrupts, WFI, SGIs sent.
+    irqs: AtomicU64,
+    wfis: AtomicU64,
+    sgis: AtomicU64,
+    /// Kicks it sent gen's core.
+    kicks: AtomicU64,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -108,20 +142,29 @@ const REMOTE_RESET: Remote = Remote {
     in_guest: AtomicU64::new(0),
     waiting: AtomicU64::new(0),
     exits: AtomicU64::new(0),
+    irqs: AtomicU64::new(0),
+    wfis: AtomicU64::new(0),
+    sgis: AtomicU64::new(0),
+    kicks: AtomicU64::new(0),
 };
 static REMOTE: [Remote; MAX_VCPUS] = [REMOTE_RESET; MAX_VCPUS];
 /// The guest stopped for good: workers stop running its vCPUs.
 static VM_STOPPED: AtomicBool = AtomicBool::new(false);
 /// gen's core, which workers kick when they post an exit.
 static GEN_CORE: AtomicU64 = AtomicU64::new(0);
+/// gen's core is running vCPU 0 or sleeping for it: a posted exit needs a
+/// kick to be seen soon.
+static GEN_NEEDS_KICK: AtomicBool = AtomicBool::new(false);
 
-/// Time the other vCPUs spent: (in guest, waiting, exits handled by gen),
-/// in counter ticks, for `guest stats`.
-pub fn remote_stats() -> Vec<(usize, u64, u64, u64)> {
+/// The other vCPUs, for `guest stats`: (vCPU, in guest, waiting) in
+/// counter ticks, and their exit counts: (handled by gen, interrupts, WFI,
+/// SGIs sent, kicks to gen).
+pub fn remote_stats() -> Vec<(usize, u64, u64, [u64; 5])> {
     (1..vgic::vcpus())
         .map(|v| {
             let r = &REMOTE[v];
-            (v, r.in_guest.load(Ordering::Relaxed), r.waiting.load(Ordering::Relaxed), r.exits.load(Ordering::Relaxed))
+            let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
+            (v, n(&r.in_guest), n(&r.waiting), [n(&r.exits), n(&r.irqs), n(&r.wfis), n(&r.sgis), n(&r.kicks)])
         })
         .collect()
 }
@@ -193,6 +236,7 @@ impl Vm {
             stats: Stats { in_guest: 0, in_gen: 0, waiting: 0, exits: [0; 64], irq_exits: 0 },
             vcpu_ctx: (0..MAX_VCPUS).map(|_| Box::new(Context::zeroed())).collect(),
             cur: 0,
+            profile: alloc::collections::BTreeMap::new(),
         }
     }
 
@@ -262,8 +306,18 @@ impl Vm {
             }
             self.raise_interrupts();
             self.print_logs();
+            // Workers kick gen's core only while it is in the guest or
+            // asleep for it (`GEN_REACHABLE_BY_KICK`); otherwise the next
+            // pass of this loop serves them. Checked again after setting
+            // it, so an exit posted in between is not left waiting.
+            GEN_NEEDS_KICK.store(true, Ordering::SeqCst);
+            if remote_posted() {
+                GEN_NEEDS_KICK.store(false, Ordering::SeqCst);
+                continue;
+            }
             let entered = counter();
             let exit = hyp::run(&mut self.ctx);
+            GEN_NEEDS_KICK.store(false, Ordering::SeqCst);
             let left = counter();
             let waited = self.stats.waiting;
             self.stats.in_guest += left - entered;
@@ -340,7 +394,11 @@ impl Vm {
                      in(reg) self.ctx.sys[sys::CNTV_CVAL], in(reg) 1u64);
             }
             let start = counter();
-            asm!("wfi");
+            GEN_NEEDS_KICK.store(true, Ordering::SeqCst);
+            if !remote_posted() {
+                asm!("wfi");
+            }
+            GEN_NEEDS_KICK.store(false, Ordering::SeqCst);
             self.stats.waiting += counter() - start;
             asm!("msr cntv_ctl_el0, xzr", "isb");
         }
@@ -364,6 +422,7 @@ impl Vm {
     }
 
     fn on_trap(&mut self) -> Option<Stop> {
+        *self.profile.entry((self.cur, exit_key(&self.ctx))).or_insert(0) += 1;
         let esr = self.ctx.esr;
         let class = (esr >> 26) & 0x3f;
         match class {
@@ -695,6 +754,7 @@ extern "C" fn vcpu_main(v: u64) -> u64 {
         r.in_guest.fetch_add(counter() - entered, Ordering::Relaxed);
         drain_interrupts();
         if !matches!(exit, Exit::Sync) {
+            r.irqs.fetch_add(1, Ordering::Relaxed);
             continue; // an interrupt: the loop raises what it meant
         }
         let esr = ctx.esr;
@@ -702,6 +762,7 @@ extern "C" fn vcpu_main(v: u64) -> u64 {
         match (esr >> 26) & 0x3f {
             0x01 => {
                 ctx.pc += 4;
+                r.wfis.fetch_add(1, Ordering::Relaxed);
                 if esr & 1 == 0 {
                     let start = counter();
                     worker_wait(ctx, v);
@@ -717,12 +778,16 @@ extern "C" fn vcpu_main(v: u64) -> u64 {
             0x18 if esr & 0x3f_fc1e == (3 << 20) | (5 << 17) | (12 << 10) | (11 << 1) && esr & 1 == 0 => {
                 let value = if rt == 31 { 0 } else { ctx.x[rt] };
                 kick(vgic::send_sgi(v, value), true);
+                r.sgis.fetch_add(1, Ordering::Relaxed);
                 ctx.pc += 4;
             }
             _ => {
                 // gen's core handles it with its devices; wait for it.
-                r.exit.store(1, Ordering::Release);
-                crate::gic::send_sgi(crate::gic::KICK, GEN_CORE.load(Ordering::Relaxed));
+                r.exit.store(1, Ordering::SeqCst);
+                if GEN_NEEDS_KICK.load(Ordering::SeqCst) {
+                    crate::gic::send_sgi(crate::gic::KICK, GEN_CORE.load(Ordering::Relaxed));
+                    r.kicks.fetch_add(1, Ordering::Relaxed);
+                }
                 while r.exit.load(Ordering::Acquire) != 2 {
                     // SAFETY: sleeps until gen's SEV (or any event).
                     unsafe { asm!("wfe") };
