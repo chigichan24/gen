@@ -66,6 +66,7 @@ fn run(console: Console) {
 fn run_case(case: &Value) -> Vec<Value> {
     // Every case starts with no permission decisions, as on a new device.
     registry().permissions = Policy::new();
+    crate::signals::clear();
     let mut renderer = Renderer::new();
     let ops = case["ops"].as_array().cloned().unwrap_or_default();
     ops.iter().map(|op| run_op(op, &mut renderer)).collect()
@@ -168,6 +169,11 @@ fn run_op(op: &Value, renderer: &mut Renderer) -> Value {
                 None => json!({ "answer": false }),
             }
         }
+        // A notification comes in, as with `adb shell notify APP TEXT`.
+        "notifications.post" => json!({ "id": crate::signals::post(
+            op["app"].as_str().unwrap_or(""),
+            op["text"].as_str().unwrap_or(""),
+        ) }),
         // The user taps "Allow" on gen's prompt for `package`.
         "user.allow" => {
             let package = String::from(op["package"].as_str().unwrap_or(""));
