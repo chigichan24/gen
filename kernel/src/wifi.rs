@@ -225,18 +225,37 @@ enum Pick {
     Leave,
 }
 
+/// Show the networks, a page at a time, until the user decides.
 fn pick(screen: &mut Screen, networks: &[Found], state: &State) -> Pick {
+    let rows = ((screen.gpu.height - 72 - LIST_TOP) / ROW) as usize;
+    let mut first = 0;
+    loop {
+        let page = &networks[first..networks.len().min(first + rows)];
+        match pick_on(screen, page, state, networks.len() > rows) {
+            Some(Pick::Network(i)) => return Pick::Network(first + i),
+            Some(other) => return other,
+            // The next page; after the last, the first.
+            None => first = if first + rows < networks.len() { first + rows } else { 0 },
+        }
+    }
+}
+
+/// One page. `None`: the user wants the next, if there are `more`.
+fn pick_on(screen: &mut Screen, shown: &[Found], state: &State, more: bool) -> Option<Pick> {
     let (w, h) = (screen.gpu.width, screen.gpu.height);
     let bottom = h - 72;
-    let rows = ((bottom - LIST_TOP) / ROW) as usize;
-    let shown = &networks[..networks.len().min(rows)];
-    let (again, leave) = (screen.t("もう一度探す", "Search again"), screen.t("戻る", "Back"));
-    let (now, unsafe_, none) = (
+    let mut buttons = Vec::from([screen.t("戻る", "Back"), screen.t("もう一度探す", "Search again")]);
+    if more {
+        buttons.push(screen.t("次へ", "Next"));
+    }
+    let (now, unsafe_, unknown, none) = (
         screen.t("接続中", "Connected"),
         screen.t("保護が弱いためつなげません", "Not protected well enough"),
+        screen.t("gen がまだ対応していない方式です", "Needs a way to join that gen does not have yet"),
         screen.t("ネットワークが見つかりません。", "No networks found."),
     );
-    let half = (w - 3 * MARGIN) / 2;
+    let count = buttons.len() as u32;
+    let wide = (w - (count + 1) * MARGIN) / count;
     screen.draw(|c| {
         c.text(MARGIN, 24, "Wi-Fi", style(24), INK, w - MARGIN);
         if shown.is_empty() {
@@ -250,6 +269,8 @@ fn pick(screen: &mut Screen, networks: &[Found], state: &State) -> Pick {
                 now
             } else if usable {
                 if n.channel > 14 { "5 / 6 GHz" } else { "2.4 GHz" }
+            } else if Network::parse(n.rsn.as_deref()).is_ok() {
+                unknown
             } else {
                 unsafe_
             };
@@ -262,18 +283,23 @@ fn pick(screen: &mut Screen, networks: &[Found], state: &State) -> Pick {
             }
             c.fill(MARGIN, y + ROW - 1, w - 2 * MARGIN, 1, BORDER);
         }
-        c.outline(MARGIN, h - 64, half, 44, ACCENT);
-        centre(c, leave, MARGIN, h - 64, half, 44, 16, ACCENT);
-        c.outline(2 * MARGIN + half, h - 64, half, 44, ACCENT);
-        centre(c, again, 2 * MARGIN + half, h - 64, half, 44, 16, ACCENT);
+        for (i, label) in buttons.iter().enumerate() {
+            let x = MARGIN + i as u32 * (wide + MARGIN);
+            c.outline(x, h - 64, wide, 44, ACCENT);
+            centre(c, label, x, h - 64, wide, 44, 16, ACCENT);
+        }
     });
     loop {
         let (x, y) = screen.tap();
         if y >= bottom {
-            return if x < w / 2 { Pick::Leave } else { Pick::Again };
+            return match x * count / w {
+                0 => Some(Pick::Leave),
+                1 => Some(Pick::Again),
+                _ => None,
+            };
         }
         if let Some(i) = y.checked_sub(LIST_TOP).map(|y| (y / ROW) as usize).filter(|i| *i < shown.len()) {
-            return Pick::Network(i);
+            return Some(Pick::Network(i));
         }
     }
 }
