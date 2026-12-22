@@ -173,7 +173,7 @@ fn phy_on(log: &mut Vec<String>) -> Result<(), String> {
     match c.phy {
         Phy::C { trios: _ } => {
             let cphy = cphy.ok_or("the PHY file has no C-PHY section")?;
-            let columns = cphy.columns(c.rate)?;
+            let columns = cphy.columns(rate())?;
             update(SYSREG_RESET, 0x1FF, 0x1FF);
             run_block(&cphy, columns, 0, BIAS)?;
             for (offset, lanes) in SLAVES {
@@ -184,7 +184,7 @@ fn phy_on(log: &mut Vec<String>) -> Result<(), String> {
         }
         Phy::D { lanes, slave, partner, reset } => {
             let dphy = dphy.ok_or("the PHY file has no D-PHY section")?;
-            let columns = dphy.columns(c.rate)?;
+            let columns = dphy.columns(rate())?;
             let clk = PHY + slave;
             update(SYSREG_RESET, reset, reset);
             w32(clk, 0);
@@ -399,13 +399,18 @@ struct Cam {
     mode: &'static str,
     /// Written after the mode, before each stream.
     overrides: &'static [(u16, u16)],
+    /// Written after those unless at full speed (`FULL`): a slower output
+    /// clock with longer lines, which the ISP front end keeps up with at
+    /// its boot clocks.
+    slow: &'static [(u16, u16)],
     /// 8-bit registers (Sony), not 16-bit ones with a page (Samsung)?
     val8: bool,
     cfa: Cfa,
     link: usize,
     phy: Phy,
-    /// Msps a trio, or Mbps a lane.
+    /// Msps a trio, or Mbps a lane: slowed, and at full speed (the HAL's).
     rate: u32,
+    full_rate: u32,
     /// Does it end packets with LRTE delimiters?
     epd: bool,
     power: fn() -> Result<String, String>,
@@ -430,12 +435,14 @@ const CAMS: [Cam; 3] = [
         height: 3072,
         init: "gn2-init",
         mode: "gn2-mode",
-        overrides: &[(0x0720, 0), (0x0118, 0), (0x0312, 2), (0x0342, 0x62C0), (0x0202, 0x2800)],
+        overrides: &[(0x0720, 0), (0x0118, 0), (0x0202, 0x2800)],
+        slow: &[(0x0312, 2), (0x0342, 0x62C0)],
         val8: false,
         cfa: Cfa::Grbg,
         link: 1,
         phy: Phy::C { trios: 3 },
         rate: 450,
+        full_rate: 1800,
         epd: true,
         power: crate::zuma_camera::power_main,
         lens: Some(0x0C),
@@ -452,12 +459,14 @@ const CAMS: [Cam; 3] = [
         height: 1368,
         init: "3j1-init",
         mode: "3j1-mode",
-        overrides: &[(0x0118, 0), (0x0312, 2), (0x0342, 0x2CA0), (0x0202, 0x0900)],
+        overrides: &[(0x0118, 0), (0x0202, 0x0900)],
+        slow: &[(0x0312, 2), (0x0342, 0x2CA0)],
         val8: false,
         cfa: Cfa::Grbg,
         link: 6,
         phy: Phy::D { lanes: 4, slave: 0x3100, partner: 0x3600, reset: (1 << 5) | (1 << 6) },
         rate: 832,
+        full_rate: 1665,
         epd: false,
         power: crate::zuma_camera::power_front,
         lens: None,
@@ -474,11 +483,13 @@ const CAMS: [Cam; 3] = [
         init: "imx386-init",
         mode: "imx386-mode",
         overrides: &[],
+        slow: &[],
         val8: true,
         cfa: Cfa::Rggb,
         link: 0,
         phy: Phy::D { lanes: 4, slave: 0x1200, partner: 0, reset: 1 << 0 },
         rate: 1548,
+        full_rate: 1548,
         epd: false,
         power: crate::zuma_camera::power_wide,
         lens: Some(0x0F),
@@ -616,7 +627,7 @@ fn frame_len() -> u64 {
 
 /// The camera whose PHY, link and WDMA are set: its frames need only the
 /// WDMA re-armed.
-static mut SET: Option<usize> = None;
+static mut SET: Option<(usize, bool)> = None;
 
 /// The sensor, PHY, links and WDMA set for a frame into `FRAME`; the
 /// sensor not streaming yet.
@@ -636,7 +647,8 @@ fn setup(log: &mut Vec<String>) -> Result<(), String> {
     if !cam().val8 {
         write16(0xFCFC, 0x4000)?;
     }
-    for &(reg, value) in cam().overrides {
+    let slow: &[(u16, u16)] = if full() { &[] } else { cam().slow };
+    for &(reg, value) in cam().overrides.iter().chain(slow) {
         write16(reg, value)?;
     }
     phy_on(log)?;
@@ -645,8 +657,72 @@ fn setup(log: &mut Vec<String>) -> Result<(), String> {
     dcinval(STATUS_QUEUE, 0x1000);
     dma_on(cam().link, FRAME, STATUS_QUEUE, raw());
     // SAFETY: as in `tables`.
-    unsafe { SET = Some(CURRENT) };
+    unsafe { SET = Some((CURRENT, full())) };
     Ok(())
+}
+
+// --- full speed ------------------------------------------------------------------
+
+/// Stream at the HAL's rates (`camera speed full|slow`)? Needs the clocks
+/// up while streaming (`clocks_up`), back down after. Measured: the GN2 at
+/// 1800 Msps and the 3J1 at 1665 Mbps reach memory whole, without link or
+/// WDMA errors, the GN2 at 30 fps (7.5 slowed).
+static mut FULL: bool = true;
+/// INT's rate before `clocks_up`, to go back to.
+static mut INT_WAS: Option<u32> = None;
+
+/// Is the current camera streaming at its full rate?
+fn full() -> bool {
+    // SAFETY: as in `tables`.
+    let full = unsafe { FULL };
+    full && cam().full_rate != cam().rate
+}
+
+fn rate() -> u32 {
+    if full() { cam().full_rate } else { cam().rate }
+}
+
+const DVFS_INT: u32 = 1;
+/// INT's level that the ISP front end's faster NOC clock needs
+/// (omamobile's zuma camera driver: INT first, then the clock).
+const INT_FULL_KHZ: u32 = 533_000;
+/// The ISP front end's NOC clock divider (of SHARED3, 663.552 MHz): 5 at
+/// boot (110.6 MHz), 1 at full speed (331.8 MHz).
+const NOC_DIV: usize = 0x2604_18B4;
+const NOC_DIV_BOOT: u32 = 5;
+const NOC_DIV_FULL: u32 = 1;
+
+/// Raise INT through the firmware's DVFS (its voltage with it), then the
+/// front end's NOC clock; refuse unless INT reads back as raised.
+fn clocks_up(log: &mut Vec<String>) -> Result<(), String> {
+    let mut d = crate::zuma::Dvfs(crate::zuma::Acpm::dvfs().ok_or("no ACPM DVFS channel")?);
+    // SAFETY: as in `tables`.
+    if unsafe { INT_WAS }.is_none() {
+        let was = d.get(DVFS_INT).ok_or("INT's rate: no answer")?;
+        unsafe { INT_WAS = Some(was) };
+    }
+    d.set(DVFS_INT, INT_FULL_KHZ);
+    let now = d.get(DVFS_INT);
+    if now != Some(INT_FULL_KHZ) {
+        clocks_down();
+        return Err(format!("INT did not rise: {now:?} kHz"));
+    }
+    w32(NOC_DIV, NOC_DIV_FULL);
+    log.push(format!("INT {INT_FULL_KHZ} kHz, ISP front end NOC divider {NOC_DIV_FULL}"));
+    Ok(())
+}
+
+/// The NOC clock back first, then INT.
+fn clocks_down() {
+    w32(NOC_DIV, NOC_DIV_BOOT);
+    // SAFETY: as in `tables`.
+    let was = unsafe { INT_WAS };
+    unsafe { INT_WAS = None };
+    if let Some(was) = was {
+        if let Some(acpm) = crate::zuma::Acpm::dvfs() {
+            crate::zuma::Dvfs(acpm).set(DVFS_INT, was);
+        }
+    }
 }
 
 /// Let the WDMA take the next frame that starts: clear its status and
@@ -665,11 +741,16 @@ impl Stream {
     /// Start streaming, setting everything up unless it already is.
     fn start(log: &mut Vec<String>) -> Result<Stream, String> {
         // SAFETY: as in `tables`.
-        if unsafe { SET != Some(CURRENT) } {
+        if full() {
+            clocks_up(log)?;
+        }
+        // From here on, dropping the stream puts the clocks back.
+        let stream = Stream;
+        if unsafe { SET != Some((CURRENT, full())) } {
             setup(log)?;
         }
         write8(0x0100, 1)?;
-        Ok(Stream)
+        Ok(stream)
     }
 
     /// The next frame that starts from now, in `FRAME`: valid until the
@@ -702,8 +783,14 @@ impl Drop for Stream {
         write8(0x0100, 0).ok();
         // A D-PHY link takes no frame after its sensor stops and starts
         // again (measured on the 3J1: link errors 0xa, no frame in 3 s)
-        // until it is set up afresh.
-        if matches!(cam().phy, Phy::D { .. }) {
+        // until it is set up afresh; nor does the C-PHY one after the
+        // clocks went down and up again (measured on the GN2: no frame,
+        // link SRC1 0x6).
+        let again = full() || matches!(cam().phy, Phy::D { .. });
+        if full() {
+            clocks_down();
+        }
+        if again {
             // SAFETY: as in `tables`.
             unsafe { SET = None };
         }
@@ -851,16 +938,22 @@ pub fn camera_command(args: &[&str]) -> String {
             }
             log.join("\n")
         }
+        ["speed", "full"] | ["speed", "slow"] => {
+            // SAFETY: as in `tables`.
+            unsafe { FULL = args[1] == "full" };
+            format!("cameras at {} speed", args[1])
+        }
         ["state"] | [] => format!(
-            "main {}, front {}, wide {}; lens {:?}; focus {:?}",
+            "main {}, front {}, wide {}; full speed {}; lens {:?}; focus {:?}",
             if ready_main() { "ready" } else { "tables missing" },
             if ready_front() { "ready" } else { "tables missing" },
             if ready_wide() { "ready" } else { "tables missing" },
             // SAFETY: as in `tables`.
+            unsafe { FULL },
             unsafe { LENS_AT },
             unsafe { FOCUS }
         ),
-        _ => String::from("camera shoot [main|front|wide]|focus N|auto [main|wide]|sweep STEP [main|wide]|burst N|state"),
+        _ => String::from("camera shoot [main|front|wide]|focus N|auto [main|wide]|sweep STEP [main|wide]|burst N|speed full|slow|state"),
     }
 }
 

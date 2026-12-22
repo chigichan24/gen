@@ -365,7 +365,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   campower state|pmic|sensor wide|main|front   the Pixel 8's camera power (S2MPG15 LDO12S/GPIOs, SLG51002 on i2c14)
   pmic read BUS BLOCK REG|update BUS BLOCK REG VALUE MASK   PMIC registers via ACPM (bus 0 S2MPG14, 1 S2MPG15)
   camtable put NAME HEX|clear [NAME]|list   camera tables from the host (tools/camtable.py; Pixel 8)
-  camera shoot [main|front|wide]|focus N|auto [main|wide]|sweep STEP [main|wide]|burst N|state   the cameras: a photo into gen's album; the main or ultra wide one's lens (0..4095), a sharpness sweep, frames in a row (Pixel 8)
+  camera shoot [main|front|wide]|focus N|auto [main|wide]|sweep STEP [main|wide]|burst N|speed full|slow|state   the cameras: a photo into gen's album; the main or ultra wide one's lens (0..4095), a sharpness sweep, frames in a row, the HAL's rates with INT and the front end's NOC clock raised while streaming (Pixel 8)
   dvfs get DOMAIN..|set DOMAIN KHZ   ACPM DVFS rates (MIF 0, INT 1, INTCAM 10, CAM 12; set changes a voltage)
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
