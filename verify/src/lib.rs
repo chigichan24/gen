@@ -1409,13 +1409,12 @@ mod wifi_proto_tests {
     #[test]
     fn join_request() {
         let v = join(b"abc", &[2, 0, 0, 0, 0, 9], 36, 5).unwrap();
-        assert_eq!(v.len(), 78);
-        assert_eq!(v[4..11], [3, 0, 0, 0, b'a', b'b', b'c']);
-        assert_eq!(v[40], 0xff);
-        assert_eq!(v[64..70], [2, 0, 0, 0, 0, 9]);
-        assert_eq!(v[72..], [1, 0, 0, 0, 0x24, 0xd0]);
-        assert_eq!(join(b"abc", &[0; 6], 6, 2).unwrap()[76..], [6, 0x10]);
-        assert_eq!(join(b"abc", &[0; 6], 5, 6).unwrap()[76..], [5, 0x50]);
+        assert_eq!(v.len(), 50);
+        assert_eq!(v[..7], [3, 0, 0, 0, b'a', b'b', b'c']);
+        assert_eq!(v[36..42], [2, 0, 0, 0, 0, 9]);
+        assert_eq!(v[44..], [1, 0, 0, 0, 0x24, 0xd0]);
+        assert_eq!(join(b"abc", &[0; 6], 6, 2).unwrap()[48..], [6, 0x10]);
+        assert_eq!(join(b"abc", &[0; 6], 5, 6).unwrap()[48..], [5, 0x50]);
         assert!(join(b"", &[0; 6], 6, 2).is_err() && join(&[1; 33], &[0; 6], 6, 2).is_err());
         assert!(join(b"abc", &[0; 6], 0, 2).is_err() && join(b"abc", &[0; 6], 256, 2).is_err());
     }

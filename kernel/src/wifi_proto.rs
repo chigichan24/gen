@@ -594,6 +594,7 @@ pub fn pieces(file: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
 pub const UP: u32 = 2;
 /// 1: a network with access points.
 pub const SET_INFRASTRUCTURE: u32 = 20;
+pub const JOIN: u32 = 26;
 pub const LEAVE: u32 = 52;
 /// 0: the radio stays awake.
 pub const SET_POWER_SAVING: u32 = 86;
@@ -757,21 +758,15 @@ pub fn heard(data: &[u8]) -> Option<Heard> {
 
 // --- joining -----------------------------------------------------------------
 
-/// The value of `join`: this access point of this network and no other.
+/// The input of `JOIN`: this access point of this network and no other.
+/// (24.100 refuses the variable `join`, whatever its length.)
 pub fn join(ssid: &[u8], access_point: &[u8; 6], channel: u16, band: u8) -> Result<Vec<u8>> {
     if ssid.is_empty() || ssid.len() > 32 || channel == 0 || channel > 0xFF {
         return Err("this is no network to join");
     }
-    let mut v = alloc::vec![0; 4]; // version 0
-    v.extend_from_slice(&(ssid.len() as u32).to_le_bytes());
+    let mut v = Vec::from((ssid.len() as u32).to_le_bytes());
     v.extend_from_slice(ssid);
-    v.resize(4 + 36, 0);
-    v.extend_from_slice(&[0xFF, 0, 0, 0]); // how to look for it: the default
-    // Probes, ms to listen after one and without, ms at home in between.
-    for n in [16, 320, 400, u32::MAX] {
-        v.extend_from_slice(&n.to_le_bytes());
-    }
-    v.extend_from_slice(&[0; 4]);
+    v.resize(36, 0);
     v.extend_from_slice(access_point);
     v.extend_from_slice(&[0; 2]);
     v.extend_from_slice(&1u32.to_le_bytes()); // one channel, 20 MHz of it:

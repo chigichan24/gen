@@ -19,8 +19,8 @@ it stands" below say.
 is parsed in [kernel/src/wifi_proto.rs](../kernel/src/wifi_proto.rs), which
 has no hardware access and is tested in `verify/`) starts the firmware,
 scans, and serves gen's Wi-Fi screen and network. Joining and data frames
-are written but **not tried yet**: only the user joins a network, on gen's
-own screen. On the phone:
+are written but **have not worked yet**: only the user joins a network, on
+gen's own screen. On the phone:
 
 - The chip has 4 MiB of RAM. Firmware and settings, loaded and read back,
   are up after 465 ms, with 43 rings to the chip and 4 from it, and answer
@@ -39,7 +39,11 @@ only those, never the password; the chip's own supplicant is off
 (`sup_wpa` 0). Frames for the access point travel on the first ring after
 the common ones, whole, with the inner header the host adds (the firmware
 lists `host_sfhllc` in `cap`). The last frame of the handshake must have
-left before its keys are installed. WPA2 with a password only for now.
+left before its keys are installed. The request to join is `SET_SSID` (26):
+this firmware (WLC 18.2) refuses the variable `join` with -14, in the
+versioned layout from 78 to 256 bytes, though the Linux driver sends it
+first. For a network that is not there `SET_SSID` ends with status 3 after
+10 s, as it should. WPA2 with a password only for now.
 
 To repeat it, with the files from the phone's own stock image on the host:
 `tools/wifi_files.py`, then `adb shell wifi start` and `adb shell wifi scan`,

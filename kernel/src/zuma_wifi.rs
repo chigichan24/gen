@@ -989,7 +989,8 @@ impl Wifi {
         let required = choice.element.get(20).is_some_and(|c| c & 0x40 != 0);
         self.set_number("mfp", if required { 2 } else { choice.pmf as u32 })?;
         self.set_number("wpa_auth", auth)?;
-        self.set("join", &proto::join(&found.ssid, &found.access_point, channel, band)?)?;
+        let to = proto::join(&found.ssid, &found.access_point, channel, band)?;
+        self.ask(proto::JOIN, &to, 0).map_err(|e| format!("join: {e}"))?;
         let end = crate::zuma::counter() + JOIN_SECONDS * crate::zuma::frequency();
         loop {
             self.look()?;
