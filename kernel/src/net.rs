@@ -29,6 +29,9 @@ use crate::nic::{self, Nic, MAX_FRAME};
 /// How long to wait for an address, a connection, and one whole exchange.
 const ADDRESS_MS: i64 = 10_000;
 const CONNECT_MS: i64 = 10_000;
+/// Names kept at once, and for how long at most.
+const MAX_NAMES: usize = 16;
+const MAX_NAME_SECONDS: u32 = 300;
 const EXCHANGE_MS: i64 = 30_000;
 
 const RECEIVE_BUFFER: usize = 64 * 1024;
@@ -41,6 +44,10 @@ struct Network {
     dhcp: SocketHandle,
     address: Option<Ipv4Cidr>,
     client: Client,
+    /// Names looked up lately, their addresses, and until when they hold.
+    names: Vec<(String, Vec<[u8; 4]>, Instant)>,
+    /// When what was sent (negative) and received, for `speed`.
+    trace: Option<Vec<(Instant, isize)>>,
 }
 
 /// `Nic` as smoltcp sees it.
@@ -95,7 +102,7 @@ fn now() -> Instant {
         core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) count);
         core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
     }
-    Instant::from_millis((count as u128 * 1000 / freq as u128) as i64)
+    Instant::from_micros((count as u128 * 1_000_000 / freq as u128) as i64)
 }
 
 /// Look for network interfaces. Nothing is sent until a request.
@@ -201,7 +208,7 @@ impl Network {
         let interface = Interface::new(config, &mut port, now());
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = sockets.add(dhcpv4::Socket::new());
-        Ok(Network { port, interface, sockets, dhcp, address: None, client })
+        Ok(Network { port, interface, sockets, dhcp, address: None, client, names: Vec::new(), trace: None })
     }
 
     /// Move frames and timers on, and follow the DHCP lease.
@@ -262,6 +269,9 @@ impl Network {
         );
         let local = 49152 + (random()? % 16384) as u16;
         let remote = (Ipv4Address::from(address), request.url.port());
+        // Every write is a whole flight of TLS: nothing follows to wait for.
+        socket.set_nagle_enabled(false);
+        self.note(0);
         socket
             .connect(self.interface.context(), remote, local)
             .map_err(|e| Error(format!("cannot connect: {e}")))?;
@@ -276,6 +286,7 @@ impl Network {
                 }
             })
             .and_then(|()| {
+                self.note(0);
                 let deadline = now() + Duration::from_millis(EXCHANGE_MS as u64);
                 let client = self.client.clone();
                 client.fetch(&mut Connection { network: self, handle, deadline }, request)
@@ -287,8 +298,28 @@ impl Network {
         result
     }
 
-    /// `host`'s addresses, asked of the first resolver that answers.
+    fn note(&mut self, bytes: isize) {
+        if let Some(t) = self.trace.as_mut().filter(|t| t.len() < 64) {
+            t.push((now(), bytes));
+        }
+    }
+
+    /// `host`'s addresses, from memory or the first resolver that answers.
     fn resolve(&mut self, host: &str) -> Result<Vec<[u8; 4]>, Error> {
+        self.names.retain(|(_, _, until)| *until > now());
+        if let Some((_, addresses, _)) = self.names.iter().find(|(name, ..)| name == host) {
+            return Ok(addresses.clone());
+        }
+        let (addresses, seconds) = self.look_up(host)?;
+        if self.names.len() == MAX_NAMES {
+            self.names.remove(0);
+        }
+        let until = now() + Duration::from_secs(u64::from(seconds.min(MAX_NAME_SECONDS)));
+        self.names.push((String::from(host), addresses.clone(), until));
+        Ok(addresses)
+    }
+
+    fn look_up(&mut self, host: &str) -> Result<(Vec<[u8; 4]>, u32), Error> {
         let question = doh::question(host)?;
         let mut last = Error(String::new());
         for r in RESOLVERS {
@@ -337,6 +368,7 @@ impl Stream for Connection<'_> {
                     Err(e) => Some(Err(Error(format!("cannot send: {e}")))),
                 }
             })?;
+            self.network.note(-(n as isize));
             bytes = &bytes[n..];
         }
         Ok(())
@@ -344,14 +376,16 @@ impl Stream for Connection<'_> {
 
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         let handle = self.handle;
-        self.network.wait(self.deadline, TOO_SLOW, |n| {
+        let got = self.network.wait(self.deadline, TOO_SLOW, |n| {
             let s = n.sockets.get_mut::<tcp::Socket>(handle);
             if s.can_recv() {
                 return Some(s.recv_slice(buf).map_err(|e| Error(format!("cannot receive: {e}"))));
             }
             // Closed by the server and drained, or reset.
             (!s.may_recv()).then_some(Ok(0))
-        })
+        })?;
+        self.network.note(got as isize);
+        Ok(got)
     }
 }
 
@@ -373,6 +407,9 @@ pub fn speed(url: &Url, max: usize) {
         }
         bytes.set(bytes.get() + piece.len());
     };
+    if let Ok(n) = network() {
+        n.trace = Some(Vec::new());
+    }
     let result = fetch(&Request { body_to: Some(&take), ..Request::get(url, max) });
     let end = now();
     let began = first.get().unwrap_or(end);
@@ -386,6 +423,15 @@ pub fn speed(url: &Url, max: usize) {
         bytes.get(),
         bytes.get() as u64 / body.max(1)
     );
+    // Where the time went: "0" is a connection asked for and made, then
+    // what was sent (-) and received (+), each at its millisecond.
+    let trace = network().ok().and_then(|n| n.trace.take()).unwrap_or_default();
+    let steps: Vec<String> = trace.iter().map(|(at, bytes)| format!("{}:{bytes:+}", (*at - start).total_millis())).collect();
+    crate::println!("gen: speed: {}", steps.join(" "));
+    // Two connections take some 200 random bytes.
+    let asked = now();
+    let ok = entropy::fill(&mut [0; 200]).is_ok();
+    crate::println!("gen: speed: 200 random bytes ({ok}) in {} us", (now() - asked).total_micros());
 }
 
 /// Send an HTTPS request and read the answer.
@@ -396,9 +442,14 @@ pub fn fetch(request: &Request) -> Result<Response, Error> {
         // A GET may be tried again at the next address; a POST may have
         // arrived, so it is sent once.
         match network.exchange(address, request) {
-            Err(e) if request.body.is_none() => last = e,
-            done => return done,
+            Ok(response) => return Ok(response),
+            Err(e) => last = e,
+        }
+        if request.body.is_some() {
+            break;
         }
     }
+    // The server may have moved.
+    network.names.retain(|(name, ..)| name != request.url.host());
     Err(last)
 }

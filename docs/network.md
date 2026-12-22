@@ -118,6 +118,13 @@ yesterday (refused). Without the correction this check fails.
 `cargo test` in [https/](../https) runs the client alone against a server
 built on another implementation of the algorithms (ring).
 
+## Speed
+
+Names are remembered for as long as their answer allows, at most five
+minutes, which saves a whole connection. `adb shell net speed URL` reads a
+large file from an allowed server and logs when each piece was sent and
+received.
+
 ## Not yet
 
 - IPv6.

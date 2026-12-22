@@ -209,6 +209,7 @@ def framebuffer():
 
 
 def main():
+    subprocess.run(["cargo", "build", "--manifest-path", "kernel/Cargo.toml"], cwd=ROOT, check=True, capture_output=True)
     virtio_gpu()
     model_over_bridge()
     framebuffer()

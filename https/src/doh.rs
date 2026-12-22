@@ -51,14 +51,15 @@ pub fn request<'a>(url: &'a Url, question: &'a [u8]) -> Request<'a> {
     Request { url, accept: CONTENT_TYPE, headers: &[], body: Some((CONTENT_TYPE, question)), max_body: MAX_ANSWER, body_to: None }
 }
 
-/// The addresses in a resolver's response to `question`.
-pub fn addresses(response: &Response, question: &[u8]) -> Result<Vec<[u8; 4]>, Error> {
+/// The addresses in a resolver's response to `question`, and for how many
+/// seconds they may be kept.
+pub fn addresses(response: &Response, question: &[u8]) -> Result<(Vec<[u8; 4]>, u32), Error> {
     if response.status != 200 || response.header("content-type") != Some(CONTENT_TYPE) || response.truncated {
         return Err(Error(format!("the name server answered with status {}", response.status)));
     }
     match parse(&response.body, question) {
-        Some(Answer::Addresses(a)) if !a.is_empty() => Ok(a),
-        Some(Answer::Addresses(_)) => Err(Error(String::from("the host has no IPv4 address"))),
+        Some(Answer::Addresses(a, seconds)) if !a.is_empty() => Ok((a, seconds)),
+        Some(Answer::Addresses(..)) => Err(Error(String::from("the host has no IPv4 address"))),
         Some(Answer::NoSuchName) => Err(Error(String::from("there is no such host"))),
         Some(Answer::Failed(code)) => Err(Error(format!("the name server failed with code {code}"))),
         None => Err(Error(String::from("the name server's answer is damaged"))),
@@ -67,7 +68,7 @@ pub fn addresses(response: &Response, question: &[u8]) -> Result<Vec<[u8; 4]>, E
 
 #[derive(Debug, PartialEq, Eq)]
 enum Answer {
-    Addresses(Vec<[u8; 4]>),
+    Addresses(Vec<[u8; 4]>, u32),
     NoSuchName,
     Failed(u8),
 }
@@ -121,11 +122,12 @@ fn parse(message: &[u8], question: &[u8]) -> Option<Answer> {
         3 => return Some(Answer::NoSuchName),
         code => return Some(Answer::Failed(code)),
     }
-    let mut found = Vec::new();
+    let (mut found, mut seconds) = (Vec::new(), u32::MAX);
     for _ in 0..count(6) {
         c.skip_name()?;
         let (kind, class) = (c.u16()?, c.u16()?);
-        c.take(4)?; // how long it may be kept
+        // An alias on the way may run out before the address does.
+        seconds = seconds.min(u32::from(c.u16()?) << 16 | u32::from(c.u16()?));
         let len = c.u16()?;
         let data = c.take(len as usize)?;
         match (kind, class) {
@@ -134,7 +136,7 @@ fn parse(message: &[u8], question: &[u8]) -> Option<Answer> {
             _ => {}
         }
     }
-    Some(Answer::Addresses(found))
+    Some(Answer::Addresses(found, seconds))
 }
 
 #[cfg(test)]
@@ -147,8 +149,8 @@ mod tests {
         m[2] = 0x81;
         m[3] = 0x80;
         m[7] = 2;
-        m.extend([0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 4, 1, b'x', 0xc0, 12]);
-        m.extend([0xc0, 40, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]);
+        m.extend([0xc0, 12, 0, 5, 0, 1, 0, 0, 1, 2, 0, 4, 1, b'x', 0xc0, 12]);
+        m.extend([0xc0, 40, 0, 1, 0, 1, 0, 1, 0, 0, 0, 4, 93, 184, 216, 34]);
         m
     }
 
@@ -157,7 +159,7 @@ mod tests {
         let q = question("example.com").unwrap();
         assert_eq!(&q[12..], b"\x07example\x03com\x00\x00\x01\x00\x01");
         let a = answer(&q);
-        assert_eq!(parse(&a, &q), Some(Answer::Addresses(vec![[93, 184, 216, 34]])));
+        assert_eq!(parse(&a, &q), Some(Answer::Addresses(vec![[93, 184, 216, 34]], 258)));
         for n in 0..a.len() {
             assert_eq!(parse(&a[..n], &q), None, "cut at {n}");
         }

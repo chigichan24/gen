@@ -1405,6 +1405,13 @@ pub fn command(args: &[&str]) -> String {
         }),
         // To undo it without another join, should it drop too much.
         ["restrict", v @ ("0" | "1")] => w.restrict(*v == "1").map(|v| format!("wsec_restrict is {v}")),
+        // The radio's power saving: 0 never sleeps, 1 sleeps between
+        // beacons, 2 stays up a while after traffic.
+        ["pm"] => w.ask(proto::GET_POWER_SAVING, &[0; 4], 4).map(|v| format!("power saving {v:?}")),
+        ["pm", v @ ("0" | "1" | "2")] => {
+            let mode = u32::from(v.as_bytes()[0] - b'0');
+            w.order("power saving", proto::SET_POWER_SAVING, mode).map(|_| format!("power saving {mode}"))
+        }
         // What the chip says of the frames it received, without the frames.
         ["marks"] => w.link().map(|l| {
             let lines: Vec<String> =
@@ -1418,7 +1425,7 @@ pub fn command(args: &[&str]) -> String {
             if pcie::alive() { "up" } else { "down" },
             FILES.iter().zip(&w.files).map(|(n, f)| format!("{n} {} {}", f.len(), crate::registry::to_hex(&sha2::Sha256::digest(f)))).collect::<Vec<_>>().join(", ")
         )),
-        _ => return String::from("wifi clear | cores | start | scan | state | marks | restrict 0|1 | log"),
+        _ => return String::from("wifi clear | cores | start | scan | state | marks | restrict 0|1 | pm [0|1|2] | log"),
     };
     result.unwrap_or_else(|e| format!("wifi: {e}"))
 }

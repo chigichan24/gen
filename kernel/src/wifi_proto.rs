@@ -565,6 +565,7 @@ impl Posted {
 
 // --- commands ----------------------------------------------------------------
 
+pub const GET_POWER_SAVING: u32 = 85;
 pub const GET_VARIABLE: u32 = 262;
 pub const SET_VARIABLE: u32 = 263;
 
