@@ -168,6 +168,10 @@ official registry itself. The server learns which bundle was taken. It does
 not learn the name of a Function it lacks, because gen reads the whole index
 and searches it on the device.
 
+On the Pixel 8 `money#split` came this way over the phone's own Wi-Fi: the
+user is asked about the server, then about the Function, and Lean on the
+computer re-checks the proof before the first call.
+
 `--registry` (or `GEN_REGISTRY` for `tools/model_bridge.py`) is a
 directory or an https URL. Proved Cells need Lean on the host
 (`tools/pcc.py`); without it gen refuses them and builds instead.

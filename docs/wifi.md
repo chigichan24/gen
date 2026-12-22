@@ -42,8 +42,14 @@ phone:
   The first `https://example.com` took 7.6 s, address and name included;
   five more took 1.6 to 3.5 s each, and two after ten idle minutes 1.6 s.
   64 KiB, the most gen returns from one request, took 1.9 to 3.0 s in all
-  from another server, so the radio's own speed is not measured yet. Still
-  no denied access.
+  from another server. Still no denied access.
+- `adb shell net speed` read 2 MB three times over a 5 GHz network (by its
+  name) at 2.7 to 3.5 MB/s, once the body had begun. The first byte came
+  after 1.9 s each time, for two TLS connections (name server and server);
+  gen in QEMU on the computer needed 0.15 s, and why is not known.
+- After the keys the firmware takes `wsec_restrict` 1 and reads it back, and
+  pages load as before. That it really drops a frame sent unencrypted has
+  not been tried: that needs a transmitter.
 
 How a join goes: gen's handshake (`wifi/`) makes the keys and the chip gets
 only those, never the password; the chip's own supplicant is off
@@ -62,10 +68,10 @@ first. For a network that is not there `SET_SSID` ends with status 3 after
 10 s, as it should. WPA2 with a password only for now. For WPA3 the
 firmware's own names suggest that it leaves SAE to the host (`extsae`,
 `wlc_assoc_start_extauth`): gen would have to compute it. That is read from
-the file, not tried. Once the keys are in place gen asks the firmware to
-drop frames that come unencrypted (`wsec_restrict`); whether this firmware
-knows the variable is not tried yet. `adb shell wifi marks` counts what the
-chip marks received frames with, by kind, to see if gen could tell too.
+the file, not tried. Once the keys are in place gen has the firmware drop
+frames that come unencrypted (`wsec_restrict`). gen itself cannot tell: the
+chip gives received frames the flags 0x1 or 0x801 and an empty status, and
+0x1 is on frames from before the keys and after (`adb shell wifi marks`).
 
 To repeat it, with the files from the phone's own stock image on the host:
 `tools/wifi_files.py`, then `adb shell wifi start` and `adb shell wifi scan`,

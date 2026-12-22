@@ -19,7 +19,7 @@ What gen can do, where it runs, and what comes next. The design is in
 | Proof-carrying Cells (Lean) and contracts | yes | not tried | no |
 | Debug bridge (adb: screenshots, taps, memory, reboot) | TCP | USB | no |
 | EL2 hypervisor and guest VMs | Linux and Android guests | Linux and Android guests (3 GiB; Android's disk on the phone's userdata) | no |
-| Function registries: pull signed, Lean-checked Functions ([registry.md](registry.md)) | over gen's own network, or the host bridge | not tried yet | no |
+| Function registries: pull signed, Lean-checked Functions ([registry.md](registry.md)) | over gen's own network, or the host bridge | over its own Wi-Fi; Lean on the host re-checks the proof | no |
 | Anticipation: Intents proposed from notifications ([anticipation.md](anticipation.md)) | yes (debug bridge, stub provider's apps) | yes (Android guest apps' notifications, 2026-12-22) | no |
 | Network: HTTPS and nothing else ([network.md](network.md), [wifi.md](wifi.md)) | yes | over its own Wi-Fi (WPA2), or a USB cable | no |
 | AppFunctions of real apps (external provider) | host process or Android guest | Android guest (sample notes app) | no |
