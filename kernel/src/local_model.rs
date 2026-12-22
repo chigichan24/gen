@@ -16,12 +16,15 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use gen_llm::quant::Cpu;
 use gen_llm::{Gguf, Pool, Session};
+use sha2::{Digest, Sha256};
 
 use crate::isolation::{BLOCK_1G, GUEST_HIGH_START};
 use crate::model::{Dialect, Message, ModelBackend};
+use crate::overlay::{Storage, SECTOR};
 use crate::{anticipate, sketch, smp};
 
 /// Tokens the model keeps in mind: the system prompt, the conversation and
@@ -66,7 +69,83 @@ fn cpu() -> Cpu {
     Cpu { dotprod: (isar0 >> 44) & 0xf != 0, i8mm: (isar1 >> 52) & 0xf != 0 }
 }
 
-/// The model that is in high RAM, ready to run; `None` if there is none.
+/// The SHA-256 of the header `tools/model_image.py` writes before the model,
+/// which holds the SHA-256 of every part of it: gen runs these weights and
+/// no others from a disk.
+const DIGEST: [u8; 32] = [
+    0xec, 0x4c, 0x23, 0x15, 0x51, 0xa1, 0xa5, 0x54, 0x93, 0xb8, 0xd4, 0xdc, 0x16, 0x73, 0x96, 0x7c,
+    0xfc, 0xc1, 0xc7, 0xdc, 0x42, 0xf9, 0x11, 0x93, 0xd1, 0x6f, 0x5e, 0xdb, 0x7d, 0x1b, 0x84, 0x15,
+];
+const HEADER: usize = 4096;
+/// Where the model starts, after its header.
+const DATA_AT: usize = 1 << 20;
+const PIECE: usize = 64 << 20;
+/// At the end of a partition that also holds something else.
+#[cfg(feature = "board-pixel8")]
+const AREA: u64 = 4 << 30;
+
+/// Copy the model from the board's storage to the start of `ram`, if it is
+/// there: on the Pixel 8 the last 4 GiB of userdata (an Android guest's
+/// disk, if any, is at its start), on QEMU a disk of its own.
+fn load(ram: &mut [u8]) -> Option<Result<(), String>> {
+    #[cfg(feature = "board-pixel8")]
+    let (mut disk, start) = {
+        let disk = match crate::ufs::Partition::find("userdata") {
+            Ok(d) => d,
+            Err(e) => return Some(Err(e)),
+        };
+        let start = (disk.sectors() * SECTOR as u64).checked_sub(AREA)? >> 20 << 20;
+        (disk, start / SECTOR as u64)
+    };
+    #[cfg(not(feature = "board-pixel8"))]
+    let (mut disk, start) = (crate::blk::Disk::model()?, 0);
+
+    let header = match disk.read(start, HEADER / SECTOR) {
+        Ok(h) => h,
+        Err(e) => return Some(Err(String::from(e))),
+    };
+    if &header[..8] != b"GENMODEL" {
+        return None;
+    }
+    Some(copy(&mut disk, start, &header, ram))
+}
+
+fn copy(disk: &mut dyn Storage, start: u64, header: &[u8], ram: &mut [u8]) -> Result<(), String> {
+    if Sha256::digest(header)[..] != DIGEST {
+        return Err(String::from("the model on the disk is not the one this gen was built for"));
+    }
+    let size = u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
+    if size > ram.len() || size.div_ceil(PIECE) * 32 + 16 > HEADER {
+        return Err(format!("a model of {} MB does not fit", size >> 20));
+    }
+    let ram = &mut ram[..size];
+    let begin = crate::timer::ticks();
+    let mut sector = start + (DATA_AT / SECTOR) as u64;
+    for part in ram.chunks_mut(1 << 20) {
+        let bytes = disk.read(sector, part.len().div_ceil(SECTOR))?;
+        part.copy_from_slice(&bytes[..part.len()]);
+        sector += (part.len().div_ceil(SECTOR)) as u64;
+    }
+    crate::println!("gen: model: {} MB read in {} s", size >> 20, seconds_since(begin));
+    let begin = crate::timer::ticks();
+    let good = AtomicBool::new(true);
+    let ram = &*ram;
+    gen_llm::pool::share(&Cores, size.div_ceil(PIECE), 1, |pieces| {
+        for i in pieces {
+            let piece = &ram[i * PIECE..size.min((i + 1) * PIECE)];
+            if Sha256::digest(piece)[..] != header[16 + i * 32..48 + i * 32] {
+                good.store(false, Ordering::Relaxed);
+            }
+        }
+    });
+    if !good.load(Ordering::Relaxed) {
+        return Err(String::from("the weights on the disk are damaged: their SHA-256 is wrong"));
+    }
+    crate::println!("gen: model: the weights are the ones gen expects ({} s to check)", seconds_since(begin));
+    Ok(())
+}
+
+/// The model on this device, ready to run; `None` if there is none.
 ///
 /// # Safety
 /// Nothing else uses high guest RAM, now or later: no guest was booted.
@@ -78,8 +157,10 @@ pub unsafe fn find(high_gibs: u64) -> Option<Result<Session<'static>, String>> {
     let start = GUEST_HIGH_START as *mut u8;
     // SAFETY: `mmu::init` mapped it, and the caller gives it to us.
     let ram: &'static mut [u8] = unsafe { core::slice::from_raw_parts_mut(start, size) };
-    if &ram[..4] != b"GGUF" {
-        return None;
+    // QEMU can put a file straight into RAM (tools/qemu.py --local-model).
+    let there = crate::board::CAN_EXIT && &ram[..4] == b"GGUF";
+    if !there && let Err(e) = load(ram)? {
+        return Some(Err(e));
     }
     Some(open(ram))
 }

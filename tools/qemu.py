@@ -159,6 +159,8 @@ def main():
                     help="model backend behind the host bridge")
     ap.add_argument("--local-model", metavar="FILE",
                     help="a GGUF file for gen to run itself (docs/llm.md); implies --el2, 3 GiB more RAM and 5 cores")
+    ap.add_argument("--model-disk", metavar="FILE",
+                    help="the same model on a disk (tools/model_image.py), read and checked as on the phone")
     ap.add_argument("--interactive", action="store_true",
                     help="keep running until QEMU exits; type on stdin")
     ap.add_argument("--kernel", default=KERNEL)
@@ -199,7 +201,7 @@ def main():
     args = ap.parse_args()
     if args.guest or args.guest_initrd:
         args.el2 = True
-    if args.local_model:
+    if args.local_model or args.model_disk:
         if args.guest:
             ap.error("--local-model uses the RAM a guest would have")
         args.guest_gib = args.guest_gib or 3
@@ -247,7 +249,7 @@ def main():
         "qemu-system-aarch64",
         "-machine", f"virt,gic-version={args.gic}" + (",virtualization=on" if args.el2 else ""),
         # At EL2 gen also keeps guest RAM past its own (docs/hypervisor.md).
-        "-cpu", "cortex-a710" if args.local_model else "cortex-a72", "-m", memory, "-smp", str(args.smp), "-semihosting", "-display", "none",
+        "-cpu", "cortex-a710" if args.local_model or args.model_disk else "cortex-a72", "-m", memory, "-smp", str(args.smp), "-semihosting", "-display", "none",
         "-serial", "stdio" if args.interactive else "pipe:" + os.path.join(tmp, "serial"),
         "-monitor", "none",
         "-global", "virtio-mmio.force-legacy=false",
@@ -259,6 +261,8 @@ def main():
         *(["-device", f"loader,file={args.guest},addr={bundle_at:#x},force-raw=on"] if args.guest else []),
         # gen's own model, where high guest RAM starts (local_model.rs).
         *(model_loaders(args.local_model, tmp) if args.local_model else []),
+        *(["-drive", f"if=none,id=modeldisk,format=raw,readonly=on,file={args.model_disk}",
+           "-device", "virtio-blk-device,drive=modeldisk,serial=gen-model"] if args.model_disk else []),
         # The guest's disk: gen tells it from the Store's by this id
         # (kernel/src/blk.rs: GUEST_DISK_ID).
         *(["-drive", f"if=none,id=guestdisk,format=raw,file={args.guest_disk}",

@@ -128,7 +128,7 @@ mod arm {
                 let q = vld1q_u8(b.add(2));
                 let q0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, low)), eight);
                 let q1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(q)), eight);
-                let t = vdotq_s32(vdotq_s32(vdupq_n_s32(0), q0, vld1q_s8(v)), q1, vld1q_s8(v.add(16)));
+                let t = sdot(sdot(vdupq_n_s32(0), q0, vld1q_s8(v)), q1, vld1q_s8(v.add(16)));
                 sum[i & 1] = vfmaq_n_f32(sum[i & 1], vcvtq_f32_s32(t), scale_of(b) * scales[i]);
             }
             vaddvq_f32(vaddq_f32(sum[0], sum[1]))
@@ -170,6 +170,20 @@ mod arm {
             vst1q_f32(out.as_mut_ptr(), sum);
             out
         }
+    }
+
+    /// SDOT; Rust's own name for it is not stable in every version gen is
+    /// built with.
+    #[target_feature(enable = "dotprod")]
+    #[inline]
+    fn sdot(sum: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        let mut out = sum;
+        // SAFETY: only registers; the caller has dotprod.
+        unsafe {
+            asm!(".arch_extension dotprod", "sdot {o:v}.4s, {a:v}.16b, {b:v}.16b", o = inout(vreg) out, a = in(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack))
+        };
+        out
     }
 
     /// SMMLA; Rust's own name for it is not stable yet.

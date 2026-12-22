@@ -17,6 +17,8 @@ const T_OUT: u32 = 1;
 const T_GET_ID: u32 = 8;
 /// The id of the disk that belongs to the guest.
 pub const GUEST_DISK_ID: &str = "gen-guest";
+/// The id of the disk with gen's own model.
+const MODEL_DISK_ID: &str = "gen-model";
 pub const SECTOR: usize = 512;
 
 pub struct Disk {
@@ -39,9 +41,15 @@ fn take(wanted: impl Fn(&Disk) -> bool) -> Option<Disk> {
 }
 
 impl Disk {
-    /// The Store's disk: the first that is not the guest's.
+    /// The Store's disk: the first with no other owner.
     pub fn init() -> Option<Disk> {
-        take(|d| d.id != GUEST_DISK_ID)
+        take(|d| d.id != GUEST_DISK_ID && d.id != MODEL_DISK_ID)
+    }
+
+    /// The disk with gen's own model (local_model.rs), if any.
+    #[cfg_attr(feature = "board-pixel8", allow(dead_code))]
+    pub fn model() -> Option<Disk> {
+        take(|d| d.id == MODEL_DISK_ID)
     }
 
     /// The disk the host gave the guest, if any.
