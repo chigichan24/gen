@@ -173,6 +173,31 @@ pub fn run_on(i: usize, job: extern "C" fn(u64) -> u64, arg: u64, timeout_us: u6
     Some(r)
 }
 
+/// Run `job` on this core (as number 0) and on every worker that is free,
+/// and return when all are done.
+pub fn run_everywhere(job: &(dyn Fn(usize) + Sync)) {
+    struct Work<'a>(&'a (dyn Fn(usize) + Sync), usize);
+    extern "C" fn start(work: u64) -> u64 {
+        // SAFETY: a `Work` on the stack of `run_everywhere`, which waits
+        // for this worker before it returns.
+        let work = unsafe { &*(work as *const Work) };
+        (work.0)(work.1);
+        0
+    }
+    let works: [Work; MAX_WORKERS] = core::array::from_fn(|i| Work(job, i + 1));
+    let mut posted = [false; MAX_WORKERS];
+    for (i, work) in works.iter().enumerate() {
+        posted[i] = post(i, start, work as *const Work as u64);
+    }
+    job(0);
+    for (slot, _) in SLOTS.iter().zip(posted).filter(|(_, p)| *p) {
+        while slot.state.load(Ordering::Acquire) != DONE {
+            core::hint::spin_loop();
+        }
+        slot.state.store(IDLE, Ordering::Release);
+    }
+}
+
 /// A check that workers really run gen's code on another core: each sums
 /// 1..=n and reports its MPIDR. Prints a line per worker; returns how many
 /// answered right.

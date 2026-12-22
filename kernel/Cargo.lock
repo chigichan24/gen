@@ -387,6 +387,7 @@ dependencies = [
  "chacha20",
  "ed25519-compact",
  "gen-https",
+ "gen-llm",
  "gen-wifi",
  "getrandom",
  "libm",
@@ -397,6 +398,13 @@ dependencies = [
  "smoltcp",
  "ttf-parser",
  "zeroize",
+]
+
+[[package]]
+name = "gen-llm"
+version = "0.1.0"
+dependencies = [
+ "libm",
 ]
 
 [[package]]

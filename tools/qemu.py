@@ -32,8 +32,10 @@ The kernel never exits on its own; this script stops QEMU when done.
 """
 
 import argparse
+import atexit
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -99,6 +101,22 @@ def screenshot(f, path):
         print(reply["error"], file=sys.stderr)
 
 
+def model_loaders(path, tmp, at=0x80000000, piece=1 << 30):
+    """QEMU arguments that put a file into RAM at `at`. QEMU's loader reads
+    a file in one go, which stops at 2 GiB, so a larger one goes in pieces."""
+    if os.path.getsize(path) < 2 << 30:
+        return ["-device", f"loader,file={path},addr={at:#x},force-raw=on"]
+    args = []
+    with open(path, "rb") as f:
+        while chunk := f.read(piece):
+            name = os.path.join(tmp, f"model{len(args)}")
+            with open(name, "wb") as out:
+                out.write(chunk)
+            args += ["-device", f"loader,file={name},addr={at + len(args) // 2 * piece:#x},force-raw=on"]
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)
+    return args
+
+
 def follow(f, serial_in, path):
     """Run commands appended to `path` until one says quit."""
     open(path, "a").close()
@@ -139,6 +157,8 @@ def main():
                     help="a line to type on the serial console; repeatable")
     ap.add_argument("--model", choices=["fake", "anthropic", "manual"],
                     help="model backend behind the host bridge")
+    ap.add_argument("--local-model", metavar="FILE",
+                    help="a GGUF file for gen to run itself (docs/llm.md); implies --el2, 3 GiB more RAM and 5 cores")
     ap.add_argument("--interactive", action="store_true",
                     help="keep running until QEMU exits; type on stdin")
     ap.add_argument("--kernel", default=KERNEL)
@@ -179,6 +199,11 @@ def main():
     args = ap.parse_args()
     if args.guest or args.guest_initrd:
         args.el2 = True
+    if args.local_model:
+        if args.guest:
+            ap.error("--local-model uses the RAM a guest would have")
+        args.guest_gib = args.guest_gib or 3
+        args.smp = max(args.smp, 5)
     if args.registry:
         if not args.model:
             ap.error("--registry needs --model: registries are reached through the model bridge")
@@ -222,7 +247,7 @@ def main():
         "qemu-system-aarch64",
         "-machine", f"virt,gic-version={args.gic}" + (",virtualization=on" if args.el2 else ""),
         # At EL2 gen also keeps guest RAM past its own (docs/hypervisor.md).
-        "-cpu", "cortex-a72", "-m", memory, "-smp", str(args.smp), "-semihosting", "-display", "none",
+        "-cpu", "cortex-a710" if args.local_model else "cortex-a72", "-m", memory, "-smp", str(args.smp), "-semihosting", "-display", "none",
         "-serial", "stdio" if args.interactive else "pipe:" + os.path.join(tmp, "serial"),
         "-monitor", "none",
         "-global", "virtio-mmio.force-legacy=false",
@@ -232,6 +257,8 @@ def main():
         # start of high guest RAM (kernel/src/guest.rs: BUNDLE_IPA at
         # physical 0x5400_0000, BUNDLE_HIGH_IPA at 0x8000_0000).
         *(["-device", f"loader,file={args.guest},addr={bundle_at:#x},force-raw=on"] if args.guest else []),
+        # gen's own model, where high guest RAM starts (local_model.rs).
+        *(model_loaders(args.local_model, tmp) if args.local_model else []),
         # The guest's disk: gen tells it from the Store's by this id
         # (kernel/src/blk.rs: GUEST_DISK_ID).
         *(["-drive", f"if=none,id=guestdisk,format=raw,file={args.guest_disk}",

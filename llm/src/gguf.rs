@@ -94,6 +94,9 @@ impl<'a> Texts<'a> {
 pub struct Gguf<'a> {
     pub values: BTreeMap<&'a str, Value<'a>>,
     tensors: BTreeMap<&'a str, Tensor<'a>>,
+    /// Where the last weights end: the file's size, for a file found in
+    /// memory that is larger than it.
+    pub end: usize,
 }
 
 struct Reader<'a> {
@@ -212,6 +215,7 @@ impl<'a> Gguf<'a> {
         };
         let start = r.at.next_multiple_of(align);
         let mut tensors = BTreeMap::new();
+        let mut last = start;
         for (name, cols, rows, id, offset) in found {
             let kind = Kind::from_id(id).ok_or_else(|| format!("{name}: weights of kind {id} are not supported"))?;
             let bytes = kind
@@ -221,9 +225,10 @@ impl<'a> Gguf<'a> {
                 .ok_or_else(|| format!("{name}: a bad shape"))?;
             let at = start.checked_add(offset).ok_or("a bad offset")?;
             let end = at.checked_add(bytes).filter(|&e| e <= data.len()).ok_or_else(|| format!("{name} lies outside the file"))?;
+            last = last.max(end);
             tensors.insert(name, Tensor { kind, cols, rows, data: &data[at..end] });
         }
-        Ok(Gguf { values, tensors })
+        Ok(Gguf { values, tensors, end: last })
     }
 
     pub fn text(&self, key: &str) -> Option<&'a str> {

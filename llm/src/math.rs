@@ -1,6 +1,7 @@
 //! Vector arithmetic on `f32`, written so the compiler turns the loops into
 //! SIMD: fixed-size chunks, no branches.
 
+#[cfg(not(target_arch = "aarch64"))]
 const LANES: usize = 16;
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {

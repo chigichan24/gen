@@ -2,8 +2,7 @@
 //!
 //! Everything above it (the Generator) builds requests and parses text. Where
 //! the model runs is a backend detail: `HostBridge` asks a process on the
-//! host over virtio-console; an on-device backend can replace it later
-//! without touching the Generator.
+//! host; `local_model::Local` runs a model on the device's own cores.
 //!
 //! The same host link also offers a `Toolchain` (an assembler for Cells).
 //! It sits behind its own interface so it can move on-device separately.
@@ -24,9 +23,30 @@ pub struct Message {
     pub content: String,
 }
 
+/// How a model describes a screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    /// A2UI messages and Function calls as JSON.
+    A2ui,
+    /// Short Markdown that gen turns into A2UI (kernel/src/sketch.rs), for
+    /// small models.
+    Sketch,
+}
+
 pub trait ModelBackend {
     /// Complete a conversation and return the model's text.
     fn complete(&mut self, system: &str, messages: &[Message]) -> Result<String, String>;
+
+    /// The language of screens this model is asked to write.
+    fn dialect(&self) -> Dialect {
+        Dialect::A2ui
+    }
+
+    /// Complete the conversation that decides the next screen. `partial`
+    /// sees the reply as it grows, if the backend can tell.
+    fn screen(&mut self, system: &str, messages: &[Message], _partial: &mut dyn FnMut(&str)) -> Result<String, String> {
+        self.complete(system, messages)
+    }
 }
 
 pub trait Toolchain {
@@ -83,6 +103,15 @@ pub trait Toolchain {
     /// theorem an implementation must prove.
     fn check_spec(&mut self, _spec: &str) -> Result<(String, String), String> {
         Err(String::from("this toolchain has no proof checker"))
+    }
+}
+
+/// No tools for making Cells on this device or beside it.
+pub struct NoToolchain;
+
+impl Toolchain for NoToolchain {
+    fn assemble(&mut self, _source: &str) -> Result<Vec<u8>, String> {
+        Err(String::from("no assembler is connected"))
     }
 }
 

@@ -3,8 +3,11 @@
 //! Every tap on a surface and every line typed on the serial console is an
 //! Intent for the Generator, which answers with the next screen.
 
+use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use crate::a2ui::Renderer;
 use crate::generator::{Generator, Intent};
@@ -136,7 +139,14 @@ pub fn run(
         };
         draw_banner(&mut renderer, &mut gpu, "Generating...");
         wants_wifi = false;
-        if let Err(e) = generator.handle(intent, &mut renderer) {
+        // Show the screen line by line while a model on this device writes
+        // it: that takes seconds, and the first line is often the answer.
+        let shared = Rc::new(RefCell::new(gpu));
+        generator.live = Some(live_view(shared.clone()));
+        let result = generator.handle(intent, &mut renderer);
+        generator.live = None;
+        gpu = Rc::into_inner(shared).expect("only the live view shared it").into_inner();
+        if let Err(e) = result {
             crate::println!("gen: generator error: {e}");
             // On a phone the log is hidden: say it on screen.
             draw_banner(&mut renderer, &mut gpu, &alloc::format!("Could not generate: {e}"));
@@ -150,6 +160,25 @@ pub fn run(
             }
         }
     }
+}
+
+/// Draws the finished lines of a sketch (sketch.rs) as it grows.
+fn live_view(gpu: Rc<RefCell<Gpu>>) -> Box<dyn FnMut(&str)> {
+    let mut shown = 0;
+    Box::new(move |text| {
+        let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+        if whole.len() == shown {
+            return;
+        }
+        shown = whole.len();
+        if whole.trim().is_empty() || whole.trim_start().starts_with('@') {
+            return; // nothing yet, or a Function call
+        }
+        let mut renderer = Renderer::new();
+        if renderer.apply(&crate::sketch::expand(whole)).is_ok() {
+            draw_banner(&mut renderer, &mut gpu.borrow_mut(), "Generating...");
+        }
+    })
 }
 
 /// The home screen, with a way to Wi-Fi where there is a radio: without a

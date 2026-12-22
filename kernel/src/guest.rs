@@ -531,6 +531,11 @@ pub fn offer(mut vm: Vm) {
     unsafe { *(&raw mut GUEST) = Some(vm) };
 }
 
+/// Was a guest booted?
+pub fn present() -> bool {
+    with_guest(|_| ()).is_some()
+}
+
 /// Run `f` on the booted guest, if there is one (the debug bridge's
 /// `guest` commands).
 pub fn with_guest<R>(f: impl FnOnce(&mut Vm) -> R) -> Option<R> {

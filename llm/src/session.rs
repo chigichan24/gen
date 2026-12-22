@@ -49,10 +49,14 @@ impl<'a> Session<'a> {
     /// The model in the GGUF file `file`, with everything it needs besides
     /// the weights in `memory`.
     pub fn new(file: &'a [u8], memory: &'a mut [u8], context: usize, cpu: Cpu) -> Result<Self, String> {
-        let file = Gguf::parse(file)?;
+        Self::open(&Gguf::parse(file)?, memory, context, cpu)
+    }
+
+    /// As `new`, for a file already parsed.
+    pub fn open(file: &Gguf<'a>, memory: &'a mut [u8], context: usize, cpu: Cpu) -> Result<Self, String> {
         let mut arena = Arena::new(memory);
-        let tokenizer = Tokenizer::new(&file, &mut arena)?;
-        let model = Model::new(&file, context)?;
+        let tokenizer = Tokenizer::new(file, &mut arena)?;
+        let model = Model::new(file, context)?;
         let state = model.state(&mut arena)?;
         Ok(Session {
             begin: tokenizer.control("<bos>")?,
@@ -104,6 +108,7 @@ impl<'a> Session<'a> {
             let last = predict && self.cached.len() + part.len() == tokens.len();
             self.model.forward(pool, self.cpu, &mut self.state, part, last)?;
             self.cached.extend_from_slice(part);
+            pool.between();
         }
         Ok(tokens.len() - same)
     }
@@ -147,6 +152,7 @@ impl<'a> Session<'a> {
             }
             self.model.forward(pool, self.cpu, &mut self.state, &[next], true)?;
             self.cached.push(next);
+            pool.between();
         };
         Ok((String::from_utf8_lossy(&bytes).into_owned(), stop, cost))
     }

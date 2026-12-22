@@ -5,9 +5,13 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 pub trait Pool: Sync {
     /// How many cores `run` uses.
     fn cores(&self) -> usize;
-    /// Run `job(core)` once on every core, for `core` in `0..cores()`, and
-    /// return when all are done.
+    /// Run `job` on every core that is free, the caller's always among
+    /// them, each with its own number below `cores()`; return when all are
+    /// done.
     fn run(&self, job: &(dyn Fn(usize) + Sync));
+    /// Called between steps of a long computation (a token, or a batch of
+    /// a prompt), for whatever else the caller has to keep going.
+    fn between(&self) {}
 }
 
 /// Only the caller's core.

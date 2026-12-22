@@ -68,6 +68,7 @@ mod provider;
 mod registry;
 mod registry_net;
 mod keyboard;
+mod local_model;
 mod rtc;
 mod wifi;
 #[cfg(feature = "board-pixel8")]
@@ -76,6 +77,7 @@ use gen_https::date;
 mod screen_log;
 mod shell;
 mod signals;
+mod sketch;
 mod smp;
 #[allow(dead_code)] // the hardware model in it is used only by the proofs
 mod stage2;
@@ -475,12 +477,34 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
             alloc::boxed::Box::new(l) as alloc::boxed::Box<dyn model::LineLink>
         }),
     };
-    let generator = model_link.map(|c| {
-        let link = model::HostLink::over(c);
-        let mut generator = generator::Generator::new(
-            alloc::boxed::Box::new(model::HostBridge(link.clone())),
-            alloc::boxed::Box::new(model::HostToolchain(link)),
-        );
+    // A model on the device, if one was put in the RAM a guest would have.
+    let local = if guest::present() || guest::args().get("model") == Some("host") {
+        None
+    } else {
+        // SAFETY: no guest was booted, and none is later.
+        unsafe { local_model::find(mmu::guest_gibs()) }
+    };
+    let local = local.and_then(|found| {
+        found.map_err(|e| println!("gen: model: cannot use the one on this device: {e}")).ok()
+    });
+    let link = model_link.map(model::HostLink::over);
+    let backend: Option<alloc::boxed::Box<dyn model::ModelBackend>> = match (local, &link) {
+        (Some(session), link) => {
+            println!("gen: model backend: on this device");
+            let host = link.clone().map(|l| alloc::boxed::Box::new(model::HostBridge(l)) as _);
+            let mut local = local_model::Local::new(session, host);
+            local.warm(&generator::function_list());
+            Some(alloc::boxed::Box::new(local))
+        }
+        (None, Some(link)) => Some(alloc::boxed::Box::new(model::HostBridge(link.clone()))),
+        (None, None) => None,
+    };
+    let toolchain: alloc::boxed::Box<dyn model::Toolchain> = match link {
+        Some(link) => alloc::boxed::Box::new(model::HostToolchain(link)),
+        None => alloc::boxed::Box::new(model::NoToolchain),
+    };
+    let generator = backend.map(|backend| {
+        let mut generator = generator::Generator::new(backend, toolchain);
         if !history.is_empty() {
             println!("gen: store: the model remembers {} messages", history.len());
             generator.restore(core::mem::take(&mut history));

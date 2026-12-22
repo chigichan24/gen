@@ -1605,3 +1605,85 @@ mod keyboard_tests {
         assert_eq!(press(&mut k, Action::Cancel), Outcome::Cancelled);
     }
 }
+
+#[path = "../../kernel/src/sketch.rs"]
+pub mod sketch;
+
+#[cfg(test)]
+mod sketch_tests {
+    use super::sketch::*;
+    use serde_json::{json, Value};
+
+    fn parts(reply: &str) -> Vec<Value> {
+        let v: Value = serde_json::from_str(&expand(reply)).unwrap();
+        v["createSurface"]["components"].as_array().unwrap().clone()
+    }
+
+    fn part(parts: &[Value], id: &str) -> Value {
+        parts.iter().find(|p| p["id"] == id).unwrap().clone()
+    }
+
+    #[test]
+    fn a_screen() {
+        let p = parts("# 買い物\n\n> 今日\n- [ ] 牛乳\n- [x] **卵**\n- item\n---\n[+1](add count=3 who=\"a b\")");
+        assert_eq!(part(&p, "root")["children"], json!(["l0", "l1", "l2", "l3", "l4", "l5", "l6b0"]));
+        assert_eq!(part(&p, "l0")["text"], "# 買い物");
+        assert_eq!(part(&p, "l1")["variant"], "caption");
+        assert_eq!((&part(&p, "l2")["label"], &part(&p, "l2")["value"]), (&json!("牛乳"), &json!(false)));
+        assert_eq!((&part(&p, "l3")["label"], &part(&p, "l3")["value"]), (&json!("卵"), &json!(true)));
+        assert_eq!(part(&p, "l4")["text"], "- item");
+        assert_eq!(part(&p, "l5")["component"], "Divider");
+        assert_eq!(part(&p, "l6b0")["action"]["event"], json!({"name": "add", "context": {"count": 3, "who": "a b"}}));
+        assert_eq!(part(&p, "l6t0")["text"], "+1");
+    }
+
+    #[test]
+    fn buttons_side_by_side() {
+        let p = parts("[Yes](yes) [No](no)");
+        assert_eq!(part(&p, "l0")["component"], "Row");
+        assert_eq!(part(&p, "l0")["children"], json!(["l0b0", "l0b1"]));
+    }
+
+    #[test]
+    fn calls() {
+        let call = |r: &str| serde_json::from_str::<Value>(&expand(r)).unwrap()["callFunction"].clone();
+        assert_eq!(call("@clock#now {}"), json!({"id": "clock#now", "args": {}}));
+        assert_eq!(call("@clock#now()"), json!({"id": "clock#now", "args": {}}));
+        assert_eq!(call("# 割り勘\n@money#split {\"total\": 1000}"), json!({"id": "money#split", "args": {"total": 1000}}));
+        assert_eq!(call("@a.b/.C#d(x=1)"), json!({"id": "a.b/.C#d", "args": {"x": 1}}));
+        assert!(complete("@clock#now {}\n"));
+        assert!(!complete("@clock#now {"));
+        assert!(!complete("# a\nb\n"));
+    }
+
+    /// Whatever the model writes, the surface is whole: every id a
+    /// component names is there, once.
+    #[test]
+    fn any_text_gives_a_whole_surface() {
+        let bits = ["[", "](", ")", "# ", "- [ ]", "@", "#", "\n", "\"", "=", "a", "---", "> ", " ", "漢", "{", "}", "|"];
+        let mut seed = 7u32;
+        for _ in 0..20_000 {
+            let text: String = (0..12)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    bits[(seed >> 16) as usize % bits.len()]
+                })
+                .collect();
+            complete(&text);
+            let out = expand(&text);
+            if out.contains("callFunction") {
+                continue;
+            }
+            let p = parts(&text);
+            let mut ids: Vec<&str> = p.iter().map(|c| c["id"].as_str().unwrap()).collect();
+            for c in &p {
+                let named = c["children"].as_array().into_iter().flatten().chain(c.get("child"));
+                assert!(named.into_iter().all(|n| ids.contains(&n.as_str().unwrap())), "{text:?}");
+            }
+            let n = ids.len();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(n, ids.len(), "{text:?}");
+        }
+    }
+}

@@ -17,10 +17,11 @@ use crate::anticipate::{self, Proposal};
 use crate::function::{self, registry, Function, Implementation, Type};
 use crate::contract::{self, Draft};
 use crate::permission::{self, Choice};
-use crate::model::{Message, ModelBackend, Spec, Toolchain};
+use crate::model::{Dialect, Message, ModelBackend, Spec, Toolchain};
 use crate::registry::{self as sources, Candidate, Example, Mode};
 use crate::registry_net;
 use crate::signals;
+use crate::sketch;
 
 const MAX_HISTORY: usize = 16;
 const MAX_FUNCTION_ROUNDS: usize = 3;
@@ -60,6 +61,8 @@ pub struct Generator {
     anticipation_asked: bool,
     /// The model failed on the last look: not before this tick again.
     anticipation_retry: u64,
+    /// Shows a reply while the model writes it.
+    pub live: Option<Box<dyn FnMut(&str)>>,
 }
 
 /// Function calls held back until the user answers a registry's offer.
@@ -118,6 +121,7 @@ impl Generator {
             proposing: None,
             anticipation_asked: false,
             anticipation_retry: 0,
+            live: None,
         }
     }
 
@@ -196,9 +200,22 @@ impl Generator {
             self.specs = Some(self.toolchain.specs());
         }
         for _ in 0..=MAX_FUNCTION_ROUNDS + 1 {
-            let reply = self.backend.complete(&system_prompt(self.specs.as_deref().unwrap_or(&[])), &self.history)?;
+            let dialect = self.backend.dialect();
+            let system = system_prompt(dialect, self.specs.as_deref().unwrap_or(&[]));
+            let live = &mut self.live;
+            let reply = self.backend.screen(&system, &self.history, &mut |text| {
+                if let Some(live) = live {
+                    live(text);
+                }
+            })?;
             self.push("assistant", reply.clone());
-            let calls = apply_reply(&reply, renderer);
+            let calls = match dialect {
+                Dialect::A2ui => apply_reply(&reply, renderer),
+                Dialect::Sketch => {
+                    crate::println!("gen: the model wrote:\n{reply}");
+                    apply_reply(&sketch::expand(&reply), renderer)
+                }
+            };
             if calls.is_empty() {
                 // A layout fault: the screen is taller than the display and
                 // there is no scrolling. Give the model one chance to redraw.
@@ -208,9 +225,11 @@ impl Generator {
                 }
                 crate::println!("gen: layout fault: screen is {height}px tall, asking for a shorter one");
                 redrawn = true;
-                self.push("user", format!(
+                self.push("user", if dialect == Dialect::Sketch {
+                    String::from("That screen is too tall: the bottom is cut off. Write it again with half as many lines.")
+                } else { format!(
                     "Layout feedback: that screen is {height}px tall but the display shows only {SCREEN_HEIGHT}px and cannot scroll, so the bottom is cut off. Send a new createSurface that fits: shorter text, fewer components, or split it across screens with Buttons."
-                ));
+                ) });
                 continue;
             }
             match self.run_calls(Vec::new(), calls, renderer)? {
@@ -1351,10 +1370,13 @@ Answer with exactly one line of JSON and nothing else:
     )
 }
 
-fn system_prompt(specs: &[(String, String)]) -> String {
+fn system_prompt(dialect: Dialect, specs: &[(String, String)]) -> String {
     let mut functions = function_list();
     for (id, description) in specs.iter().filter(|(id, _)| registry().get(id).is_none()) {
         functions.push_str(&format!("- {id}: {description} (generated with a proof on first use)\n"));
+    }
+    if dialect == Dialect::Sketch {
+        return sketch::system_prompt(&functions);
     }
     format!(
         r##"You are the Generator inside gen, a mobile operating system with no apps.
