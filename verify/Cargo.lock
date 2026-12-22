@@ -307,8 +307,10 @@ dependencies = [
 name = "gen-verify"
 version = "0.1.0"
 dependencies = [
+ "chacha20",
  "gen-https",
  "serde_json",
+ "sha2",
  "zeroize",
 ]
 

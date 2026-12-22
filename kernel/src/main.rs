@@ -29,6 +29,7 @@ mod console;
 mod contract;
 mod debug_bridge;
 mod device_functions;
+mod drbg;
 mod entropy;
 mod exceptions;
 mod fdt;

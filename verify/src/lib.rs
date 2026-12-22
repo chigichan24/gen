@@ -93,6 +93,9 @@ extern crate alloc;
 #[path = "../../kernel/src/permission.rs"]
 pub mod permission;
 
+#[path = "../../kernel/src/drbg.rs"]
+pub mod drbg;
+
 #[path = "../../kernel/src/photo.rs"]
 pub mod photo;
 

@@ -45,10 +45,11 @@ phone:
   from another server. Still no denied access.
 - `adb shell net speed` read 2 MB three times over a 5 GHz network (by its
   name) at 2.7 to 3.5 MB/s, once the body had begun. The first byte came
-  after 1.9 s each time, for two TLS connections (name server and server);
-  gen in QEMU on the computer needed 0.15 s, and why is not known.
+  after 1.9 s each time, for two TLS connections (name server and server).
+  Most of that was the firmware's slow randomness, since fixed
+  ([network.md](network.md#speed)); not measured again over Wi-Fi yet.
 - After the keys the firmware takes `wsec_restrict` 1 and reads it back, and
-  pages load as before. That it really drops a frame sent unencrypted has
+  pages load as before, also after the router renewed the group key. That it really drops a frame sent unencrypted has
   not been tried: that needs a transmitter.
 
 How a join goes: gen's handshake (gen-wifi) makes the keys and the chip gets

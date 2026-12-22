@@ -194,8 +194,9 @@ Facts confirmed on the phone, for whoever touches the Pixel 8 board
   and does not change the time. gen reads the clock and never sets it. On the
   phone tried, it ran at the right rate but 21 h 8 min slow; gen corrects
   the date from the network ([network.md](network.md#the-date)).
-- **Randomness.** The secure monitor's TRNG (SMCCC TRNG_RND64) answers; the
-  Pixel 8 is where gen uses it.
+- **Randomness.** The secure monitor's TRNG (SMCCC TRNG_RND64) answers, but
+  asking it for 8 bytes (with a look at its version) took 62 ms; gen uses it
+  to seed a generator.
 - **PCIe to the Wi-Fi chip.** The chip hangs on the second root complex
   (HSI2: ELBI 0x1312_0000, DBI 0x1340_0000, PHY 0x1316_0000), one lane. The
   bootloader leaves the PHY isolated (PMU 0x1546_3EC8 = 0xc0), the link

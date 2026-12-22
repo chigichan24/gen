@@ -37,7 +37,11 @@ hardware address is random at every boot.
 
 Keys need randomness, and gen takes it only from hardware: the CPU's
 generator, virtio-rng, or the phone's firmware. Without it, requests fail;
-they do not run with less.
+they do not run with less. The Pixel 8's firmware needs 62 ms for each
+number, so there it seeds a generator
+([kernel/src/drbg.rs](../kernel/src/drbg.rs): ChaCha20 whose key is replaced
+at every request), again after an hour or a mebibyte. If the firmware then
+gives no seed, requests fail as well.
 
 ## The date
 
@@ -132,6 +136,11 @@ Names are remembered for as long as their answer allows, at most five
 minutes, which saves a whole connection. `adb shell net speed URL` reads a
 large file from an allowed server and logs when each piece was sent and
 received.
+
+On the Pixel 8 that showed where the time went: 200 random bytes, what two
+connections take, took 1.55 s straight from the firmware. With the generator
+they take microseconds, and over a USB cable the first byte of a page came
+after 63 to 71 ms instead of 940 to 974 (one connection, the name known).
 
 ## Not yet
 
