@@ -95,8 +95,9 @@ tools/net_host.py tcp:127.0.0.1:7003
 ```
 
 The computer is a wire. What passes through is the TLS that gen and the
-server speak, so it learns addresses and amounts, never contents. When the
-phone's Wi-Fi works, it takes this place without a change above `nic.rs`.
+server speak, so it learns addresses and amounts, never contents. On the
+Pixel 8 the phone's own Wi-Fi now takes this place ([wifi.md](wifi.md)),
+with little change above `nic.rs`.
 
 ## Checks
 

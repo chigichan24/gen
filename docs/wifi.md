@@ -18,9 +18,9 @@ it stands" below say.
 ([kernel/src/zuma_wifi.rs](../kernel/src/zuma_wifi.rs); what the chip sends
 is parsed in [kernel/src/wifi_proto.rs](../kernel/src/wifi_proto.rs), which
 has no hardware access and is tested in `verify/`) starts the firmware,
-scans, and serves gen's Wi-Fi screen and network. Joining and data frames
-are written but **have not worked yet**: only the user joins a network, on
-gen's own screen. On the phone:
+scans, joins, and serves gen's Wi-Fi screen and network. On 2026-12-22 the
+user joined a WPA2 network on gen's own screen, and gen read a page over
+HTTPS with nothing but the phone's own radio. On the phone:
 
 - The chip has 4 MiB of RAM. Firmware and settings, loaded and read back,
   are up after 465 ms, with 43 rings to the chip and 4 from it, and answer
@@ -33,6 +33,13 @@ gen's own screen. On the phone:
 - gen's Wi-Fi screen lists the networks, in pages. The debug bridge takes no
   screen capture while a password is typed. The home screen gets its Wi-Fi
   button once the firmware runs.
+- The join went through the four messages of the handshake, and later
+  through a renewal of the group key while connected. DHCP gave an address.
+  The first `https://example.com` took 7.6 s, address and name included;
+  five more took 1.6 to 3.5 s each, and two after ten idle minutes 1.6 s.
+  64 KiB, the most gen returns from one request, took 1.9 to 3.0 s in all
+  from another server, so the radio's own speed is not measured yet. Still
+  no denied access.
 
 How a join goes: gen's handshake (`wifi/`) makes the keys and the chip gets
 only those, never the password; the chip's own supplicant is off
@@ -48,7 +55,11 @@ left before its keys are installed. The request to join is `SET_SSID` (26):
 this firmware (WLC 18.2) refuses the variable `join` with -14, in the
 versioned layout from 78 to 256 bytes, though the Linux driver sends it
 first. For a network that is not there `SET_SSID` ends with status 3 after
-10 s, as it should. WPA2 with a password only for now.
+10 s, as it should. WPA2 with a password only for now. For WPA3 the
+firmware's own names suggest that it leaves SAE to the host (`extsae`,
+`wlc_assoc_start_extauth`): gen would have to compute it. That is read from
+the file, not tried. Not checked either: whether the firmware drops frames
+that come unencrypted once the keys are in place (`wsec_restrict`).
 
 To repeat it, with the files from the phone's own stock image on the host:
 `tools/wifi_files.py`, then `adb shell wifi start` and `adb shell wifi scan`,
