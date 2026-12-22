@@ -48,6 +48,8 @@ pub fn run(
         crate::println!("gen: bad home surface: {e}");
     }
     draw(&mut renderer, &mut gpu);
+    // The home screen is up, without a way to Wi-Fi: a radio may still come.
+    let mut wants_wifi = !restored && !crate::wifi::available();
     // Bytes typed so far: UTF-8, so a character may span several reads.
     let mut typed: Vec<u8> = Vec::new();
 
@@ -55,6 +57,14 @@ pub fn run(
         // Until the next interrupt (the timer ticks at 10 Hz), the guest
         // runs if there is one; otherwise gen sleeps.
         crate::guest::idle();
+        if wants_wifi && crate::wifi::available() {
+            wants_wifi = false;
+            renderer = Renderer::new();
+            match renderer.apply(&home()) {
+                Ok(()) => draw(&mut renderer, &mut gpu),
+                Err(e) => crate::println!("gen: bad home surface: {e}"),
+            }
+        }
 
         let mut intent = None;
         while let Some(byte) = Uart.try_read_byte() {
@@ -102,7 +112,10 @@ pub fn run(
             crate::provider::poll_notifications();
             if let Some(generator) = generator.as_mut().filter(|_| crate::signals::fresh()) {
                 match generator.anticipate(&mut renderer) {
-                    Ok(true) => draw(&mut renderer, &mut gpu),
+                    Ok(true) => {
+                        wants_wifi = false;
+                        draw(&mut renderer, &mut gpu);
+                    }
                     Ok(false) => {}
                     Err(e) => crate::println!("gen: anticipation: {e}"),
                 }
@@ -121,6 +134,7 @@ pub fn run(
             continue;
         };
         draw_banner(&mut renderer, &mut gpu, "Generating...");
+        wants_wifi = false;
         if let Err(e) = generator.handle(intent, &mut renderer) {
             crate::println!("gen: generator error: {e}");
             // On a phone the log is hidden: say it on screen.

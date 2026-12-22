@@ -1276,10 +1276,10 @@ pub fn idle() {
 struct Radio;
 
 impl crate::wifi::Radio for Radio {
-    /// One pass misses networks, so three.
+    /// One pass (5 s) misses networks, so two.
     fn scan(&mut self) -> Result<Vec<crate::wifi::Found>> {
         let mut all: Vec<Heard> = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..2 {
             for h in wifi().scan()? {
                 match all.iter().position(|a| a.access_point == h.access_point && a.band == h.band) {
                     Some(i) if all[i].signal < h.signal => all[i] = h,

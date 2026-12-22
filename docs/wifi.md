@@ -17,8 +17,10 @@ it stands" below say.
 **Where it stands.** The driver
 ([kernel/src/zuma_wifi.rs](../kernel/src/zuma_wifi.rs); what the chip sends
 is parsed in [kernel/src/wifi_proto.rs](../kernel/src/wifi_proto.rs), which
-has no hardware access and is tested in `verify/`) starts the firmware and
-scans; it does not join a network yet. On the phone:
+has no hardware access and is tested in `verify/`) starts the firmware,
+scans, and serves gen's Wi-Fi screen and network. Joining and data frames
+are written but **not tried yet**: only the user joins a network, on gen's
+own screen. On the phone:
 
 - The chip has 4 MiB of RAM. Firmware and settings, loaded and read back,
   are up after 465 ms, with 43 rings to the chip and 4 from it, and answer
@@ -27,7 +29,16 @@ scans; it does not join a network yet. On the phone:
 - Country JP is accepted. `scan_ver` is 3.
 - Three passive scans ended with status 0 and every result understood: 19,
   10 and 17 access points, one or two of them on 5 GHz, none on 6 GHz. One
-  passive pass therefore misses networks; a screen should merge several.
+  passive pass (5 s) therefore misses networks, and gen's screen merges two.
+- gen's Wi-Fi screen lists the networks. The home screen gets its Wi-Fi
+  button once the firmware runs.
+
+How a join goes: gen's handshake (`wifi/`) makes the keys and the chip gets
+only those, never the password; the chip's own supplicant is off
+(`sup_wpa` 0). Frames for the access point travel on the first ring after
+the common ones, whole, with the inner header the host adds (the firmware
+lists `host_sfhllc` in `cap`). The last frame of the handshake must have
+left before its keys are installed. WPA2 with a password only for now.
 
 To repeat it, with the files from the phone's own stock image on the host:
 `tools/wifi_files.py`, then `adb shell wifi start` and `adb shell wifi scan`,
