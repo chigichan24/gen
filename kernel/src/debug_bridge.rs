@@ -358,6 +358,11 @@ pub fn service() {
             b.heard = last;
             b.patience = PATIENCE;
         }
+        // The host sends a packet in one go: a pause in the middle means it
+        // gave up, and what comes next is not the rest.
+        if b.session.receiving() && counter().0 - b.heard > 2 * freq {
+            b.session.reset();
+        }
         // Without a working bridge only the phone's buttons are left, so
         // when it seems dead, try a fresh start, less and less often.
         #[cfg(feature = "board-pixel8")]

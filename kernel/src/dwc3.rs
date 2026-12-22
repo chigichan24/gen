@@ -39,6 +39,7 @@ const fn depcmd(ep: usize) -> usize {
 const CMD_SETEPCONFIG: u32 = 1;
 const CMD_SETTRANSFRESOURCE: u32 = 2;
 const CMD_SETSTALL: u32 = 4;
+const CMD_CLEARSTALL: u32 = 5;
 const CMD_STARTTRANSFER: u32 = 6;
 const CMD_ENDTRANSFER: u32 = 8;
 const CMD_DEPSTARTCFG: u32 = 9;
@@ -438,12 +439,20 @@ impl Usb {
                 }
                 true
             }
+            // CLEAR_FEATURE(ENDPOINT_HALT)
+            (0x02, 1) if value == 0 && self.configured && matches!(s[4], 0x01 | 0x81) => {
+                self.clear_halt(if s[4] == 0x01 { BULK_OUT } else { BULK_IN });
+                true
+            }
             // SET_INTERFACE, CLEAR_FEATURE, SET_FEATURE: accept.
             (0x01, 11) | (0x00, 1) | (0x02, 1) | (0x00, 3) => true,
             _ => false,
         };
         if !ok {
-            println!("usb: stall {request_type:#x} {request:#x} {value:#x}");
+            // macOS asks for a BOS descriptor over and over; there is none.
+            if value != 0x0F00 {
+                println!("usb: stall {request_type:#x} {request:#x} {value:#x}");
+            }
             self.stall();
             return;
         }
@@ -478,18 +487,36 @@ impl Usb {
     /// or the next configuration would wait for it for ever.
     fn unconfigure(&mut self) {
         self.configured = false;
-        for (ep, active) in [(BULK_OUT, self.out_armed), (BULK_IN, self.in_busy)] {
-            if active {
-                // The transfer's number is what the start command left.
-                let resource = (r32(depcmd(ep) + 0xC) >> 16) & 0x7f;
-                self.command(ep, CMD_ENDTRANSFER | 1 << 11 | resource << 16, [0; 3]);
-            }
-        }
-        self.out_armed = false;
-        self.in_busy = false;
+        self.end(BULK_OUT);
+        self.end(BULK_IN);
         self.received.clear();
         self.sending.clear();
         self.outgoing.clear();
+        self.restarted = true;
+    }
+
+    /// Take back the transfer under way on a bulk endpoint.
+    fn end(&mut self, ep: usize) {
+        let active = if ep == BULK_OUT { &mut self.out_armed } else { &mut self.in_busy };
+        if core::mem::take(active) {
+            // The transfer's number is what the start command left.
+            let resource = (r32(depcmd(ep) + 0xC) >> 16) & 0x7f;
+            self.command(ep, CMD_ENDTRANSFER | 1 << 11 | resource << 16, [0; 3]);
+        }
+    }
+
+    /// The host clears an endpoint's halt when it opens the interface: both
+    /// sides count packets from zero again, and what was under way is void.
+    fn clear_halt(&mut self, ep: usize) {
+        self.end(ep);
+        self.command(ep, CMD_CLEARSTALL, [0; 3]);
+        if ep == BULK_OUT {
+            self.received.clear();
+            self.arm_out();
+        } else {
+            self.sending.clear();
+            self.outgoing.clear();
+        }
         self.restarted = true;
     }
 
