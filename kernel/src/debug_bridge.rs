@@ -1048,8 +1048,13 @@ pub fn restart_after_panic(seconds: u64) {
         }
     }
     RESTART_TO_BOOTLOADER.store(true, Ordering::Relaxed);
+    PANICKED.store(true, Ordering::Relaxed);
     restart();
 }
+
+/// After a panic a restart to anywhere is better than none.
+#[cfg(feature = "board-pixel8")]
+static PANICKED: AtomicBool = AtomicBool::new(false);
 
 /// An SMC with x0..x4 as given; returns x0..x3.
 fn smc(x: [u64; 5]) -> [u64; 4] {
@@ -1106,8 +1111,6 @@ fn restart() {
     let bootloader = RESTART_TO_BOOTLOADER.load(Ordering::Relaxed);
     crate::println!("debug bridge: restarting{}", if bootloader { " into the bootloader" } else { "" });
     #[cfg(feature = "board-pixel8")]
-    crate::zuma_pcie::off();
-    #[cfg(feature = "board-pixel8")]
     if bootloader {
         // The bootloader reads the reason from SYSIP_DAT0 (0xfc, as on
         // gs101), which only a warm reset keeps. PMU writes from EL2 only
@@ -1118,17 +1121,25 @@ fn restart() {
         const MODE_BOOTLOADER: u32 = 0xfc;
         // Without the reason the bootloader goes on to Android, which ends
         // in its recovery on a phone whose `userdata` is a guest's: so
-        // write it until it reads back, and keep the log for the next boot.
+        // write it until it reads back, or stay; and keep the log for the
+        // next boot.
+        let mut kept = false;
         for _ in 0..10 {
             let status = pmu_smc(PMU_SYSIP_DAT0, 1, MODE_BOOTLOADER as u64, 0);
             // SAFETY: the PMU's always-on block, in a device GiB of the map.
             let back = unsafe { (PMU_SYSIP_DAT0 as *const u32).read_volatile() };
             crate::println!("debug bridge: SYSIP_DAT0 = {back:#x} (monitor said {status:#x}); warm reset");
-            if back == MODE_BOOTLOADER {
+            kept = back == MODE_BOOTLOADER;
+            if kept {
                 break;
             }
             crate::zuma::delay_us(1_000);
         }
+        if !kept && !PANICKED.load(Ordering::Relaxed) {
+            crate::println!("debug bridge: the reason does not stay, so no restart");
+            return;
+        }
+        crate::zuma_pcie::off();
         crate::lastlog::save();
         // PSCI SYSTEM_RESET2, reset type 0: warm reset.
         let r = monitor([0xc400_0012, 0, 0, 0, 0]);
