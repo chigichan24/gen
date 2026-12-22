@@ -19,9 +19,9 @@ What gen can do, where it runs, and what comes next. The design is in
 | Proof-carrying Cells (Lean) and contracts | yes | not tried | no |
 | Debug bridge (adb: screenshots, taps, memory, reboot) | TCP | USB | no |
 | EL2 hypervisor and guest VMs | Linux and Android guests | Linux and Android guests (3 GiB; Android's disk on the phone's userdata) | no |
-| Function registries: pull signed, Lean-checked Functions ([registry.md](registry.md)) | through the host bridge | not yet | no |
+| Function registries: pull signed, Lean-checked Functions ([registry.md](registry.md)) | over gen's own network, or the host bridge | not tried yet | no |
 | Anticipation: Intents proposed from notifications ([anticipation.md](anticipation.md)) | yes (debug bridge, stub provider's apps) | yes (Android guest apps' notifications, 2026-12-22) | no |
-| Network: HTTPS and nothing else ([network.md](network.md)) | yes | not yet | no |
+| Network: HTTPS and nothing else ([network.md](network.md), [wifi.md](wifi.md)) | yes | over its own Wi-Fi (WPA2), or a USB cable | no |
 | AppFunctions of real apps (external provider) | host process or Android guest | Android guest (sample notes app) | no |
 
 Every part above is checked without a phone: `tools/conformance.py`
@@ -38,7 +38,7 @@ and [compatibility.md](compatibility.md).
   each answer by hand. The model backend is one small interface so an
   on-device model can replace it.
 - **The rest of a phone**, each built when something needs it: storage on
-  the Pixel 8 (so its Cells persist), typing on the phone, Wi-Fi.
+  the Pixel 8 (so its Cells persist), typing on the phone.
 - **Provenance in the Store**: which Intent and which model made each Cell.
 - **Wider compatibility**: client-side validation functions of A2UI
   (the `validation_result` suite), and discovery across gen's and apps'

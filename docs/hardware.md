@@ -36,7 +36,8 @@ the phone, and it is driven from a Mac over the USB cable.
   screen ([hypervisor.md](hypervisor.md#real-hardware)).
 
 Not yet: a Store partition (so gen's own Cells do not persist on the phone),
-the network without a computer at the other end of the cable, and typing on the phone itself. gen runs on the fastest core
+Wi-Fi without a computer to hand over the chip's firmware after each start,
+and typing on the phone itself (but for a Wi-Fi password). gen runs on the fastest core
 (the Cortex-X3) and gives Android's guest five vCPUs on it and the four
 middle cores ([hypervisor.md](hypervisor.md#more-than-one-core)).
 

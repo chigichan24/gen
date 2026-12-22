@@ -18,9 +18,13 @@ it stands" below say.
 ([kernel/src/zuma_wifi.rs](../kernel/src/zuma_wifi.rs); what the chip sends
 is parsed in [kernel/src/wifi_proto.rs](../kernel/src/wifi_proto.rs), which
 has no hardware access and is tested in `verify/`) starts the firmware,
-scans, and serves gen's Wi-Fi screen and network. Joining and data frames
-are written but **have not worked yet**: only the user joins a network, on
-gen's own screen. On the phone:
+scans, and serves gen's Wi-Fi screen and network. **It joins
+a home network (WPA2) and fetches pages over HTTPS** with nothing but a
+debug cable attached; the first page took 7.6 s, DHCP included, later ones
+1.6 to 3.5 s. Only the user joins a network, on gen's own screen. After a
+restart the computer hands over the firmware again and the user types the
+password again. Networks that offer only WPA3 are not supported yet. On the
+phone:
 
 - The chip has 4 MiB of RAM. Firmware and settings, loaded and read back,
   are up after 465 ms, with 43 rings to the chip and 4 from it, and answer
