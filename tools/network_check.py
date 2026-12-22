@@ -9,6 +9,8 @@ TLS, and nothing of what it said may be readable.
 
   tools/network_check.py            # build a test kernel, then check
   tools/network_check.py --no-build
+  tools/network_check.py --through-host   # through tools/net_host.py, as a
+                                          # phone on a cable, not QEMU's network
 
 The test kernel trusts a certificate authority made here instead of
 Mozilla's (the `test-network` feature); everything else is the usual one.
@@ -25,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 import conformance
 
@@ -161,7 +164,7 @@ def build(ca_der):
                    cwd=os.path.join(ROOT, "kernel"), check=True, env=env)
 
 
-def boot(cases, capture, network=True):
+def boot(cases, capture, through_host=False):
     """Boot once and run `cases` (name -> ops). Returns name -> observed,
     and the serial log."""
     tmp = tempfile.mkdtemp()
@@ -178,9 +181,16 @@ def boot(cases, capture, network=True):
         "-device", "virtio-serial-device", "-chardev", f"socket,id=link,path={path}", "-device", "virtconsole,chardev=link",
         "-device", "virtio-rng-device", "-kernel", KERNEL,
     ]
-    if network:
-        cmd += ["-netdev", "user,id=net", "-device", "virtio-net-device,netdev=net",
-                "-object", f"filter-dump,id=dump,netdev=net,file={capture}"]
+    netdev, router = "user,id=net", None
+    if through_host:
+        wire = os.path.join(tmp, "net.sock")
+        netdev = f"stream,id=net,addr.type=unix,addr.path={wire}"
+        router = subprocess.Popen([sys.executable, os.path.join(ROOT, "tools", "net_host.py"),
+                                   "--listen", "--allow-local", f"unix:{wire}"])
+        while not os.path.exists(wire):
+            time.sleep(0.05)
+    cmd += ["-netdev", netdev, "-device", "virtio-net-device,netdev=net",
+            "-object", f"filter-dump,id=dump,netdev=net,file={capture}"]
     qemu = subprocess.Popen(cmd, stdout=subprocess.DEVNULL)
     observed, queue, current = {}, list(cases.items()), None
     try:
@@ -205,6 +215,8 @@ def boot(cases, capture, network=True):
     finally:
         qemu.kill()
         qemu.wait()
+        if router:
+            router.terminate()
     with open(serial, errors="replace") as f:
         return observed, f.read()
 
@@ -269,6 +281,7 @@ def read_recording(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--through-host", action="store_true", help="route gen's frames through tools/net_host.py")
     ap.add_argument("-v", "--verbose", action="store_true", help="print the kernel's log")
     args = ap.parse_args()
     os.makedirs(TARGET, exist_ok=True)
@@ -339,7 +352,7 @@ def main():
         "a server that is not there": fails("nobody.example", "refused the connection"),
     }
     capture = os.path.join(tmp, "wire.pcap")
-    observed, log = boot({n: ops for n, (ops, _) in checks.items()}, capture)
+    observed, log = boot({n: ops for n, (ops, _) in checks.items()}, capture, args.through_host)
     if args.verbose:
         print(log)
     failures = 0

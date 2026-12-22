@@ -273,8 +273,9 @@ def main():
     if args.network:
         cmd += [
             "-netdev", "user,id=net", "-device", "virtio-net-device,netdev=net",
-            "-device", "virtio-rng-device",  # keys need randomness
         ]
+    if args.network or args.bridge:  # the bridge carries a network too
+        cmd += ["-device", "virtio-rng-device"]  # keys need randomness
     if args.bridge:
         # A bus with exactly one port marks the debug bridge's console
         # (kernel/src/console.rs). adb connects to the TCP port.

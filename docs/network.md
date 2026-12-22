@@ -65,6 +65,20 @@ tools/qemu.py --model fake --network user --type "https://example.com/ を読ん
 `--network user` gives gen a network card behind this computer's own
 connection, and a source of randomness.
 
+## A phone, before its own radio works
+
+gen sends its frames over the debug bridge, and a program on the computer
+at the other end of the cable is the router:
+
+```sh
+adb forward tcp:7003 localabstract:gen-net
+tools/net_host.py tcp:127.0.0.1:7003
+```
+
+The computer is a wire. What passes through is the TLS that gen and the
+server speak, so it learns addresses and amounts, never contents. When the
+phone's Wi-Fi works, it takes this place without a change above `nic.rs`.
+
 ## Checks
 
 `tools/network_check.py` boots a test kernel against servers on the same
@@ -73,7 +87,9 @@ the future, another host's, an unknown authority's, only TLS 1.2, plain
 HTTP, and a connection cut halfway. Each bad server must be refused before
 it sees a request. QEMU records every frame meanwhile, and the check reads
 the recording: all gen sent is DHCP, ARP or TLS records. The test kernel
-differs only in trusting a test authority instead of Mozilla's.
+differs only in trusting a test authority instead of Mozilla's (and in
+asking a name server on this machine). `--through-host` runs the same checks
+with `tools/net_host.py` as the router.
 
 `cargo test` in [https/](../https) runs the client alone against a server
 built on another implementation of the algorithms (ring).

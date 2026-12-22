@@ -56,6 +56,9 @@ A camera's frame source rides the same way, on `localabstract:gen-camera`
 (`adb forward tcp:7002 localabstract:gen-camera`, then a gen-camera source
 connects to `tcp:127.0.0.1:7002`); see [camera.md](camera.md).
 
+So does gen's network traffic, on `localabstract:gen-net`, with
+`tools/net_host.py` as the router: [network.md](network.md).
+
 `tools/gen_screenshot.py OUT.png` saves a screenshot in one step. Where adb
 is not installed (CI), `tools/adb_client.py HOST:PORT shell ...` is a
 small client in Python, and `tools/gen_screenshot.py --tcp HOST:PORT` uses
