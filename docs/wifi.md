@@ -37,20 +37,24 @@ model was sent and all of the machine's memory for it.
 
 ## Before anything: memory
 
-Every step from "rings" on needs the chip to write to gen's memory, and
-nothing on this phone limits where. The SysMMU (0x131C_0000) and the S2MPU
-(0x131F_0000) in front of it are off when gen starts. The driver above keeps
+Every step from "rings" on needs the chip to write to gen's memory. The
+SysMMU (0x131C_0000) and the S2MPU (0x131F_0000) in front of it are off when
+gen starts, and then nothing limits where. The driver above keeps
 its buffers in one 16 MiB pool, which catches driver bugs but does not hold
 back the chip's firmware, which parses frames from strangers.
 
-So gen should program the S2MPU before it turns bus mastering on, to let the
-chip reach its pool and nothing else. The flash controller is in the same
-block, and on the Pixel 7 Pro it is behind the same S2MPU; if that holds
-here, its buffers must stay allowed. Google's register layout is in
-`pkvm-s2mpu/common/kvm_s2mpu.h`. Whether the S2MPU can tell the chip from the
-flash is not known; on the Pixel 7 Pro, the SysMMU could not.
+So gen programs the S2MPU first ([kernel/src/zuma_s2mpu.rs](../kernel/src/zuma_s2mpu.rs)):
+the chip reaches one 8 MiB pool and nothing else, and bus mastering is
+refused unless the hardware, read back, says so. Google's register layout is
+in `pkvm-s2mpu/common/kvm_s2mpu.h`. The rule itself is proved
+([verification.md](verification.md)) and was tried on the phone
+([hardware.md](hardware.md#board-notes)).
 
-Until then, everything up to "start" can be done with bus mastering off.
+The storage controller is behind the same S2MPU. gen shuts it out along with
+everything else, so **Wi-Fi and an Android guest exclude each other for
+now**: the guest's disk is on the storage. gen refuses to start the chip
+while a guest runs, and the storage is out of reach from then until a
+restart.
 
 ## 1. Windows
 

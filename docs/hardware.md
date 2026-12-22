@@ -207,10 +207,20 @@ Facts confirmed on the phone, for whoever touches the Pixel 8 board
   200 ms, starts the PHY from its external PLL, lets PERST# go and trains
   the link: Gen3 x1, at the first try on two boots. `pcie config` reads
   configuration space: 14e4:4444 revision 3, subsystem 14e4:4398, a BCM4398.
-  Its BARs are not set or read, and bus mastering is off on both ends, so
-  the chip cannot reach memory: with the SysMMU and S2MPU off nothing else
-  would stop it. The configuration window (0x60FF_E000) lies in a GiB gen
+  Bus mastering stays off on both ends until the S2MPU confines the chip
+  (next entry). The configuration window (0x60FF_E000) lies in a GiB gen
   does not map, so `mmu::with_device_view` maps it for the read.
+- **What HSI2's devices reach in memory.** The S2MPU (0x131F_0000, version
+  9, eight contexts, one per stream) checks the physical address of every
+  access by the PCIe port and the storage controller. gen
+  (`kernel/src/zuma_s2mpu.rs`) lets them reach one 8 MiB pool and denies the
+  rest. Registers 0x50 and 0x54 switch the check on and off and read as
+  zero; 0x58 has the state. `adb shell s2mpu test` shows that it holds, with
+  storage reads, which are device writes to memory: with the buffer allowed
+  all 1024 words arrive, without it none do, and the fault register names
+  the buffer's address (write, stream 0). The storage shares the unit, so
+  once the chip is confined gen cannot read the storage until a restart, and
+  the setup is refused while an Android guest, which needs its disk, runs.
 - **Reboot to Fastboot.** The reboot reason (PMU SYSIP_DAT0 = 0xfc) is
   written through the secure monitor, then PSCI SYSTEM_RESET2 warm-resets.
   A cold reset clears the reason, and the monitor refuses the PMU's own

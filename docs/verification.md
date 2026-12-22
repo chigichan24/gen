@@ -56,7 +56,16 @@ The user's permissions ([`kernel/src/permission.rs`](../kernel/src/permission.rs
 | `once_ends_with_the_request` | "Only this time" ends when the request is answered; the app is asked about again. |
 | `defaults` | On a new device gen's own Functions run and an app's wait for the user. |
 
-The harnesses check one package's state machine (`permission::Entry`);
+What the Wi-Fi chip can reach in memory
+([kernel/src/s2mpu.rs](../kernel/src/s2mpu.rs), against a model of the
+unit's table walk; [hardware.md](hardware.md) says how the unit was tried):
+
+| Harness | What it proves |
+| --- | --- |
+| `devices_reach_exactly_the_pool` | For any pool the code accepts and any address, a device's read or write passes exactly when the address is in the pool. |
+| `devices_cannot_reach_the_table` | The table that says so lies outside the pool, so a device cannot change it. |
+
+The permission harnesses check one package's state machine (`permission::Entry`);
 `cargo test` in `verify/` checks that `Policy` changes only the package an
 event names, for every sequence of three events over three packages, and
 that saving and restoring keeps every standing decision.
@@ -67,7 +76,7 @@ anything, and Kani still reports success. Every harness therefore has
 `kani::cover!` conditions for the cases it is about (the first and last byte
 of the window, a granted call that is invoked, an `svc` and a non-`svc`
 trap, ...), and `tools/kani_check.py` fails unless every one of them is
-reachable. 29 harnesses, 64 cover conditions, all reached (on each board).
+reachable. 34 harnesses, every condition reached (on each board).
 
 **No endless proofs.** A SAT solver may never decide a harness that compares
 products of two unknowns. `tools/kani_check.py` fails a harness that has no
