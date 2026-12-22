@@ -120,6 +120,35 @@ pub fn with_mapped_read_only<R>(start: u64, end: u64, f: impl FnOnce() -> R) -> 
     r
 }
 
+/// Run `f` with `len` bytes of device registers at `pa`, outside the device
+/// GiBs gen maps for good (`isolation::DEVICE_GIBS`), mapped as device
+/// memory for gen's EL1 only. As in `with_cached_view`, the view is a 1 GiB
+/// block at a free top-level slot, gone again afterwards; being device
+/// memory, nothing in it is read unless `f` reads it.
+#[cfg(feature = "board-pixel8")]
+pub fn with_device_view<R>(pa: u64, len: usize, f: impl FnOnce(*const u8) -> R) -> R {
+    const G: u64 = crate::isolation::BLOCK_1G;
+    let gib = pa / G;
+    assert!(len > 0 && (pa + len as u64 - 1) / G == gib, "the range must lie in one GiB");
+    // SAFETY: one core; the slot is empty and emptied again below.
+    let slot = unsafe {
+        let l1 = &mut *(&raw mut LEVEL1);
+        let slot = (64..512).rev().find(|&i| l1.0[i] == 0).expect("a free top-level slot");
+        l1.0[slot] = crate::isolation::l1_device_entry(gib);
+        asm!("dsb ishst", "isb");
+        slot
+    };
+    let r = f((slot as u64 * G + (pa - gib * G)) as *const u8);
+    // SAFETY: as above.
+    unsafe {
+        asm!("dsb sy");
+        let l1 = &mut *(&raw mut LEVEL1);
+        l1.0[slot] = 0;
+        asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb");
+    }
+    r
+}
+
 /// Run `f` with a cacheable view of `len` bytes of RAM at `pa` that gen
 /// maps as device memory (a DMA buffer): reads of device memory are
 /// uncached and one at a time, about a hundred times slower than a cached
