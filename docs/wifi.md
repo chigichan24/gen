@@ -13,6 +13,25 @@ Line numbers are for its head, `83c80f8870fe`, in
 facts (addresses, layouts, order) and writes its own code. What is said here
 is read from that source; gen has measured only what hardware.md says.
 
+**Where it stands.** The driver
+([kernel/src/zuma_wifi.rs](../kernel/src/zuma_wifi.rs); what the chip sends
+is parsed in [kernel/src/wifi_proto.rs](../kernel/src/wifi_proto.rs), which
+has no hardware access and is tested in `verify/`) starts the firmware and
+scans; it does not join a network yet. On the phone:
+
+- The chip has 4 MiB of RAM. Firmware and settings, loaded and read back,
+  are up after 465 ms, with 43 rings to the chip and 4 from it, and answer
+  `ver` with 24.100.671.55.
+- With the chip confined to gen's pool, the S2MPU recorded no denied access.
+- Country JP is accepted. `scan_ver` is 3.
+- Three passive scans ended with status 0 and every result understood: 19,
+  10 and 17 access points, one or two of them on 5 GHz, none on 6 GHz. One
+  passive pass therefore misses networks; a screen should merge several.
+
+To repeat it, with the files from the phone's own stock image on the host:
+`tools/wifi_files.py`, then `adb shell wifi start` and `adb shell wifi scan`,
+which prints counts only.
+
 ## What the user sees
 
 ![Networks, and gen's keyboard](images/wifi-password.png)
