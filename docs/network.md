@@ -1,0 +1,87 @@
+# The network
+
+gen speaks one protocol to the outside: HTTPS. There is no plaintext HTTP,
+not as a fallback, not for a redirect, not for a name lookup, and no switch
+to turn it on.
+
+| Layer | What gen has |
+| --- | --- |
+| Function | `https#get`, `https#post` ([kernel/src/https.rs](../kernel/src/https.rs)) |
+| HTTP/1.1, TLS 1.3, name lookup | the [gen-https](../https) crate, on [rustls](https://github.com/rustls/rustls) with the [RustCrypto](https://github.com/RustCrypto) algorithms |
+| TCP, IPv4, DHCP | [smoltcp](https://github.com/smoltcp-rs/smoltcp) ([kernel/src/net.rs](../kernel/src/net.rs)) |
+| Network card | virtio-net on QEMU, frames through a host on a phone ([kernel/src/nic.rs](../kernel/src/nic.rs)) |
+
+## HTTPS only, by construction
+
+- A `Url` has no scheme field: it is https, or it does not parse. So
+  `http://` fails before anyone is asked and before anything is sent. (Kani:
+  `url::proofs::only_https`.)
+- TCP connections never leave `net.rs`. The only thing it offers is
+  `fetch`, whose stream the TLS client alone writes to. No Cell and no
+  other part of the kernel can open a connection.
+- The request is sent only after the handshake, when the server's
+  certificate was checked for the URL's host, the current date, and
+  Mozilla's root certificates (built in, no exceptions, no way to add one).
+- TLS 1.3 only. An older server is refused, like one with a bad certificate.
+- A redirect is handed back to the caller, never followed. If it points to
+  `http://`, that is where it ends.
+- Names are looked up over HTTPS too (RFC 8484), at Cloudflare (1.1.1.1),
+  then Google (8.8.8.8). **They learn which host names gen looks up**, in
+  exchange for the local network and everyone on the way not learning them
+  from DNS. (The host name is still visible in the TLS handshake.)
+- An answer that was cut off on the way is an error, not a short answer.
+
+What gen puts on the wire is DHCP, ARP and TLS. It does so only while a
+request runs: in between it sends nothing and answers nothing, and its
+hardware address is random at every boot.
+
+Keys need randomness, and gen takes it only from hardware: the CPU's
+generator, virtio-rng, or the phone's firmware. Certificates need the date.
+Without either, requests fail; they do not run with less.
+
+## The user decides per server
+
+![gen's prompt for a new server](images/network-permission.png)
+
+What is in a request leaves the device, so every server is asked about by
+itself, on gen's own screen, the first time something connects to it. The
+permission ([prior-art.md](prior-art.md), A6) belongs to the server's origin,
+`https://host`, for this time or for good.
+
+- `permissions#list` shows the servers the user answered for, and
+  `permissions#revoke` takes one back.
+- Revoking `https` turns the network off for every server.
+- A Cell granted `https#get` reaches only servers the user already allowed:
+  which server it wants shows only when it runs. The model is told to call
+  the Function itself first.
+
+## Trying it
+
+```sh
+tools/qemu.py --model fake --network user --type "https://example.com/ を読んで" \
+    --tap 180,193 --wait 5 --screenshot page.png
+```
+
+`--network user` gives gen a network card behind this computer's own
+connection, and a source of randomness.
+
+## Checks
+
+`tools/network_check.py` boots a test kernel against servers on the same
+machine: honest ones, and one each with an expired certificate, one from
+the future, another host's, an unknown authority's, only TLS 1.2, plain
+HTTP, and a connection cut halfway. Each bad server must be refused before
+it sees a request. QEMU records every frame meanwhile, and the check reads
+the recording: all gen sent is DHCP, ARP or TLS records. The test kernel
+differs only in trusting a test authority instead of Mozilla's.
+
+`cargo test` in [https/](../https) runs the client alone against a server
+built on another implementation of the algorithms (ring).
+
+## Not yet
+
+- IPv6.
+- Post-quantum key exchange.
+- Certificate revocation: a certificate withdrawn before it expires is
+  still accepted.
+- Text in encodings other than UTF-8 (it comes back as `binaryBytes`).

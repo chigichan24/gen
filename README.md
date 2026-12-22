@@ -63,6 +63,10 @@ starts empty still does what you ask.
   guest VM, and gen calls the AppFunctions of the apps inside it, so a
   Function an installed app already offers is called instead of generated.
   This works on QEMU today.
+- **Speaks HTTPS and nothing else.** gen can reach the web, but only over
+  TLS 1.3 with a verified certificate, only to servers you allowed one by
+  one, and there is no plaintext HTTP to fall back to. This works on QEMU
+  today.
 - **Gets Chinese, Japanese and Korean right.** Each language is drawn with
   its own glyphs for unified Han characters.
 - **Stays compatible.** The A2UI project's conformance suites and
@@ -76,7 +80,7 @@ starts empty still does what you ask.
 - **A model on the device.** The model sits behind one small interface and
   runs on a computer today (Claude, or a deterministic fake). An on-device
   backend is meant to replace it.
-- **Standing on its own.** Typing on the phone, networking, and the rest
+- **Standing on its own.** Typing on the phone, Wi-Fi, and the rest
   of what a phone needs, each built when something needs it.
 
 ## Running it
@@ -110,6 +114,7 @@ On a Pixel 8: see [docs/hardware.md](docs/hardware.md).
 | [docs/camera.md](docs/camera.md) | The camera Functions, photos on screen, and frame sources ([gen-camera](https://github.com/chigichan24/gen-camera)) |
 | [docs/anticipation.md](docs/anticipation.md) | Intents gen proposes before the user asks: from notifications now, the user's own state later |
 | [docs/registry.md](docs/registry.md) | Function registries: publish what a device generated, pull it elsewhere, Lean-checked |
+| [docs/network.md](docs/network.md) | HTTPS only: how that is enforced, asked about and checked |
 | [docs/hypervisor.md](docs/hypervisor.md) | gen's EL2 hypervisor and the Android guest |
 | [docs/text.md](docs/text.md) | Text, fonts and per-language glyphs |
 | [docs/prior-art.md](docs/prior-art.md) | The research behind the design, and what was adopted or rejected |

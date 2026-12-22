@@ -81,6 +81,9 @@ function fault.
 - Call the AppFunctions of a fake notes app: `--provider stub`; of real
   apps in an Android guest: [providers.md](providers.md) and
   [hypervisor.md](hypervisor.md).
+- Open a web page: `--network user`, then type
+  "https://example.com/ を読んで" (fake model) and allow the server:
+  [network.md](network.md).
 - Take a photo: `--camera stub` gives gen a test-card camera; type
   "写真を撮って" (fake model), allow the camera, and the photo is on screen.
   Real pictures come from a gen-camera frame source: [camera.md](camera.md).

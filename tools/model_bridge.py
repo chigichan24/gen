@@ -24,6 +24,7 @@ Backends:
              `ant auth login`, or ANTHROPIC_API_KEY)
 """
 
+import html
 import json
 import os
 import re
@@ -69,6 +70,26 @@ def back_button():
          "action": {"event": {"name": "home"}}},
         {"id": "back_label", "component": "Text", "text": "Back"},
     ]
+
+
+def web_page(answer):
+    """The answer to https#get: a page's title and first words, or why not."""
+    result = answer.get("result", {})
+    text = result.get("text", "")
+    title = re.search(r"<title>(.*?)</title>", text, re.S)
+    words = re.sub(r"<(script|style)\b.*?</\1>|<[^>]*>|\s+", " ", text, flags=re.S)
+    if "result" not in answer:
+        body = f"{answer.get('error')}: {answer.get('message', '')}"
+    else:
+        body = " ".join(words.split())[:240] or f"({result.get('contentType')})"
+    return surface([
+        {"id": "root", "component": "Column", "children": ["title", "body", "note", "back"]},
+        {"id": "title", "component": "Text", "text": "# " + (html.unescape(title[1]).strip()[:40] if title else "Web")},
+        {"id": "body", "component": "Text", "text": html.unescape(body)},
+        {"id": "note", "component": "Text", "variant": "caption",
+         "text": f"HTTPS {result['status']}, {len(text)} characters" if result else "https#get"},
+        *back_button(),
+    ])
 
 
 DICE_CELL = r"""
@@ -261,6 +282,9 @@ def fake_complete(system, messages):
                 {"id": "again_label", "component": "Text", "text": "もう一枚"},
                 *back_button(),
             ])
+        page = next((r for r in results if r.get("id") == "https#get"), None)
+        if page is not None:
+            return web_page(page)
         note = next((r for r in results if r.get("id") == NOTE_ID), None)
         revoked = next((r for r in results if r.get("id") == "permissions#revoke"), None)
         if note is not None or revoked is not None:
@@ -332,6 +356,8 @@ def fake_complete(system, messages):
         text = "home"
 
     lowered = text.lower()
+    if url := re.search(r"https?://[^\s、。」]+", text):
+        return json.dumps({"callFunction": {"id": "https#get", "args": {"url": url[0]}}})
     if "han" in lowered or "漢字" in text:
         return han_unification()
     if "wrong" in lowered or "違う" in text:

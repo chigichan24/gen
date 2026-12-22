@@ -19,6 +19,8 @@ Examples:
                                                   # listens on that socket
   tools/qemu.py --model fake --registry ../gen-registry  # offer Functions
                                                   # from a registry (docs/registry.md)
+  tools/qemu.py --model fake --network user       # with a network card
+                                                  # (docs/network.md)
   tools/qemu.py --bridge 5555 --interactive       # with the debug bridge:
                                                   # adb connect 127.0.0.1:5555
                                                   # (docs/debug-bridge.md)
@@ -170,6 +172,8 @@ def main():
                          "source listens on")
     ap.add_argument("--registry", metavar="DIR|URL",
                     help="offer Functions from this registry on a function fault (docs/registry.md)")
+    ap.add_argument("--network", choices=["user"],
+                    help="give gen a network card, through this computer's connection (docs/network.md)")
     ap.add_argument("--bridge", type=int, metavar="PORT",
                     help="serve gen's debug bridge (adb) on 127.0.0.1:PORT")
     args = ap.parse_args()
@@ -265,6 +269,11 @@ def main():
             "-device", "virtio-serial-device,id=camerabus,max_ports=2",
             "-chardev", f"socket,id=camera,path={camera_sock}",
             "-device", "virtconsole,chardev=camera,bus=camerabus.0",
+        ]
+    if args.network:
+        cmd += [
+            "-netdev", "user,id=net", "-device", "virtio-net-device,netdev=net",
+            "-device", "virtio-rng-device",  # keys need randomness
         ]
     if args.bridge:
         # A bus with exactly one port marks the debug bridge's console
