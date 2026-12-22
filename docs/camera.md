@@ -175,7 +175,7 @@ Steps, each checked on the phone over adb (`adb shell i2c ...`,
      INT DVFS domain to 533 MHz and then this clock to 331.776 MHz;
      a faster clock alone (divider 2) makes it worse. `adb shell dvfs get`
      reads the ACPM DVFS domains; at boot MIF 421, INT 356, INTCAM 111,
-     CAM 111 MHz. Raising INT (`dvfs set`) is untried.
+     CAM 111 MHz. With INT raised first (below), divider 1 works.
    - Without a voltage change: the sensor's output clock post-divider
      0x0312 = 1 with the line length doubled (0x0342 = 0x3160), and the
      link at 900 Msps, leaves no overrun (INT_SRC0 0, LoCH ERR_ISR only
@@ -223,8 +223,17 @@ Steps, each checked on the phone over adb (`adb shell i2c ...`,
      (`--sensor imx386`; on the zuma HAL its model-ID function, too, lacks
      the BTI landing pad): 139 init writes and four modes, 8-bit values.
 
-   Left: the stock rate (INT DVFS and the front end's clock) for the main
-   and front cameras.
+   - Stock rates: while a camera streams at the HAL's rate, gen raises
+     INT to 533 MHz through the firmware's DVFS (`zuma::Dvfs`, its
+     voltage with it), checks that it reads back, and then sets the front
+     end's NOC divider 0x260418b4 to 1 (331.8 MHz), as omamobile does;
+     after the stream the divider goes back to 5 first, then INT to its
+     earlier rate. The GN2 at 1800 Msps (the HAL's 0x0312 and 0x0342) and
+     the 3J1 at 1665 Mbps then reach memory whole, with no link or WDMA
+     error; the GN2 runs at 30 fps (7.5 slowed). After the clocks went
+     down and up, the C-PHY link, too, takes no frame (SRC1 0x6) until it
+     is set up again, so every full-speed stream sets it up. `adb shell
+     camera speed slow` goes back to the slowed modes and boot clocks.
 5. Done: gen develops the frame and `camera#capture` uses the main camera
    (and the front and ultra wide ones, `"camera": "front"` or `"wide"`)
    when no frame source is connected (`kernel/src/zuma_csis.rs`,
@@ -234,30 +243,47 @@ Steps, each checked on the phone over adb (`adb shell i2c ...`,
    `3j1-mode.txt`, `imx386-init.txt`, `imx386-mode.txt`,
    `zuma-dcphy.bin`), and until then a camera is not offered. `adb shell
    camera shoot front|wide` takes one with the front or ultra wide camera
-   (0.2 s or 0.15 s once loaded, fixed focus). `adb shell camera shoot`
+   (0.15-0.25 s for the front, fixed focus; 0.5 s for the ultra wide,
+   focused). `adb shell camera shoot`
    takes a photo into the album; on the first one gen powers the sensor
    and loads its lists (a few seconds), then sets the PHY and link 1,
    lets LoCH 0 write one frame to 0x941000000, and develops it: one pixel
-   per 2x2 cell, sampled to 640x480 at most, black level 64 off, grey-world
-   white balance, the brightest 0.5% clipped, gamma 1/2.
+   per 2x2 cell, sampled to 640x480 at most, black level 64 off, the
+   lens's shading undone, white balance, a colour matrix, the brightest
+   0.5% clipped, gamma 1/2.
 
-   Focus: the lens is an AK7375-type VCM driver at 0x0c on the sensor's
-   bus (stock "act-slenderman"), powered with the sensor. Register 0x02 = 0
+   Colour (`develop::Look`): the frames are about a quarter as bright at
+   the corners as in the middle (all three cameras, a ceiling), so a
+   radial gain 1 + 1.2 r^2 + 0.3 r^4 (r = 1 at a corner) undoes the
+   lens's part. White balance uses only cells that neither clipped
+   (RAW10 1000) nor are within 16 counts of black, judged before that
+   gain: the mean of the grey-world gains and of those that make the
+   brightest 2% grey. A frame with under 1% such cells keeps its colours
+   (balancing noise turned a dark frame green). Then a moderate, generic
+   colour matrix (rows sum to 1, no calibration). `camera look plain`
+   develops without these, to compare.
+
+   Focus: the main lens is an AK7375-type VCM driver at 0x0c on the
+   sensor's bus (stock "act-cornerfolk"), the ultra wide's the same type
+   at 0x0f on its bus ("act-cornerfolk-sandworm"), both powered with the
+   sensor; they read back one register a read. Register 0x02 = 0
    wakes it (it powers up asleep, 0x20) and 0x00-0x01 take a 12-bit
    position from bit 4; gen moves it 256 at a time, a millisecond apart.
    `camera shoot` focuses by contrast: it streams, moves the lens in steps
    of 256 and then 64 around the sharpest, scoring each frame by the
    squared green differences between neighbouring cells over the middle
    half (`develop::sharpness`), and takes the photo one settled frame
-   later. About 3 s a photo (0.4 s with `camera focus N`, a fixed
-   position; `camera focus auto` goes back). The peak is narrow: close up,
-   about 300 of the 4096 positions wide, so coarser steps miss it.
-   `camera sweep STEP` prints the curve, `camera burst N` frames in a row.
+   later. About 0.85 s a photo at full speed, 3.8 s slowed (`camera focus
+   N [main|wide]` fixes a position; `camera focus auto` goes back). The
+   main's peak is narrow: close up, about 300 of the 4096 positions wide,
+   so coarser steps miss it; the ultra wide's is broad (a ceiling: 1536).
+   `camera sweep STEP [main|wide]` prints the curve, `camera burst N`
+   frames in a row.
 
 ## Next
 
-- The Pixel 8's main and front cameras at their stock rates (step 4's
-  "Left"), and the ultra wide's lens.
+- The Pixel 8's colour: a calibrated matrix and shading per camera (the
+  HAL's tuning), auto exposure and gain (each camera's exposure is fixed).
 - Lean, where gen-camera's Functions are published: Cells that use the
   camera go to gen-registry like any other, with their proofs (see the
   registry's format). The camera Functions themselves are device Functions
