@@ -172,7 +172,7 @@ const PHY_CAL_DONE: usize = 0xc74; // bytes; lane stride 0x800
 // Memory in the bootloader's reserved region (abl@f8800000, 32 MiB).
 const UTRL: usize = 0xfa01_0000; // 32 descriptors of 32 bytes
 const UTMRL: usize = 0xfa01_1000;
-const UCD: usize = 0xfa00_0000; // command, response at 0x20, PRDT at 0x60
+pub const UCD: usize = 0xfa00_0000; // command, response at 0x20, PRDT at 0x60
 const UCD_RESPONSE: usize = 0x20;
 const UCD_PRDT: usize = 0x60;
 const PRDT_MAX: usize = 256; // entries of 4 KiB: 1 MiB per command
@@ -200,6 +200,12 @@ fn rmw(addr: usize, clear: u32, set: u32) {
 }
 
 static mut READY: bool = false;
+
+/// The storage can no longer reach memory (`zuma_s2mpu`).
+pub fn shut_out() {
+    // SAFETY: one core.
+    unsafe { *(&raw mut READY) = false };
+}
 
 pub fn ready() -> bool {
     // SAFETY: one core.
@@ -294,6 +300,9 @@ pub fn init(speed: Speed) -> Result<Vec<String>, (Vec<String>, String)> {
 }
 
 fn init_at(speed: Speed, log: &mut Vec<String>) -> Result<(), String> {
+    if crate::zuma_s2mpu::confined() {
+        return Err(String::from("the Wi-Fi chip's confinement shuts the storage out of memory until a restart"));
+    }
     init_steps(log)?;
     capabilities(log);
     let change = match speed {

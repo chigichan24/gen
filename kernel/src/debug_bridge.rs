@@ -389,6 +389,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   camera shoot [main|front|wide]|focus N|auto [main|wide]|sweep STEP [main|wide]|burst N|speed full|slow|look phone|plain|state   the cameras: a photo into gen's album; the main or ultra wide one's lens (0..4095), a sharpness sweep, frames in a row, the HAL's rates with INT and the front end's NOC clock raised while streaming, developing with or without the shading and colour corrections (Pixel 8)
   dvfs get DOMAIN..|set DOMAIN KHZ   ACPM DVFS rates (MIF 0, INT 1, INTCAM 10, CAM 12; set changes a voltage)
   pcie state|up [isolation|power|phy|link]|config   the Pixel 8's PCIe link to the Wi-Fi chip: bring it up (to a stage), read the chip's ID
+  s2mpu state|test|confine   limit what the Wi-Fi chip (and the storage) can reach in memory; test tries it with storage reads (restart after it; Pixel 8)
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
 
@@ -529,6 +530,8 @@ impl Services for Commands<'_> {
             ["dvfs", rest @ ..] => text(dvfs_command(rest)),
             #[cfg(feature = "board-pixel8")]
             ["pcie", rest @ ..] => text(crate::zuma_pcie::command(rest)),
+            #[cfg(feature = "board-pixel8")]
+            ["s2mpu", rest @ ..] => text(crate::zuma_s2mpu::command(rest)),
             #[cfg(feature = "board-pixel8")]
             ["camtable", rest @ ..] => text(crate::zuma_csis::camtable_command(rest)),
             #[cfg(feature = "board-pixel8")]

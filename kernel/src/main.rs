@@ -102,6 +102,11 @@ mod develop;
 #[cfg(feature = "board-pixel8")]
 mod zuma_csis;
 #[cfg(feature = "board-pixel8")]
+#[allow(dead_code)] // the hardware model in it is used only by the proofs
+mod s2mpu;
+#[cfg(feature = "board-pixel8")]
+mod zuma_s2mpu;
+#[cfg(feature = "board-pixel8")]
 mod zuma_pcie;
 
 use core::arch::{asm, global_asm};

@@ -7,6 +7,87 @@ pub mod isolation;
 #[path = "../../kernel/src/stage2.rs"]
 pub mod stage2;
 
+#[path = "../../kernel/src/s2mpu.rs"]
+pub mod s2mpu;
+
+#[cfg(test)]
+mod s2mpu_tests {
+    use super::s2mpu::*;
+
+    const G: u64 = 1 << 30;
+    const TABLE: u64 = 0xfa20_0000;
+
+    fn answer(p: &Plan, table: &[u32], pa: u64, write: bool) -> bool {
+        allows(|g| p.gib_entry(g), |t, i| if t == p.table() { table[i] } else { u32::MAX }, pa, write)
+    }
+
+    /// Every page of the first 64 GiB, with the pool the kernel uses and
+    /// with pools at the edges of a GiB and of a table word.
+    #[test]
+    fn exactly_the_pool_is_open() {
+        let pools = [
+            (0xf980_0000, 0xfa00_0000),
+            (3 * G, 3 * G + PAGE),
+            (4 * G - PAGE, 4 * G),
+            (2 * G, 3 * G),
+            (36 * G + 7 * PAGE, 36 * G + 9 * PAGE),
+            (63 * G, 64 * G),
+        ];
+        for (start, end) in pools {
+            let p = Plan::new(start, end, TABLE).unwrap();
+            let table: Vec<u32> = (0..TABLE_WORDS).map(|i| p.word(i)).collect();
+            for page in 0..(GIBS + 1) * G / PAGE {
+                let pa = page * PAGE;
+                let inside = pa >= start && pa < end;
+                for a in [pa, pa + PAGE - 1] {
+                    assert_eq!(answer(&p, &table, a, false), inside, "read {a:#x}");
+                    assert_eq!(answer(&p, &table, a, true), inside, "write {a:#x}");
+                }
+            }
+            assert!(!answer(&p, &table, u64::MAX, true));
+        }
+    }
+
+    /// Every pool of up to 20 pages around a table word's edge.
+    #[test]
+    fn small_pools_word_by_word() {
+        let base = 3 * G + 16 * PAGE;
+        for first in 0..20 {
+            for last in first..20 {
+                let p = Plan::new(base + first * PAGE, base + (last + 1) * PAGE, TABLE).unwrap();
+                for page in 0..32 {
+                    let bits = p.word(2 + page as usize / 8) >> (4 * (page % 8)) & 0xf;
+                    assert_eq!(bits, if (first..=last).contains(&page) { 0b1100 } else { 0 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_pools_it_cannot_confine() {
+        let ok = |s, e, t| Plan::new(s, e, t).is_some();
+        assert!(ok(0xf980_0000, 0xfa00_0000, TABLE));
+        assert!(!ok(0xf980_0000, 0xf980_0000, TABLE)); // empty
+        assert!(!ok(0xfa00_0000, 0xf980_0000, TABLE));
+        assert!(!ok(0xf980_0800, 0xfa00_0000, TABLE));
+        assert!(!ok(0xf980_0000, 0xfa00_0800, TABLE));
+        assert!(!ok(2 * G, 3 * G + PAGE, TABLE)); // two GiBs
+        assert!(!ok(4 * G, 4 * G + PAGE, TABLE)); // a fixed GiB
+        assert!(!ok(33 * G, 34 * G, TABLE));
+        assert!(!ok(64 * G, 64 * G + PAGE, TABLE));
+        assert!(!ok(0xf980_0000, 0xfa00_0000, TABLE + PAGE)); // alignment
+        assert!(!ok(0xf980_0000, 0xfa00_0000, 0xf99e_0000)); // table in the pool
+        assert!(!ok(TABLE + PAGE, TABLE + 2 * PAGE, TABLE)); // pool in the table
+        assert!(!ok(0xf980_0000, 0xfa00_0000, 64 * G));
+    }
+
+    #[test]
+    fn reads_a_fault() {
+        let f = Fault::new(0xfa10_0000, 0x9, 1 << 20 | 2 << 21 | 3 << 24);
+        assert_eq!(f, Fault { pa: 0x9_fa10_0000, write: true, kind: 2 });
+    }
+}
+
 extern crate alloc;
 
 #[path = "../../kernel/src/permission.rs"]
