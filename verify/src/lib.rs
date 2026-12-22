@@ -1457,7 +1457,7 @@ mod wifi_proto_tests {
         assert_eq!(m[5], 0x0111_8e88);
         let c = create_flow(&[1; 6], &[2; 6], 0xf998_0000, 3);
         assert_eq!((c[0], c[3], c[5], c[7], c[8]), (3 << 24 | 3, 0x0202_0101, 2 << 16, 48 << 16 | 512, 0xf998_0000));
-        assert_eq!(message(&[0x12, 4, 0, 60 << 16, 2, 0, 0, 0, 0, 0]), Message::Received { id: 4, offset: 2, len: 60 });
+        assert_eq!(message(&[0x12, 4, 0, 60 << 16, 3 << 16 | 2, 7, 8, 0, 0, 0]), Message::Received { id: 4, offset: 2, len: 60, marks: [3, 7, 8] });
         assert_eq!(message(&[0x10, 4, 2 << 16, 1 << 16, 0, 0]), Message::Sent { id: 4, status: 1 });
         assert_eq!(message(&[0x04, 0, 2 << 16 | 0xffff, 0, 0, 0]), Message::FlowReady { ring: 2, status: -1 });
     }

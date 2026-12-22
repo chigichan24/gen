@@ -62,8 +62,10 @@ first. For a network that is not there `SET_SSID` ends with status 3 after
 10 s, as it should. WPA2 with a password only for now. For WPA3 the
 firmware's own names suggest that it leaves SAE to the host (`extsae`,
 `wlc_assoc_start_extauth`): gen would have to compute it. That is read from
-the file, not tried. Not checked either: whether the firmware drops frames
-that come unencrypted once the keys are in place (`wsec_restrict`).
+the file, not tried. Once the keys are in place gen asks the firmware to
+drop frames that come unencrypted (`wsec_restrict`); whether this firmware
+knows the variable is not tried yet. `adb shell wifi marks` counts what the
+chip marks received frames with, by kind, to see if gen could tell too.
 
 To repeat it, with the files from the phone's own stock image on the host:
 `tools/wifi_files.py`, then `adb shell wifi start` and `adb shell wifi scan`,

@@ -150,6 +150,8 @@ struct Link {
     /// Frames of the handshake, and all others.
     handshake: VecDeque<Vec<u8>>,
     frames: VecDeque<Vec<u8>>,
+    /// Kinds of received frames, what the chip marked them with, how many.
+    marks: Vec<(&'static str, [u32; 3], u32)>,
 }
 
 /// The ring for frames to send.
@@ -637,6 +639,7 @@ impl Wifi {
             sent: Posted::new(FIRST_SENT, SEND_BUFFERS),
             handshake: VecDeque::new(),
             frames: VecDeque::new(),
+            marks: Vec::new(),
         });
         dsb();
         self.write(if shared.second_doorbells() { SECOND_DOORBELL_READY } else { DOORBELL_READY }, 0x1234_5678);
@@ -693,7 +696,7 @@ impl Wifi {
                         link.post_control(true, id, place)?;
                         posted = true;
                     }
-                    Message::Received { id, offset, len } => {
+                    Message::Received { id, offset, len, marks } => {
                         let place = link.receive.take(id)?;
                         let (offset, len) = (offset as usize, len as usize);
                         if offset + len > RECEIVE_BUFFER {
@@ -702,6 +705,17 @@ impl Wifi {
                         // Without a network nothing is expected.
                         if let (Some(network), 14..=crate::nic::MAX_FRAME) = (&self.network, len) {
                             let frame = pool_read(RECEIVE + place * RECEIVE_BUFFER + offset, len);
+                            let what = match (frame[12..14] == ETHERTYPE.to_be_bytes(), network.joined) {
+                                (true, false) => "handshake before the keys",
+                                (true, true) => "handshake under the keys",
+                                (false, false) => "data before the keys",
+                                (false, true) => "data",
+                            };
+                            match link.marks.iter().position(|m| m.0 == what && m.1 == marks) {
+                                Some(i) => link.marks[i].2 += 1,
+                                None if link.marks.len() < 32 => link.marks.push((what, marks, 1)),
+                                None => {}
+                            }
                             if frame[12..14] == ETHERTYPE.to_be_bytes() {
                                 if frame[6..12] == network.access_point && link.handshake.len() < 16 {
                                     link.handshake.push_back(frame);
@@ -986,6 +1000,8 @@ impl Wifi {
         let required = choice.element.get(20).is_some_and(|c| c & 0x40 != 0);
         self.set_number("mfp", if required { 2 } else { choice.pmf as u32 })?;
         self.set_number("wpa_auth", auth)?;
+        // The handshake's first frames come unencrypted.
+        let _ = self.set_number("wsec_restrict", 0);
         let to = proto::join(&found.ssid, &found.access_point, channel, band)?;
         self.ask(proto::JOIN, &to, 0).map_err(|e| format!("join: {e}"))?;
         let end = crate::zuma::counter() + JOIN_SECONDS * crate::zuma::frequency();
@@ -1080,9 +1096,22 @@ impl Wifi {
                 if let Some(n) = self.network.as_mut() {
                     n.joined = true;
                 }
+                // From here on nobody nearby may slip in a frame of their
+                // own. Not a reason to fail: what gen sends is TLS anyway.
+                match self.restrict(true) {
+                    Ok(v) => say(&format!("unencrypted frames: wsec_restrict is {v}")),
+                    Err(e) => say(&format!("unencrypted frames may come through: {e}")),
+                }
             }
         }
         Ok(trouble)
+    }
+
+    /// Have the firmware drop frames that come unencrypted, or take them.
+    /// Returns what it says afterwards.
+    fn restrict(&mut self, on: bool) -> Result<u32> {
+        self.set_number("wsec_restrict", on as u32)?;
+        self.get("wsec_restrict", 4)?.try_into().map(u32::from_le_bytes).map_err(|_| String::from("wsec_restrict: a short answer"))
     }
 
     /// What the network needs while gen does other things.
@@ -1374,6 +1403,14 @@ pub fn command(args: &[&str]) -> String {
             });
             format!("{} access points\n{}", found.len(), bands.join("\n"))
         }),
+        // To undo it without another join, should it drop too much.
+        ["restrict", v @ ("0" | "1")] => w.restrict(*v == "1").map(|v| format!("wsec_restrict is {v}")),
+        // What the chip says of the frames it received, without the frames.
+        ["marks"] => w.link().map(|l| {
+            let lines: Vec<String> =
+                l.marks.iter().map(|(what, m, n)| format!("{n} {what}: flags {:#x}, status {:#x} {:#x}", m[0], m[1], m[2])).collect();
+            lines.join("\n")
+        }),
         ["log"] => w.log(),
         ["state"] => Ok(format!(
             "{:?}, link {}\nfiles: {}",
@@ -1381,7 +1418,7 @@ pub fn command(args: &[&str]) -> String {
             if pcie::alive() { "up" } else { "down" },
             FILES.iter().zip(&w.files).map(|(n, f)| format!("{n} {} {}", f.len(), crate::registry::to_hex(&sha2::Sha256::digest(f)))).collect::<Vec<_>>().join(", ")
         )),
-        _ => return String::from("wifi clear | cores | start | scan | state | log"),
+        _ => return String::from("wifi clear | cores | start | scan | state | marks | restrict 0|1 | log"),
     };
     result.unwrap_or_else(|e| format!("wifi: {e}"))
 }

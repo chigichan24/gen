@@ -483,8 +483,9 @@ pub enum Message {
     /// A command is done; its answer is in buffer `id`.
     Reply { id: u32, status: i16, len: u16, transaction: u16, number: u32 },
     Event { id: u32, len: u16 },
-    /// A frame of `len` bytes, `offset` into buffer `id`.
-    Received { id: u32, offset: u16, len: u16 },
+    /// A frame of `len` bytes, `offset` into buffer `id`. `marks` are the
+    /// message's flags and two words of receive status.
+    Received { id: u32, offset: u16, len: u16, marks: [u32; 3] },
     /// The chip is done with sent frame `id`.
     Sent { id: u32, status: u16 },
     /// The ring for frames to send is there, or not.
@@ -505,7 +506,12 @@ pub fn message(words: &[u32]) -> Message {
         0x04 => Message::FlowReady { ring: (words[2] >> 16) as u16, status },
         0x06 => Message::FlowGone { ring: (words[2] >> 16) as u16, status },
         0x10 => Message::Sent { id: words[1], status: (words[3] >> 16) as u16 },
-        0x12 => Message::Received { id: words[1], offset: words[4] as u16, len: (words[3] >> 16) as u16 },
+        0x12 => Message::Received {
+            id: words[1],
+            offset: words[4] as u16,
+            len: (words[3] >> 16) as u16,
+            marks: [words[4] >> 16, words.get(5).copied().unwrap_or(0), words.get(6).copied().unwrap_or(0)],
+        },
         0x24 => Message::Mailbox(words[3]),
         other => Message::Other(other),
     }
