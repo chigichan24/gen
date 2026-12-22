@@ -232,7 +232,7 @@ for the Pixel 7 Pro's BCM4389.
 | power domains, coherent BARs, function level reset | fork; PR adds this chip's domains |
 | moving memory window, 64-bit addresses | fork |
 | early "host ready", before the first message | PR |
-| host abilities | fork; PR adds "host ready" |
+| host abilities | fork |
 | mailbox data as messages, doorbells without the second set | fork |
 | polling the rings after an interrupt | fork |
 
