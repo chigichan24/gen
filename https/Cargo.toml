@@ -1,0 +1,34 @@
+[package]
+name = "gen-https"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "gen's HTTPS client: TLS 1.3 with verified certificates, and nothing less"
+publish = false
+
+# HTTPS over any byte stream, for a kernel without std (docs/network.md).
+# There is no way to ask this crate for plaintext: a `Url` is https or it
+# does not parse, and `fetch` writes only TLS records to the stream.
+
+[dependencies]
+# TLS 1.3 only: the `tls12` feature stays off.
+rustls = { version = "0.23.49", default-features = false }
+# The RustCrypto project's algorithms for it, all in Rust: ring's build
+# leaves out its assembly on bare metal, and does not link there.
+rustls-rustcrypto = { version = "=0.0.2-alpha", default-features = false, features = ["alloc"] }
+# The certificate authorities Mozilla trusts.
+webpki-roots = "1"
+
+[target.'cfg(target_os = "none")'.dependencies]
+# On bare metal its randomness comes from the kernel (kernel/src/entropy.rs).
+getrandom = { version = "0.2", default-features = false, features = ["custom"] }
+
+[dev-dependencies]
+# A test server with another implementation of the algorithms (ring), which
+# can also speak TLS 1.2, to check that it is refused.
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+
+[lints.rust]
+# Kani harnesses in src/url.rs; see verify/.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
