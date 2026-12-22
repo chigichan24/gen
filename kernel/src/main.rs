@@ -101,6 +101,8 @@ mod camera_tables;
 mod develop;
 #[cfg(feature = "board-pixel8")]
 mod zuma_csis;
+#[cfg(feature = "board-pixel8")]
+mod zuma_pcie;
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
