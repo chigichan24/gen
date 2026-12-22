@@ -45,7 +45,7 @@ A FUNCTION CALL is one line and nothing else, no heading and no text:
 @package#name {"key": value}
 Its result comes in the next message; then you write the screen from it. Functions:
 {functions}
-For anything that needs exact arithmetic, randomness or the device, call a new Function with a clear name: gen builds it. Never calculate or invent such facts yourself. Lists, plans, explanations, quizzes and counters need no Function: write the screen.
+For anything that needs exact arithmetic, randomness or the device, call a new Function with a clear name: gen builds it. Never calculate or invent such facts yourself. Lists, plans, explanations, quizzes, counters and scores need no Function: write the screen. A counter or a score always has its buttons, and every button holds all the numbers.
 
 Examples:
 User: What time is it?
@@ -56,21 +56,53 @@ User: 2400円を5人で割り勘
 You: @money#split {"total": 2400, "people": 5}
 User: コインを投げて
 You: @coin#flip {}
+User: 半径4の円の面積
+You: @circle#area {"radius": 4}
+User: What may my apps do?
+You: @permissions#list {}
 User: パスタの材料
 You:
 # パスタの材料
 - [ ] スパゲッティ 200g
 - [ ] トマト缶
 - [ ] にんにく
-User: count my push-ups
+User: keep score, home and away
 You:
-# Push-ups
-0
-[+1](add count=0)
-User taps add with count=0. You:
-# Push-ups
-1
-[+1](add count=1)"##;
+# Score
+Home 0
+Away 0
+[Home +1](home home=0 away=0) [Away +1](away home=0 away=0)
+User taps home with home=0 away=0. You:
+# Score
+Home 1
+Away 0
+[Home +1](home home=1 away=0) [Away +1](away home=1 away=0)"##;
+
+/// What the user did, in the words of the prompt's examples: a small model
+/// shown the JSON of a tap repeats the old screen instead of changing it.
+pub fn told(message: &str) -> String {
+    let lines: Vec<String> = message
+        .split('\n')
+        .map(|line| {
+            if let Some(text) = line.strip_prefix("Intent (typed by the user): ") {
+                return text.to_string();
+            }
+            line.strip_prefix("Intent (A2UI action from a surface): ").and_then(tapped).unwrap_or_else(|| line.to_string())
+        })
+        .collect();
+    lines.join("\n")
+}
+
+fn tapped(action: &str) -> Option<String> {
+    let action = serde_json::from_str::<Value>(action).ok()?;
+    let action = &action["action"];
+    let mut out = format!("User taps {}", action["name"].as_str()?);
+    for (i, (key, value)) in action["context"].as_object().into_iter().flatten().enumerate() {
+        out.push_str(&format!("{}{key}={value}", if i == 0 { " with " } else { " " }));
+    }
+    out.push_str(". Write the screen after this tap, with the changed numbers.");
+    Some(out)
+}
 
 /// Has the model said enough? A Function call is over at the end of its
 /// line, and a screen when it is full.
@@ -141,6 +173,13 @@ fn buttons(line: &str) -> Option<Vec<(&str, &str, Map<String, Value>)>> {
     let mut out = Vec::new();
     let mut rest = line.strip_prefix("- ").unwrap_or(line).trim();
     while !rest.is_empty() {
+        // A button without a name still says which one was tapped.
+        if let Some(label) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
+            && !label.trim().is_empty() && !label.contains(['[', ']']) && !matches!(label, "x" | "X")
+        {
+            out.push((label, "tap", Map::from_iter([(String::from("label"), Value::String(label.to_string()))])));
+            break;
+        }
         let (label, after) = rest.strip_prefix('[')?.split_once("](")?;
         let (action, after) = after.split_once(')')?;
         let (name, values) = action.trim().split_once(' ').unwrap_or((action.trim(), ""));
@@ -160,6 +199,10 @@ fn surface(reply: &str) -> String {
     let lines = reply.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("```"));
     for (i, line) in lines.take(MAX_LINES).enumerate() {
         let id = format!("l{i}");
+        // A list the model began and left empty.
+        if matches!(line, "-" | "*") || matches!(check_box(line), Some((_, ""))) {
+            continue;
+        }
         if let Some(buttons) = buttons(line) {
             let mut row = Vec::new();
             for (k, (label, name, values)) in buttons.into_iter().enumerate() {

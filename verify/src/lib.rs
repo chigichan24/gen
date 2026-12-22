@@ -1638,6 +1638,23 @@ mod sketch_tests {
     }
 
     #[test]
+    fn what_the_user_did_in_words() {
+        assert_eq!(told("Intent (typed by the user): 今何時？"), "今何時？");
+        let tap = r#"Intent (A2UI action from a surface): {"version":"1.0","action":{"name":"red","context":{"red":2,"blue":5}}}"#;
+        let words = told(&format!("Function results: []\n{tap}"));
+        assert!(words.starts_with("Function results: []\nUser taps red with "), "{words}");
+        assert!(words.contains("red=2") && words.contains("blue=5"), "{words}");
+        assert_eq!(told("Intent (A2UI action from a surface): {"), "Intent (A2UI action from a surface): {");
+    }
+
+    #[test]
+    fn what_a_small_model_leaves_unfinished() {
+        let p = parts("# 時刻\n- [ ]\n-\n[戻る]");
+        assert_eq!(part(&p, "root")["children"], json!(["l0", "l3b0"]));
+        assert_eq!(part(&p, "l3b0")["action"]["event"], json!({"name": "tap", "context": {"label": "戻る"}}));
+    }
+
+    #[test]
     fn buttons_side_by_side() {
         let p = parts("[Yes](yes) [No](no)");
         assert_eq!(part(&p, "l0")["component"], "Row");

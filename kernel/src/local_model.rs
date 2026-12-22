@@ -194,7 +194,7 @@ impl Local {
     }
 
     fn reply(&mut self, system: &str, messages: &[Message], limit: usize, each: &mut dyn FnMut(&str) -> bool) -> Result<String, String> {
-        let turns: Vec<(&str, String)> = messages.iter().map(|m| (m.role, shortened(&m.content))).collect();
+        let turns: Vec<(&str, String)> = messages.iter().map(|m| (m.role, shortened(&if m.role == "user" { sketch::told(&m.content) } else { m.content.clone() }))).collect();
         // The oldest turns go first when the conversation gets too long.
         let mut from = 0;
         let prompt = loop {
