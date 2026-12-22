@@ -10,15 +10,25 @@
 //!
 //! The firmware and its settings are the phone owner's own files: the host
 //! hands them over (`tools/wifi_files.py`) and gen keeps them in memory
-//! only. Runs only when asked (`adb shell wifi ...`). There are no
-//! interrupts yet: the rings are looked at while a command waits.
+//! only. Runs only when asked (`adb shell wifi ...`), and then serves gen's
+//! Wi-Fi screen (`Radio`) and network (`Card`). gen joins only what the user
+//! picks there. The keys come from gen's own handshake (`gen_wifi`), so the
+//! password never reaches the chip. There are no interrupts yet: the rings
+//! are looked at while a command waits and whenever gen is idle.
+//!
+//! Never log names or addresses of networks, frames, passwords or keys.
 
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use gen_wifi::handshake::{Handshake, ETHERTYPE};
+use gen_wifi::rsn::{Akm, Choice};
 use sha2::Digest;
+use zeroize::Zeroizing;
 
 use crate::wifi_proto::{self as proto, Core, Heard, Incoming, Message, Outgoing, Posted, Ram, RingInfo, Shared};
 use crate::zuma::{delay_us, wait_for};
@@ -75,10 +85,16 @@ const COMMAND_BUFFER: usize = POOL + 0x2_0000;
 const EVENTS: usize = POOL + 0x3_0000;
 const REPLIES: usize = POOL + 0x4_0000;
 const RECEIVE: usize = POOL + 0x10_0000;
+const FLOW: usize = POOL + 0x18_0000;
+const SEND: usize = POOL + 0x20_0000;
 const CONTROL_BUFFER: usize = 8192;
 const RECEIVE_BUFFER: usize = 2048;
 const CONTROL_BUFFERS: usize = 8;
 const RECEIVE_BUFFERS: usize = 255;
+const SEND_BUFFERS: usize = 64;
+const FIRST_SENT: u32 = 0x1000;
+/// Frames kept for gen until it looks.
+const WAITING_FRAMES: usize = 256;
 /// The most the firmware takes with a command.
 const COMMAND_INPUT: usize = 1518;
 
@@ -90,13 +106,17 @@ const _: () = {
         i += 1;
     }
     assert!(REPLIES + CONTROL_BUFFERS * CONTROL_BUFFER <= RECEIVE);
-    assert!(RECEIVE + RECEIVE_BUFFERS * RECEIVE_BUFFER <= POOL + POOL_SIZE);
+    assert!(RECEIVE + RECEIVE_BUFFERS * RECEIVE_BUFFER <= FLOW);
+    assert!(FLOW + proto::FLOW.1 as usize * proto::FLOW.2 as usize <= SEND);
+    assert!(SEND + SEND_BUFFERS * RECEIVE_BUFFER <= POOL + POOL_SIZE);
+    assert!(crate::nic::MAX_FRAME + 8 <= RECEIVE_BUFFER);
 };
 
 /// Whose rules for the air: the name twice, around the rules' revision
 /// (-1: the newest). This phone was sold in Japan (`tools/wifi_files.py`).
 const COUNTRY: [u8; 12] = *b"JP\0\0\xFF\xFF\xFF\xFFJP\0\0";
 const SCAN_SECONDS: u64 = 20;
+const JOIN_SECONDS: u64 = 15;
 
 const FILES: [&str; 4] = ["firmware", "settings", "clm", "txcap"];
 const MAX_FILE: usize = 3 * 1024 * 1024;
@@ -124,6 +144,27 @@ struct Link {
     transaction: u16,
     /// Reports from the firmware that nobody has looked at.
     heard: Vec<proto::Event>,
+    flow: Flow,
+    flow_out: Outgoing,
+    sent: Posted,
+    /// Frames of the handshake, and all others.
+    handshake: VecDeque<Vec<u8>>,
+    frames: VecDeque<Vec<u8>>,
+}
+
+/// The ring for frames to send.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flow {
+    None,
+    Asked,
+    Ready,
+}
+
+/// The network gen is on, or joins.
+struct Network {
+    access_point: [u8; 6],
+    handshake: Handshake,
+    joined: bool,
 }
 
 struct Wifi {
@@ -135,6 +176,13 @@ struct Wifi {
     cores: Vec<Core>,
     ram: Ram,
     link: Option<Link>,
+    /// The address gen shows on the air.
+    address: [u8; 6],
+    /// The chip leaves a frame's inner header to the host.
+    llc: bool,
+    /// Where the last scan heard each access point: channel and band.
+    places: Vec<([u8; 6], u16, u8)>,
+    network: Option<Network>,
 }
 
 static mut WIFI: Wifi = Wifi {
@@ -146,6 +194,10 @@ static mut WIFI: Wifi = Wifi {
     cores: Vec::new(),
     ram: Ram { base: RAM_BASE, size: 0 },
     link: None,
+    address: [0; 6],
+    llc: false,
+    places: Vec::new(),
+    network: None,
 };
 
 fn wifi() -> &'static mut Wifi {
@@ -582,6 +634,11 @@ impl Wifi {
             receive: Posted::new(1 + 2 * CONTROL_BUFFERS as u32, RECEIVE_BUFFERS.min(shared.receive_buffers as usize)),
             transaction: 0,
             heard: Vec::new(),
+            flow: Flow::None,
+            flow_out: Outgoing::new(proto::FLOW.1),
+            sent: Posted::new(FIRST_SENT, SEND_BUFFERS),
+            handshake: VecDeque::new(),
+            frames: VecDeque::new(),
         });
         dsb();
         self.write(if shared.second_doorbells() { SECOND_DOORBELL_READY } else { DOORBELL_READY }, 0x1234_5678);
@@ -638,12 +695,36 @@ impl Wifi {
                         link.post_control(true, id, place)?;
                         posted = true;
                     }
-                    Message::Received { id } => {
-                        // Nothing is joined, so nothing is expected.
+                    Message::Received { id, offset, len } => {
                         let place = link.receive.take(id)?;
+                        let (offset, len) = (offset as usize, len as usize);
+                        if offset + len > RECEIVE_BUFFER {
+                            return Err(String::from("a frame longer than its buffer"));
+                        }
+                        // Without a network nothing is expected.
+                        if let (Some(network), 14..=crate::nic::MAX_FRAME) = (&self.network, len) {
+                            let frame = pool_read(RECEIVE + place * RECEIVE_BUFFER + offset, len);
+                            if frame[12..14] == ETHERTYPE.to_be_bytes() {
+                                if frame[6..12] == network.access_point && link.handshake.len() < 16 {
+                                    link.handshake.push_back(frame);
+                                }
+                            } else if network.joined && link.frames.len() < WAITING_FRAMES {
+                                link.frames.push_back(frame);
+                            }
+                        }
                         link.post_receive(id, place)?;
                         posted = true;
                     }
+                    Message::Sent { id, .. } => {
+                        link.sent.take(id)?;
+                    }
+                    Message::FlowReady { ring, status } if ring == proto::FLOW.0 => {
+                        if status != 0 {
+                            return Err(format!("no ring for frames to send ({status})"));
+                        }
+                        link.flow = Flow::Ready;
+                    }
+                    Message::FlowGone { ring, .. } if ring == proto::FLOW.0 => link.flow = Flow::None,
                     // Deep sleep: allowed.
                     Message::Mailbox(w) if w & 2 != 0 => {
                         link.send_control(|sequence| proto::mailbox(2, sequence))?;
@@ -651,7 +732,7 @@ impl Wifi {
                     }
                     Message::Mailbox(w) if w & 1 << 28 != 0 => return Err(String::from("the firmware stopped")),
                     Message::Refused { status } => return Err(format!("the firmware refuses a message ({status})")),
-                    Message::Mailbox(_) | Message::Other(_) => {}
+                    Message::FlowReady { .. } | Message::FlowGone { .. } | Message::Mailbox(_) | Message::Other(_) => {}
                 }
             }
         }
@@ -669,7 +750,9 @@ impl Wifi {
         self.look()?;
         let link = self.link.as_mut().ok_or("no firmware runs")?;
         let len = input.len().max(output);
-        let mut data = input.to_vec();
+        // It may hold a key: no copy stays behind.
+        let mut data = Zeroizing::new(Vec::with_capacity(COMMAND_INPUT));
+        data.extend_from_slice(input);
         data.resize(len.min(COMMAND_INPUT), 0);
         pool_write(COMMAND_BUFFER, &data);
         link.transaction = link.transaction.wrapping_add(1);
@@ -679,6 +762,8 @@ impl Wifi {
         let end = crate::zuma::counter() + 2 * crate::zuma::frequency();
         loop {
             if let Some((status, mut answer)) = self.look()? {
+                data.fill(0);
+                pool_write(COMMAND_BUFFER, &data);
                 if status != 0 {
                     return Err(format!("the firmware answers {status}"));
                 }
@@ -697,7 +782,16 @@ impl Wifi {
     }
 
     fn set(&mut self, name: &str, value: &[u8]) -> Result<()> {
-        self.ask(proto::SET_VARIABLE, &proto::variable(name, value), 0).map(|_| ()).map_err(|e| format!("{name}: {e}"))
+        let input = Zeroizing::new(proto::variable(name, value));
+        self.ask(proto::SET_VARIABLE, &input, 0).map(|_| ()).map_err(|e| format!("{name}: {e}"))
+    }
+
+    fn set_number(&mut self, name: &str, value: u32) -> Result<()> {
+        self.set(name, &value.to_le_bytes())
+    }
+
+    fn order(&mut self, what: &str, number: u32, value: u32) -> Result<()> {
+        self.ask(number, &value.to_le_bytes(), 0).map(|_| ()).map_err(|e| format!("{what}: {e}"))
     }
 
     fn to_running(&mut self) -> Result<()> {
@@ -720,7 +814,11 @@ impl Wifi {
         if self.get("cur_etheraddr", 6)? != address {
             return Err(String::from("the chip does not take a random address"));
         }
+        self.address = address;
         say("a random address set");
+        let abilities = self.get("cap", 2048)?;
+        self.llc = proto::text(&abilities).split_whitespace().any(|a| a == "host_sfhllc");
+        say(&format!("inner headers from the host: {}", self.llc));
         // What is allowed on the air, by country.
         for (i, name) in [(2, "clmload"), (3, "txcapload")] {
             let file = core::mem::take(&mut self.files[i]);
@@ -737,8 +835,10 @@ impl Wifi {
         })?;
         let country = self.get("country", 12)?;
         say(&format!("country: {}", proto::text(&country)));
-        self.set("event_msgs_ext", &proto::event_mask(&[proto::EVENT_SCAN]))?;
+        self.set("event_msgs_ext", &proto::event_mask(&proto::EVENTS))?;
+        self.order("infrastructure", proto::SET_INFRASTRUCTURE, 1)?;
         self.ask(proto::UP, &[], 0).map_err(|e| format!("up: {e}"))?;
+        self.order("power saving off", proto::SET_POWER_SAVING, 0)?;
         self.stage = Stage::Running;
         Ok(())
     }
@@ -764,6 +864,7 @@ impl Wifi {
             for e in events.iter().filter(|e| e.code == proto::EVENT_SCAN) {
                 if e.status != proto::STATUS_PARTIAL {
                     say(&format!("scan done (version {version}, status {}, {} networks, {odd} not understood)", e.status, found.len()));
+                    self.places = found.iter().map(|f| (f.access_point, f.channel, f.band)).collect();
                     return if e.status == 0 { Ok(found) } else { Err(format!("the scan ends with status {}", e.status)) };
                 }
                 let Some(h) = proto::heard(&e.data) else {
@@ -783,8 +884,224 @@ impl Wifi {
         }
     }
 
+    fn link(&mut self) -> Result<&mut Link> {
+        self.link.as_mut().ok_or(String::from("no firmware runs"))
+    }
+
+    /// Look until `ready`, for `ms` at most.
+    fn wait(&mut self, ms: u64, mut ready: impl FnMut(&Link) -> bool) -> Result<bool> {
+        let end = crate::zuma::counter() + ms * crate::zuma::frequency() / 1000;
+        loop {
+            self.look()?;
+            if ready(self.link()?) {
+                return Ok(true);
+            }
+            if crate::zuma::counter() > end {
+                return Ok(false);
+            }
+            delay_us(100);
+        }
+    }
+
+    /// Send a frame, if there is room: like any network, this one may drop.
+    fn send(&mut self, frame: &[u8]) -> Result<()> {
+        if frame.len() > crate::nic::MAX_FRAME {
+            return Ok(());
+        }
+        self.look()?;
+        let llc = self.llc;
+        let link = self.link()?;
+        let (Flow::Ready, Some(data)) = (link.flow, proto::outgoing(frame, llc)) else { return Ok(()) };
+        let Some((id, place)) = link.sent.free() else { return Ok(()) };
+        let buffer = SEND + place * RECEIVE_BUFFER;
+        pool_write(buffer, &data);
+        let ring = proto::FLOW.0 as usize;
+        let read = link.index_read(1, ring);
+        let (slot, _) = link.flow_out.next(read)?;
+        let message = proto::send_frame(id, frame, llc, buffer as u32, data.len() as u16, 0).ok_or("a frame without a header")?;
+        for (i, w) in message.iter().enumerate() {
+            pool_w32(FLOW + slot as usize * proto::FLOW.2 as usize + i * 4, *w);
+        }
+        link.sent.give(place);
+        link.index_write(0, ring, link.flow_out.write);
+        self.ring();
+        Ok(())
+    }
+
+    /// Leave the network, if gen is on one or tried to be.
+    fn leave(&mut self) -> Result<()> {
+        if let Some(network) = self.network.take() {
+            let mut value = [0; 12];
+            value[0] = 3; // "leaving"
+            value[4..10].copy_from_slice(&network.access_point);
+            // Refused when the network is gone already.
+            let _ = self.ask(proto::LEAVE, &value, 0);
+        }
+        if self.link()?.flow != Flow::None {
+            self.link()?.send_control(proto::delete_flow)?;
+            self.ring();
+            if !self.wait(1000, |l| l.flow == Flow::None)? {
+                return Err(String::from("the ring for frames to send does not go away"));
+            }
+        }
+        // What the old network still says is not about the next one.
+        self.wait(50, |_| false)?;
+        let link = self.link()?;
+        link.heard.clear();
+        link.handshake.clear();
+        link.frames.clear();
+        Ok(())
+    }
+
+    fn join(&mut self, found: &crate::wifi::Found, choice: &Choice, password: &[u8]) -> Result<()> {
+        if self.stage != Stage::Running {
+            return Err(String::from("the firmware does not run"));
+        }
+        let auth = match choice.akm {
+            Akm::Psk => 0x80,
+            Akm::PskSha256 => 0x8000,
+            Akm::Sae => return Err(String::from("WPA3 is not there yet")),
+        };
+        let (_, channel, band) = *self.places.iter().find(|p| p.0 == found.access_point && p.1 == found.channel).ok_or("search again first")?;
+        let pmk = gen_wifi::crypto::password_key(password, &found.ssid).map_err(|e| e.to_string())?;
+        let mut nonce = [0; 32];
+        crate::entropy::fill(&mut nonce)?;
+        self.leave()?;
+        let announced = found.rsn.as_deref().unwrap_or_default();
+        self.network = Some(Network {
+            access_point: found.access_point,
+            handshake: Handshake::new(choice.clone(), announced, pmk, found.access_point, self.address, nonce),
+            joined: false,
+        });
+        let result = self.associate(found, choice, auth, channel, band).and_then(|_| self.shake_hands());
+        if result.is_err() {
+            let _ = self.leave();
+        }
+        result
+    }
+
+    fn associate(&mut self, found: &crate::wifi::Found, choice: &Choice, auth: u32, channel: u16, band: u8) -> Result<()> {
+        self.set_number("sup_wpa", 0)?; // the handshake is gen's
+        self.set("wpaie", &choice.element)?;
+        self.set_number("auth", 0)?;
+        self.set_number("wsec", 4)?; // AES
+        // The capabilities in gen's element say what it promises.
+        let required = choice.element.get(20).is_some_and(|c| c & 0x40 != 0);
+        self.set_number("mfp", if required { 2 } else { choice.pmf as u32 })?;
+        self.set_number("wpa_auth", auth)?;
+        self.set("join", &proto::join(&found.ssid, &found.access_point, channel, band)?)?;
+        let end = crate::zuma::counter() + JOIN_SECONDS * crate::zuma::frequency();
+        loop {
+            self.look()?;
+            for e in core::mem::take(&mut self.link()?.heard) {
+                match e.code {
+                    proto::EVENT_JOINED if e.status == 0 => {
+                        let (peer, own) = (found.access_point, self.address);
+                        let link = self.link()?;
+                        link.flow_out = Outgoing::new(proto::FLOW.1);
+                        link.index_write(0, proto::FLOW.0 as usize, 0);
+                        link.index_write(1, proto::FLOW.0 as usize, 0);
+                        link.flow = Flow::Asked;
+                        link.send_control(|sequence| proto::create_flow(&peer, &own, FLOW as u32, sequence))?;
+                        self.ring();
+                        return if self.wait(1000, |l| l.flow == Flow::Ready)? { Ok(()) } else { Err(String::from("no ring for frames to send")) };
+                    }
+                    proto::EVENT_JOINED => return Err(format!("the access point does not answer or refuses (status {}, reason {})", e.status, e.reason)),
+                    _ if e.lost() => return Err(format!("the access point turns gen away (status {}, reason {})", e.status, e.reason)),
+                    _ => {}
+                }
+            }
+            if crate::zuma::counter() > end {
+                return Err(String::from("the access point does not answer"));
+            }
+            delay_us(100);
+        }
+    }
+
+    /// Prove to each other that both know the password.
+    fn shake_hands(&mut self) -> Result<()> {
+        let end = crate::zuma::counter() + JOIN_SECONDS * crate::zuma::frequency();
+        let mut trouble = "the access point does not start the handshake";
+        loop {
+            self.look()?;
+            if let Some(e) = self.handshake_frames()? {
+                trouble = e;
+            }
+            if self.network.as_ref().is_some_and(|n| n.joined) {
+                return Ok(());
+            }
+            if core::mem::take(&mut self.link()?.heard).iter().any(proto::Event::lost) {
+                return Err(String::from("the access point ends the handshake: is the password right?"));
+            }
+            if crate::zuma::counter() > end {
+                return Err(String::from(trouble));
+            }
+            delay_us(100);
+        }
+    }
+
+    /// Answer what came of the handshake, and install the keys it gives.
+    /// Returns what was wrong with a frame that changed nothing.
+    fn handshake_frames(&mut self) -> Result<Option<&'static str>> {
+        let mut trouble = None;
+        while let Some(frame) = self.link()?.handshake.pop_front() {
+            let Some(network) = self.network.as_mut() else { break };
+            let step = match network.handshake.receive(&frame[14..]) {
+                Ok(step) => step,
+                Err(e) => {
+                    trouble = Some(e.0);
+                    continue;
+                }
+            };
+            let peer = network.access_point;
+            if !step.reply.is_empty() {
+                trouble = Some("the access point does not go on: is the password right?");
+                let reply = [&peer[..], &self.address, &ETHERTYPE.to_be_bytes(), &step.reply].concat();
+                self.send(&reply)?;
+                // The access point expects it under the keys before these.
+                if !self.wait(500, |l| l.sent.none_held())? {
+                    return Err(String::from("a frame of the handshake is not sent"));
+                }
+            }
+            if let Some(k) = &step.keys.pairwise {
+                self.set("wsec_key", &*Zeroizing::new(proto::key(0, k, Some(&peer), None)))?;
+            }
+            for k in [&step.keys.group, &step.keys.management].into_iter().flatten() {
+                self.set("wsec_key", &*Zeroizing::new(proto::key(k.index, &k.key, None, Some(&k.counter))))?;
+            }
+            if step.joined && !self.network.as_ref().is_some_and(|n| n.joined) {
+                self.ask(proto::AUTHORIZE, &peer, 0).map_err(|e| format!("authorize: {e}"))?;
+                if let Some(n) = self.network.as_mut() {
+                    n.joined = true;
+                }
+            }
+        }
+        Ok(trouble)
+    }
+
+    /// What the network needs while gen does other things.
+    fn keep(&mut self) {
+        if self.stage != Stage::Running {
+            return;
+        }
+        let result = self.look().and_then(|_| self.handshake_frames()).and_then(|_| {
+            let heard = core::mem::take(&mut self.link()?.heard);
+            if self.network.is_some() && heard.iter().any(proto::Event::lost) {
+                say("the network is gone");
+                self.leave()?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            self.fail(&e);
+        }
+    }
+
     /// The end of the firmware's own log.
     fn log(&self) -> Result<String> {
+        if self.stage == Stage::Running {
+            return Err(String::from("the firmware's log may name networks now, so it stays closed"));
+        }
         let shared = &self.link.as_ref().ok_or("no firmware runs")?.shared;
         if !self.ram.holds(shared.console, proto::CONSOLE_BYTES) || shared.console % 4 != 0 {
             return Err(String::from("the firmware has no log"));
@@ -809,7 +1126,7 @@ impl Wifi {
         if self.stage == Stage::Broken {
             return Err(String::from("an earlier step failed; restart the phone first"));
         }
-        let result = (|| {
+        let result: Result<()> = (|| {
             if self.stage == Stage::Off {
                 self.to_halted()?;
             }
@@ -819,17 +1136,22 @@ impl Wifi {
             Ok(())
         })();
         if let Err(e) = &result {
-            say(&format!("failed: {e}"));
-            if let Some((stream, fault)) = crate::zuma_s2mpu::take_fault() {
-                say(&format!("denied: {} at {:#x}, stream {stream}", if fault.write { "write" } else { "read" }, fault.pa));
-            }
-            if let Ok(log) = self.log() {
-                say(&format!("the firmware's log:\n{log}"));
-            }
-            self.stage = Stage::Broken;
-            let _ = pcie::bus_master(false);
+            self.fail(e);
         }
         result
+    }
+
+    fn fail(&mut self, e: &str) {
+        say(&format!("failed: {e}"));
+        if let Some((stream, fault)) = crate::zuma_s2mpu::take_fault() {
+            say(&format!("denied: {} at {:#x}, stream {stream}", if fault.write { "write" } else { "read" }, fault.pa));
+        }
+        if let Ok(log) = self.log() {
+            say(&format!("the firmware's log:\n{log}"));
+        }
+        self.stage = Stage::Broken;
+        self.network = None;
+        let _ = pcie::bus_master(false);
     }
 }
 
@@ -945,6 +1267,80 @@ pub fn let_go() {
     w.stage = Stage::Broken;
 }
 
+/// Called whenever gen is idle.
+pub fn idle() {
+    wifi().keep();
+}
+
+/// The chip as gen's Wi-Fi screen sees it.
+struct Radio;
+
+impl crate::wifi::Radio for Radio {
+    /// One pass misses networks, so three.
+    fn scan(&mut self) -> Result<Vec<crate::wifi::Found>> {
+        let mut all: Vec<Heard> = Vec::new();
+        for _ in 0..3 {
+            for h in wifi().scan()? {
+                match all.iter().position(|a| a.access_point == h.access_point && a.band == h.band) {
+                    Some(i) if all[i].signal < h.signal => all[i] = h,
+                    Some(_) => {}
+                    None => all.push(h),
+                }
+            }
+        }
+        wifi().places = all.iter().map(|h| (h.access_point, h.channel, h.band)).collect();
+        Ok(all
+            .into_iter()
+            .map(|h| crate::wifi::Found { ssid: h.ssid, access_point: h.access_point, channel: h.channel, signal: h.signal, rsn: h.rsn })
+            .collect())
+    }
+
+    fn ways(&self) -> &[Akm] {
+        &[Akm::Psk]
+    }
+
+    fn join(&mut self, network: &crate::wifi::Found, choice: &Choice, password: &[u8]) -> Result<()> {
+        wifi().join(network, choice, password)?;
+        crate::net::renew();
+        Ok(())
+    }
+
+    fn connected(&self) -> bool {
+        wifi().network.as_ref().is_some_and(|n| n.joined)
+    }
+}
+
+/// The chip as gen's network card.
+struct Card;
+
+impl crate::nic::Nic for Card {
+    fn receive(&mut self) -> Option<Vec<u8>> {
+        wifi().keep();
+        wifi().link.as_mut()?.frames.pop_front()
+    }
+
+    fn send(&mut self, frame: &[u8]) {
+        let w = wifi();
+        if self.connected() {
+            if let Err(e) = w.send(frame) {
+                w.fail(&e);
+            }
+        }
+    }
+
+    fn connected(&self) -> bool {
+        wifi().network.as_ref().is_some_and(|n| n.joined)
+    }
+
+    fn address(&self) -> Option<[u8; 6]> {
+        Some(wifi().address)
+    }
+
+    fn idle(&mut self) {
+        crate::debug_bridge::service();
+    }
+}
+
 /// `wifi clear | cores | start | scan | state | log`.
 pub fn command(args: &[&str]) -> String {
     let w = wifi();
@@ -954,7 +1350,13 @@ pub fn command(args: &[&str]) -> String {
             Ok(String::from("ok"))
         }
         ["cores"] => w.up(Stage::Halted).map(|_| String::from("the chip is halted; its cores are in dmesg")),
-        ["start"] => w.up(Stage::Running).map(|_| String::from("the firmware runs; see dmesg")),
+        ["start"] => w.up(Stage::Running).map(|_| {
+            if !crate::wifi::available() {
+                crate::wifi::attach(Box::new(Radio));
+                crate::net::add(Box::new(Card));
+            }
+            String::from("the firmware runs; see dmesg")
+        }),
         // Counts only: names and addresses of networks stay on the phone.
         ["scan"] => w.scan().map(|found| {
             let bands = [2, 5, 6].map(|band| {

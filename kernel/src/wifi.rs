@@ -47,6 +47,10 @@ pub trait Radio {
     /// Join, and only say yes once both sides proved that they know the
     /// password.
     fn join(&mut self, network: &Found, choice: &Choice, password: &[u8]) -> Result<(), String>;
+    /// Is it still on the network it joined last?
+    fn connected(&self) -> bool {
+        true
+    }
 }
 
 struct State {
@@ -242,7 +246,7 @@ fn pick(screen: &mut Screen, networks: &[Found], state: &State) -> Pick {
             let y = LIST_TOP + i as u32 * ROW;
             let usable = way(n, &*state.radio).is_ok();
             c.text(MARGIN, y + 6, &name(&n.ssid), style(16), if usable { INK } else { QUIET }, w - MARGIN - 40);
-            let note = if state.joined.as_ref() == Some(&n.ssid) {
+            let note = if state.joined.as_ref() == Some(&n.ssid) && state.radio.connected() {
                 now
             } else if usable {
                 if n.channel > 14 { "5 / 6 GHz" } else { "2.4 GHz" }

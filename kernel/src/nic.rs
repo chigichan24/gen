@@ -17,6 +17,10 @@ pub trait Nic {
     fn connected(&self) -> bool {
         true
     }
+    /// The address its frames must carry, if gen cannot choose one.
+    fn address(&self) -> Option<[u8; 6]> {
+        None
+    }
     /// Called while waiting for a frame.
     fn idle(&mut self) {
         core::hint::spin_loop();

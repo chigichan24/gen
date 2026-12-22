@@ -583,5 +583,7 @@ fn vm_ran(stop: &Option<Stop>) -> bool {
 /// guest, if there is one, or sleep.
 pub fn idle() {
     crate::provider::poll();
+    #[cfg(feature = "board-pixel8")]
+    crate::zuma_wifi::idle();
     run_guest(false);
 }

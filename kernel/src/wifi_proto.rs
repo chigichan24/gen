@@ -431,13 +431,65 @@ pub fn mailbox(word: u32, sequence: u8) -> [u32; 10] {
     [head(TO_CHIP_WORD, sequence), 0, word, 0, 0, 0, 0, 0, 0, 0]
 }
 
+/// The ring for frames to the access point: its number, entries, their size.
+/// It is the first after the common rings to the chip.
+pub const FLOW: (u16, u16, u16) = (TO_CHIP as u16, 512, 48);
+
+/// Make the ring at `ring` carry frames from `own` to `peer`.
+pub fn create_flow(peer: &[u8; 6], own: &[u8; 6], ring: u32, sequence: u8) -> [u32; 10] {
+    let mut b = [0; 16];
+    b[..6].copy_from_slice(peer);
+    b[6..12].copy_from_slice(own);
+    // 12: the kind of traffic (the ordinary one), 13: flags.
+    b[14..].copy_from_slice(&FLOW.0.to_le_bytes());
+    let w = |i: usize| le32(&b, i * 4).unwrap_or(0);
+    [head(0x03, sequence), 0, w(0), w(1), w(2), w(3), 0, FLOW.1 as u32 | (FLOW.2 as u32) << 16, ring, 0]
+}
+
+pub fn delete_flow(sequence: u8) -> [u32; 10] {
+    [head(0x05, sequence), 0, FLOW.0 as u32, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// A frame as its buffer has it: with the header the chip wants to find,
+/// if it leaves that to the host (`llc`), else without the Ethernet header,
+/// which travels in the message.
+pub fn outgoing(frame: &[u8], llc: bool) -> Option<Vec<u8>> {
+    let (addresses, rest) = frame.split_at_checked(12)?;
+    let payload = rest.get(2..)?;
+    if !llc {
+        return Some(payload.into());
+    }
+    let mut v = Vec::with_capacity(frame.len() + 8);
+    v.extend_from_slice(addresses);
+    v.extend_from_slice(&u16::try_from(payload.len() + 8).ok()?.to_be_bytes());
+    v.extend_from_slice(&[0xAA, 0xAA, 3, 0, 0, 0]);
+    v.extend_from_slice(rest);
+    Some(v)
+}
+
+/// Send `frame`, whose `outgoing` form is `len` bytes at `buffer`.
+pub fn send_frame(id: u32, frame: &[u8], llc: bool, buffer: u32, len: u16, sequence: u8) -> Option<[u32; 12]> {
+    let mut b = [0; 16];
+    b[..14].copy_from_slice(frame.get(..14)?);
+    b[14] = 1 | if llc { 0x10 } else { 0 }; // an Ethernet frame
+    b[15] = 1; // in one piece
+    let w = |i: usize| le32(&b, i * 4).unwrap_or(0);
+    Some([head(0x0F, sequence), id, w(0), w(1), w(2), w(3), 0, 0, buffer, 0, (len as u32) << 16, 0])
+}
+
 /// A message from the chip.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Message {
     /// A command is done; its answer is in buffer `id`.
     Reply { id: u32, status: i16, len: u16, transaction: u16, number: u32 },
     Event { id: u32, len: u16 },
-    Received { id: u32 },
+    /// A frame of `len` bytes, `offset` into buffer `id`.
+    Received { id: u32, offset: u16, len: u16 },
+    /// The chip is done with sent frame `id`.
+    Sent { id: u32, status: u16 },
+    /// The ring for frames to send is there, or not.
+    FlowReady { ring: u16, status: i16 },
+    FlowGone { ring: u16, status: i16 },
     Mailbox(u32),
     /// The firmware refuses something.
     Refused { status: i16 },
@@ -450,7 +502,10 @@ pub fn message(words: &[u32]) -> Message {
         0x01 | 0x02 => Message::Refused { status },
         0x0C => Message::Reply { id: words[1], status, len: words[3] as u16, transaction: (words[3] >> 16) as u16, number: words[4] },
         0x0E => Message::Event { id: words[1], len: words[3] as u16 },
-        0x12 => Message::Received { id: words[1] },
+        0x04 => Message::FlowReady { ring: (words[2] >> 16) as u16, status },
+        0x06 => Message::FlowGone { ring: (words[2] >> 16) as u16, status },
+        0x10 => Message::Sent { id: words[1], status: (words[3] >> 16) as u16 },
+        0x12 => Message::Received { id: words[1], offset: words[4] as u16, len: (words[3] >> 16) as u16 },
         0x24 => Message::Mailbox(words[3]),
         other => Message::Other(other),
     }
@@ -478,6 +533,15 @@ impl Posted {
 
     pub fn give(&mut self, place: usize) {
         self.held[place] = true;
+    }
+
+    /// A buffer the chip does not hold.
+    pub fn free(&self) -> Option<(u32, usize)> {
+        self.ids().find(|(_, place)| !self.held[*place])
+    }
+
+    pub fn none_held(&self) -> bool {
+        !self.held.contains(&true)
     }
 
     /// The place of buffer `id`, now the host's again.
@@ -526,10 +590,28 @@ pub fn pieces(file: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
 
 // --- events and scans --------------------------------------------------------
 
-/// A command with a number of its own: the interface up.
+/// Commands with a number of their own.
 pub const UP: u32 = 2;
+/// 1: a network with access points.
+pub const SET_INFRASTRUCTURE: u32 = 20;
+pub const LEAVE: u32 = 52;
+/// 0: the radio stays awake.
+pub const SET_POWER_SAVING: u32 = 86;
+/// The access point has proved itself: let traffic through.
+pub const AUTHORIZE: u32 = 121;
 
+/// How a join ends.
+pub const EVENT_JOINED: u32 = 0;
+pub const EVENT_DEAUTHENTICATED: u32 = 5;
+pub const EVENT_DEAUTHENTICATED_BY: u32 = 6;
+pub const EVENT_LEFT: u32 = 11;
+pub const EVENT_LEFT_BY: u32 = 12;
+/// Bit 0 of the flags: up.
+pub const EVENT_LINK: u32 = 16;
 pub const EVENT_SCAN: u32 = 69;
+/// All that gen listens to.
+pub const EVENTS: [u32; 7] =
+    [EVENT_JOINED, EVENT_DEAUTHENTICATED, EVENT_DEAUTHENTICATED_BY, EVENT_LEFT, EVENT_LEFT_BY, EVENT_LINK, EVENT_SCAN];
 /// A scan's event brings one more network.
 pub const STATUS_PARTIAL: u32 = 8;
 
@@ -548,6 +630,7 @@ fn be32(b: &[u8], at: usize) -> Option<u32> {
 /// Something the firmware reports.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
+    pub flags: u16,
     pub code: u32,
     pub status: u32,
     pub reason: u32,
@@ -563,11 +646,23 @@ pub fn event(frame: &[u8]) -> Option<Event> {
     }
     let len = be32(frame, 24 + 20)? as usize;
     Some(Event {
+        flags: be32(frame, 24)? as u16,
         code: be32(frame, 24 + 4)?,
         status: be32(frame, 24 + 8)?,
         reason: be32(frame, 24 + 12)?,
         data: frame.get(HEAD..HEAD.checked_add(len)?)?.into(),
     })
+}
+
+impl Event {
+    /// Does it say that the network is gone?
+    pub fn lost(&self) -> bool {
+        match self.code {
+            EVENT_DEAUTHENTICATED | EVENT_DEAUTHENTICATED_BY | EVENT_LEFT | EVENT_LEFT_BY => true,
+            EVENT_LINK => self.flags & 1 == 0,
+            _ => false,
+        }
+    }
 }
 
 const MASK: usize = 18;
@@ -658,6 +753,55 @@ pub fn heard(data: &[u8]) -> Option<Heard> {
         signal: (le16(b, 78)? as i16).clamp(-128, 0) as i8,
         rsn,
     })
+}
+
+// --- joining -----------------------------------------------------------------
+
+/// The value of `join`: this access point of this network and no other.
+pub fn join(ssid: &[u8], access_point: &[u8; 6], channel: u16, band: u8) -> Result<Vec<u8>> {
+    if ssid.is_empty() || ssid.len() > 32 || channel == 0 || channel > 0xFF {
+        return Err("this is no network to join");
+    }
+    let mut v = alloc::vec![0; 4]; // version 0
+    v.extend_from_slice(&(ssid.len() as u32).to_le_bytes());
+    v.extend_from_slice(ssid);
+    v.resize(4 + 36, 0);
+    v.extend_from_slice(&[0xFF, 0, 0, 0]); // how to look for it: the default
+    // Probes, ms to listen after one and without, ms at home in between.
+    for n in [16, 320, 400, u32::MAX] {
+        v.extend_from_slice(&n.to_le_bytes());
+    }
+    v.extend_from_slice(&[0; 4]);
+    v.extend_from_slice(access_point);
+    v.extend_from_slice(&[0; 2]);
+    v.extend_from_slice(&1u32.to_le_bytes()); // one channel, 20 MHz of it:
+    let place = channel | 0x1000 | match band { 2 => 0, 5 => 0xC000, _ => 0x4000 };
+    v.extend_from_slice(&place.to_le_bytes());
+    Ok(v)
+}
+
+pub const KEY_BYTES: usize = 164;
+
+/// The value of `wsec_key`: an AES key. `peer` for the key shared with the
+/// access point alone; `counter`, lowest byte first, is the number of the
+/// last frame under a key for everyone.
+pub fn key(index: u8, key: &[u8; 16], peer: Option<&[u8; 6]>, counter: Option<&[u8; 6]>) -> [u8; KEY_BYTES] {
+    let mut v = [0; KEY_BYTES];
+    v[0] = index;
+    v[4] = 16;
+    v[8..24].copy_from_slice(key);
+    v[112] = 4; // AES-CCM, or CMAC by the index
+    if let Some(peer) = peer {
+        v[156..162].copy_from_slice(peer);
+    } else {
+        v[116] = 2;
+    }
+    if let Some(c) = counter {
+        v[132] = 1;
+        v[140..144].copy_from_slice(&c[2..]);
+        v[144..146].copy_from_slice(&c[..2]);
+    }
+    v
 }
 
 // --- text --------------------------------------------------------------------

@@ -108,11 +108,35 @@ pub fn init() -> bool {
     any
 }
 
+/// One more interface, found after boot. It comes before the others.
+#[cfg_attr(not(feature = "board-pixel8"), allow(dead_code))]
+pub fn add(nic: Box<dyn Nic>) {
+    // SAFETY: as in `network`.
+    unsafe { (*(&raw mut INTERFACES)).insert(0, nic) };
+}
+
+/// An interface joined another network: choose again, with a new address.
+#[cfg_attr(not(feature = "board-pixel8"), allow(dead_code))]
+pub fn renew() {
+    // SAFETY: as in `network`; the user joins from gen's own screen, never
+    // during a request.
+    let (network, interfaces) = unsafe { (&mut *(&raw mut NETWORK), &mut *(&raw mut INTERFACES)) };
+    if let Some(n) = network.take() {
+        let nic = n.port.0;
+        // Radios, which have an address of their own, before the rest.
+        let i = if nic.address().is_some() { 0 } else { interfaces.len() };
+        interfaces.insert(i, nic);
+    }
+}
+
 /// The network, started on first use.
 fn network() -> Result<&'static mut Network, Error> {
     // SAFETY: one core, and only the kernel's main flow (never an interrupt
     // handler, never re-entrantly) makes requests.
     let (network, interfaces) = unsafe { (&mut *(&raw mut NETWORK), &mut *(&raw mut INTERFACES)) };
+    if network.as_ref().is_some_and(|n| !n.port.0.connected()) && interfaces.iter().any(|n| n.connected()) {
+        renew();
+    }
     if network.is_none() {
         let i = interfaces
             .iter()
@@ -161,6 +185,7 @@ impl Network {
         let client = client()?;
         let mut mac: [u8; 6] = random()?.to_le_bytes()[..6].try_into().expect("six of eight bytes");
         mac[0] = mac[0] & 0xfc | 0x02; // one interface, locally administered
+        let mac = interfaces[i].address().unwrap_or(mac);
         let mut config = Config::new(EthernetAddress(mac).into());
         config.random_seed = random()?;
         let mut port = Port(interfaces.remove(i));

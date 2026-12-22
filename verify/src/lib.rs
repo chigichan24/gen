@@ -1389,11 +1389,63 @@ mod wifi_proto_tests {
     #[test]
     fn events() {
         let f = event_frame(69, 8, 3, b"abcd");
-        assert_eq!(event(&f), Some(Event { code: 69, status: 8, reason: 0, data: b"abc".to_vec() }));
+        assert_eq!(event(&f), Some(Event { flags: 0, code: 69, status: 8, reason: 0, data: b"abc".to_vec() }));
         assert_eq!(event(&event_frame(69, 8, 5, b"abcd")), None);
         assert_eq!(event(&event_frame(69, 8, u32::MAX, b"abcd")), None);
         assert!((0..72).all(|n| event(&f[..n]).is_none()));
         assert_eq!(event_mask(&[0, 69])[..], [1, 3, 18, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1 << 5, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn losing_the_network() {
+        let link = |flags| Event { flags, code: 16, status: 0, reason: 0, data: vec![] };
+        assert!(link(0).lost() && !link(1).lost());
+        assert!(Event { code: 6, ..link(1) }.lost() && !Event { code: 69, ..link(0) }.lost());
+        let mut f = event_frame(16, 0, 0, b"");
+        f[26..28].copy_from_slice(&[0, 1]);
+        assert_eq!(event(&f).unwrap().flags, 1);
+    }
+
+    #[test]
+    fn join_request() {
+        let v = join(b"abc", &[2, 0, 0, 0, 0, 9], 36, 5).unwrap();
+        assert_eq!(v.len(), 78);
+        assert_eq!(v[4..11], [3, 0, 0, 0, b'a', b'b', b'c']);
+        assert_eq!(v[40], 0xff);
+        assert_eq!(v[64..70], [2, 0, 0, 0, 0, 9]);
+        assert_eq!(v[72..], [1, 0, 0, 0, 0x24, 0xd0]);
+        assert_eq!(join(b"abc", &[0; 6], 6, 2).unwrap()[76..], [6, 0x10]);
+        assert_eq!(join(b"abc", &[0; 6], 5, 6).unwrap()[76..], [5, 0x50]);
+        assert!(join(b"", &[0; 6], 6, 2).is_err() && join(&[1; 33], &[0; 6], 6, 2).is_err());
+        assert!(join(b"abc", &[0; 6], 0, 2).is_err() && join(b"abc", &[0; 6], 256, 2).is_err());
+    }
+
+    #[test]
+    fn keys() {
+        let k = key(0, &[7; 16], Some(&[1, 2, 3, 4, 5, 6]), None);
+        assert_eq!((k[0], k[4], k[8], k[23], k[24], k[112], k[116], k[132]), (0, 16, 7, 7, 0, 4, 0, 0));
+        assert_eq!(k[156..162], [1, 2, 3, 4, 5, 6]);
+        let k = key(2, &[7; 16], None, Some(&[1, 2, 3, 4, 5, 6]));
+        assert_eq!((k[0], k[116], k[132]), (2, 2, 1));
+        assert_eq!(k[140..146], [3, 4, 5, 6, 1, 2]);
+        assert_eq!(k[156..162], [0; 6]);
+    }
+
+    #[test]
+    fn frames_out() {
+        let frame = [&[1u8; 6][..], &[2; 6], &[0x88, 0x8e], b"hello"].concat();
+        assert_eq!(outgoing(&frame, false).unwrap(), b"hello");
+        let with = outgoing(&frame, true).unwrap();
+        assert_eq!(with[12..], [0, 13, 0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e, b'h', b'e', b'l', b'l', b'o']);
+        assert!((0..14).all(|n| outgoing(&frame[..n], true).is_none() && send_frame(1, &frame[..n], true, 0, 0, 1).is_none()));
+        let m = send_frame(9, &frame, true, 0xf9a0_0000, 27, 5).unwrap();
+        assert_eq!((m[0], m[1], m[2], m[8], m[10]), (5 << 24 | 0xf, 9, 0x0101_0101, 0xf9a0_0000, 27 << 16));
+        assert_eq!(m[5], 0x0111_8e88);
+        let c = create_flow(&[1; 6], &[2; 6], 0xf998_0000, 3);
+        assert_eq!((c[0], c[3], c[5], c[7], c[8]), (3 << 24 | 3, 0x0202_0101, 2 << 16, 48 << 16 | 512, 0xf998_0000));
+        assert_eq!(message(&[0x12, 4, 0, 60 << 16, 2, 0, 0, 0, 0, 0]), Message::Received { id: 4, offset: 2, len: 60 });
+        assert_eq!(message(&[0x10, 4, 2 << 16, 1 << 16, 0, 0]), Message::Sent { id: 4, status: 1 });
+        assert_eq!(message(&[0x04, 0, 2 << 16 | 0xffff, 0, 0, 0]), Message::FlowReady { ring: 2, status: -1 });
     }
 
     #[test]
