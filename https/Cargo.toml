@@ -30,5 +30,5 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 [lints.rust]
-# Kani harnesses in src/url.rs; see verify/.
+# Kani harnesses in src/url.rs, run from verify/.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

@@ -108,7 +108,7 @@ fn package_param() -> Vec<Param> {
         ty: Type::String,
         required: true,
         schema: String::new(),
-        description: String::from("an app's package name, as in permissions#list"),
+        description: String::from("a package from permissions#list: an app's name, or a server as https://host; \"https\" is the whole network"),
     }]
 }
 
@@ -136,7 +136,7 @@ fn register_permissions(target: &mut Registry) {
     };
     target.register(function(
         "list",
-        "What the user allows each app to do. Apps run only once the user allows them; \
+        "What the user allows each app, sensor and server (https://host) to do. They are used only once the user allows them; \
          gen asks them on its own screen the first time. \
          Result: {\"apps\": [{\"package\": string, \"state\": \"allowed\"|\"denied\"|\"ask\"}]}.",
         vec![],
@@ -144,10 +144,14 @@ fn register_permissions(target: &mut Registry) {
             let r = registry();
             let mut packages: Vec<String> = Vec::new();
             for f in r.iter() {
-                let (package, kind) = Registry::subject(f);
+                let (package, kind) = Registry::subject(f, "{}");
                 if permission::asks_first(kind) && !packages.contains(&package) {
                     packages.push(package);
                 }
+            }
+            // Servers the user answered for (kernel/src/https.rs).
+            for entry in [Entry::Allowed, Entry::Once, Entry::Denied] {
+                packages.extend(r.permissions.with(entry).into_iter().filter(|p| crate::https::is_origin(p)));
             }
             let apps: Vec<Value> = packages
                 .iter()

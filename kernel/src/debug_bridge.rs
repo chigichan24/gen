@@ -142,6 +142,8 @@ struct Bridge {
     model: Rc<RefCell<Pipe>>,
     /// The camera's frame source (`localabstract:gen-camera`, docs/camera.md).
     camera: Rc<RefCell<Pipe>>,
+    /// Ethernet frames through the host (`localabstract:gen-net`, nic.rs).
+    net: Rc<RefCell<Pipe>>,
 }
 
 /// A line stream's two directions, shared by the stream (the host's side)
@@ -204,6 +206,23 @@ pub fn camera_link() -> Option<PipeLink> {
     Some(PipeLink(bridge()?.camera.clone()))
 }
 
+/// The stream of Ethernet frames over the bridge, if there is a bridge.
+pub fn net_link() -> Option<PipeLink> {
+    Some(PipeLink(bridge()?.net.clone()))
+}
+
+impl PipeLink {
+    /// Send raw bytes, on the next `service`.
+    pub fn write(&mut self, bytes: &[u8]) {
+        self.0.borrow_mut().outbound.extend_from_slice(bytes);
+    }
+
+    /// Append every byte that has arrived to `out`.
+    pub fn read(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.0.borrow_mut().inbound);
+    }
+}
+
 impl crate::model::LineLink for PipeLink {
     fn send_line(&mut self, line: &str) {
         let mut p = self.0.borrow_mut();
@@ -263,6 +282,7 @@ pub fn init() {
         events: VecDeque::new(),
         model: Rc::new(RefCell::new(Pipe::default())),
         camera: Rc::new(RefCell::new(Pipe::default())),
+        net: Rc::new(RefCell::new(Pipe::default())),
     };
     // A hang inside the monitor can't be reported over the bridge; let EL2
     // show on screen how far an SMC got (hyp.rs, host_smc).
@@ -296,7 +316,7 @@ pub fn service() {
     loop {
         incoming.clear();
         b.link.read(&mut incoming);
-        let mut commands = Commands { events: &mut b.events, model: &b.model, camera: &b.camera };
+        let mut commands = Commands { events: &mut b.events, model: &b.model, camera: &b.camera, net: &b.net };
         if incoming.is_empty() {
             b.session.pump(&mut out);
         } else {
@@ -311,7 +331,7 @@ pub fn service() {
             restart();
         }
         // Queued model and camera lines go out on the next pump.
-        let model_waiting = [&b.model, &b.camera].iter().any(|pipe| {
+        let model_waiting = [&b.model, &b.camera, &b.net].iter().any(|pipe| {
             let p = pipe.borrow();
             p.open && !p.outbound.is_empty()
         });
@@ -331,6 +351,7 @@ struct Commands<'a> {
     events: &'a mut VecDeque<Event>,
     model: &'a Rc<RefCell<Pipe>>,
     camera: &'a Rc<RefCell<Pipe>>,
+    net: &'a Rc<RefCell<Pipe>>,
 }
 
 fn text(s: impl Into<String>) -> Option<Box<dyn Stream>> {
@@ -380,6 +401,7 @@ impl Services for Commands<'_> {
         let pipe = match service {
             "localabstract:gen-model" => Some(self.model),
             "localabstract:gen-camera" => Some(self.camera),
+            "localabstract:gen-net" => Some(self.net),
             _ => None,
         };
         if let Some(pipe) = pipe {

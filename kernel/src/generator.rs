@@ -265,9 +265,10 @@ impl Generator {
         let id = call["id"].as_str()?;
         if id == ASK {
             let package = call.pointer("/args/package").and_then(Value::as_str)?;
-            return app_package_exists(package).then(|| String::from(package));
+            return (app_package_exists(package) || crate::https::is_origin(package)).then(|| String::from(package));
         }
-        registry().to_ask(id).into_iter().next()
+        let args = call.get("args").map_or(String::from("{}"), Value::to_string);
+        registry().to_ask(id, &args).into_iter().next()
     }
 
     /// The user answered a permission prompt: record it, then run the
@@ -325,11 +326,12 @@ impl Generator {
     fn needs(&self, call: &Value, package: &str) -> bool {
         let Some(id) = call["id"].as_str() else { return false };
         let Some(f) = registry().get(id) else { return false };
-        let mut reached = alloc::vec![f];
+        let args = call.get("args").map_or(String::from("{}"), Value::to_string);
+        let mut reached = alloc::vec![(f, args.as_str())];
         if let Implementation::Cell { grants, .. } = &f.implementation {
-            reached.extend(grants.iter().filter_map(|g| registry().get(g)));
+            reached.extend(grants.iter().filter_map(|g| registry().get(g)).map(|f| (f, "{}")));
         }
-        reached.iter().any(|f| function::Registry::subject(f).0 == package)
+        reached.iter().any(|(f, args)| function::Registry::subject(f, args).0 == package)
     }
 
     /// Did the user write their last request in Japanese?
@@ -906,7 +908,7 @@ impl Generator {
         {
             return Ok(false);
         }
-        if !registry().to_ask(signals::LIST).is_empty() {
+        if !registry().to_ask(signals::LIST, "{}").is_empty() {
             if self.anticipation_asked {
                 signals::consider_all();
                 return Ok(false);
@@ -1162,6 +1164,8 @@ fn permission_surface(package: &str, call: &Value, ja: bool) -> String {
         json!({"id": "root", "component": "Column", "children": ["title", "app", "what", "note", "allow", "once", "deny"]}),
         json!({"id": "title", "component": "Text", "text": if package == signals::PACKAGE {
             t("# 通知を読んでよいですか?", "# Let gen read notifications?")
+        } else if crate::https::is_origin(package) {
+            t("# このサーバーへの接続を許可しますか?", "# Connect to this server?")
         } else if permission::SENSORS.contains(&package) {
             t("# カメラの利用を許可しますか?", "# Allow the camera?")
         } else {

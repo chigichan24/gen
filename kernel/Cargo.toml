@@ -15,12 +15,9 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 
-# Text is rasterized from font outlines on every new glyph; keep that fast
-# in debug builds too, which tools/qemu.py runs.
-[profile.dev.package.ttf-parser]
-opt-level = 3
-
-[profile.dev.package.ab_glyph_rasterizer]
+# Fonts are rasterized and TLS runs in debug builds too, which
+# tools/qemu.py runs: keep everything but gen's own code fast.
+[profile.dev.package."*"]
 opt-level = 3
 
 [dependencies]
@@ -34,8 +31,17 @@ linked_list_allocator = { version = "0.10", default-features = false }
 # (kernel/src/registry.rs, docs/registry.md).
 sha2 = { version = "0.10", default-features = false }
 ed25519-compact = { version = "2", default-features = false }
+# The network (docs/network.md): TCP/IP and DHCP, and the HTTPS client that
+# is the only thing gen uses them for.
+gen-https = { path = "../https" }
+smoltcp = { version = "0.13.1", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4"] }
+getrandom = { version = "0.2", default-features = false, features = ["custom"] }
 
 [features]
+# Trust the certificate authority in GEN_TEST_CA (a DER file) instead of
+# Mozilla's, and take name servers from the boot arguments
+# (tools/network_check.py). Never in a build for use.
+test-network = []
 # Boot into the conformance harness instead of the shell (tools/conformance.py).
 conformance = []
 # Build for the Google Pixel 4 instead of QEMU virt (docs/hardware.md).

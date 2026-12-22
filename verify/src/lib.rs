@@ -15,6 +15,10 @@ pub mod permission;
 #[path = "../../kernel/src/photo.rs"]
 pub mod photo;
 
+/// The HTTPS client's URLs: no other scheme parses.
+#[path = "../../https/src/url.rs"]
+pub mod url;
+
 #[path = "../../kernel/src/camera_tables.rs"]
 pub mod camera_tables;
 

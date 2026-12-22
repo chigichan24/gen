@@ -88,6 +88,19 @@ pub mod provider {
     }
 }
 
+/// The page has no network of its own to offer, so there are no HTTPS
+/// Functions here (kernel/src/https.rs).
+pub mod https {
+    use alloc::string::String;
+    pub const PACKAGE: &str = "https";
+    pub fn origin(_args: &str) -> Option<String> {
+        None
+    }
+    pub fn is_origin(_package: &str) -> bool {
+        false
+    }
+}
+
 pub mod rtc {
     use alloc::string::String;
     pub fn iso8601() -> String {

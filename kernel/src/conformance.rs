@@ -187,7 +187,7 @@ fn run_op(op: &Value, renderer: &mut Renderer) -> Value {
             json!({ "ended": true })
         }
         // What the Generator would ask the user before calling `id`.
-        "permissions.to_ask" => json!({ "ask": registry().to_ask(op["id"].as_str().unwrap_or("")) }),
+        "permissions.to_ask" => json!({ "ask": registry().to_ask(op["id"].as_str().unwrap_or(""), &op["args"].to_string()) }),
         // A model reply, applied the way the Generator applies it: the
         // surfaces afterwards and the Function calls it asked for.
         "generator.reply" => {

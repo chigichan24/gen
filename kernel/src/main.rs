@@ -29,6 +29,7 @@ mod console;
 mod contract;
 mod debug_bridge;
 mod device_functions;
+mod entropy;
 mod exceptions;
 mod fdt;
 mod fdt_read;
@@ -48,6 +49,7 @@ mod goodix;
 #[cfg_attr(not(feature = "board-pixel8"), allow(dead_code))]
 mod goodix_proto;
 mod heap;
+mod https;
 mod hyp;
 mod input;
 mod irq;
@@ -59,6 +61,8 @@ mod permission;
 mod photo;
 mod png;
 mod model;
+mod net;
+mod nic;
 mod provider;
 mod registry;
 mod rtc;
@@ -300,6 +304,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
             board::Timer::Virtual { .. } => "virtual",
         }
     );
+    exceptions::fp_self_test();
     let mut functions = alloc::vec::Vec::new();
     functions.push(alloc::string::String::from("clock#now"));
     println!(
@@ -349,6 +354,8 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     provider::attach(function::registry());
     camera::init(function::registry());
     signals::register(function::registry());
+    #[cfg(feature = "conformance")]
+    https::register(function::registry());
     debug_bridge::mark("providers attached (the guest's hello, if any)");
     for f in function::registry().iter() {
         println!(
@@ -371,6 +378,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     debug_bridge::init();
     // On the phone the frame source comes over the bridge.
     camera::attach_bridge(function::registry());
+    https::register(function::registry());
     #[cfg(feature = "board-pixel8")]
     for camera in [
         camera::Builtin {

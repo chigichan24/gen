@@ -191,8 +191,9 @@ impl Queue {
         }
     }
 
-    /// Send a request and wait for the device to finish it.
-    pub fn request(&mut self, device: &Device, bufs: &mut [Buf]) {
+    /// Send a request and wait for the device to finish it. Returns how
+    /// many bytes the device wrote into the `In` buffers.
+    pub fn request(&mut self, device: &Device, bufs: &mut [Buf]) -> u32 {
         self.push_chain(0, bufs);
         device.notify(self.index);
         // SAFETY: used ring layout per the virtio spec.
@@ -201,8 +202,12 @@ impl Queue {
                 core::hint::spin_loop();
             }
         }
-        self.last_used = self.last_used.wrapping_add(1);
         fence(Ordering::SeqCst);
+        let slot = (self.last_used % self.size) as usize;
+        self.last_used = self.last_used.wrapping_add(1);
+        // SAFETY: the used ring's element is (id, length), written before
+        // the index that was just read.
+        unsafe { read_volatile((self.used.add(2 + slot * 4) as *const u32).add(1)) }
     }
 
     /// Give the device `count` writable buffers of `len` bytes each from

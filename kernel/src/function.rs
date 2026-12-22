@@ -197,8 +197,17 @@ impl Registry {
 
     /// The package a Function belongs to for permissions, and who
     /// implements it. An app's package is its Android package name.
-    pub fn subject(function: &Function) -> (String, Kind) {
+    ///
+    /// For an HTTPS call it is the server `args` name, so the user decides
+    /// per server; a call that names none reaches none.
+    pub fn subject(function: &Function, args: &str) -> (String, Kind) {
         match &function.implementation {
+            Implementation::Device(_) if package_of(&function.id) == crate::https::PACKAGE => {
+                match crate::https::origin(args) {
+                    Some(origin) => (origin, Kind::Network),
+                    None => (String::from(crate::https::PACKAGE), Kind::Core),
+                }
+            }
             Implementation::External { package } => (package.clone(), Kind::App),
             Implementation::Device(_) => {
                 let package = package_of(&function.id);
@@ -211,8 +220,13 @@ impl Registry {
     }
 
     /// May `function` run now, as far as the user is concerned?
-    pub fn verdict(&self, function: &Function) -> (String, Verdict) {
-        let (package, kind) = Self::subject(function);
+    pub fn verdict(&self, function: &Function, args: &str) -> (String, Verdict) {
+        let (package, kind) = Self::subject(function, args);
+        // Revoking `https` itself is the switch for the whole network.
+        let network = String::from(crate::https::PACKAGE);
+        if kind == Kind::Network && self.permissions.verdict(&network, Kind::Core, false) == Verdict::Denied {
+            return (network, Verdict::Denied);
+        }
         let verdict = self.permissions.verdict(&package, kind, package == permission::PERMISSIONS);
         (package, verdict)
     }
@@ -220,16 +234,18 @@ impl Registry {
     /// The packages whose permission a call to `id` would need and nobody
     /// has asked the user about yet: the Function's own, and, for a Cell,
     /// those of the Functions it was granted (Cells do not nest, so one
-    /// level is all a Cell can reach).
-    pub fn to_ask(&self, id: &str) -> Vec<String> {
+    /// level is all a Cell can reach). Which servers a Cell will connect to
+    /// shows only when it calls, so those are not among them: it reaches
+    /// only servers the user already allowed.
+    pub fn to_ask(&self, id: &str, args: &str) -> Vec<String> {
         let mut ask = Vec::new();
         let Some(function) = self.get(id) else { return ask };
-        let mut reached: Vec<&Function> = alloc::vec![function];
+        let mut reached: Vec<(&Function, &str)> = alloc::vec![(function, args)];
         if let Implementation::Cell { grants, .. } = &function.implementation {
-            reached.extend(grants.iter().filter_map(|g| self.get(g)));
+            reached.extend(grants.iter().filter_map(|g| self.get(g)).map(|f| (f, "{}")));
         }
-        for f in reached {
-            if let (package, Verdict::Ask) = self.verdict(f) {
+        for (f, args) in reached {
+            if let (package, Verdict::Ask) = self.verdict(f, args) {
                 if !ask.contains(&package) {
                     ask.push(package);
                 }
@@ -250,7 +266,7 @@ impl Registry {
         }
         // The user's permission comes before anything of the package runs,
         // whoever calls: the Generator, a Cell, or an outside caller.
-        match self.verdict(function) {
+        match self.verdict(function, args) {
             (_, Verdict::Run) => {}
             (package, _) => return Err(Error::Denied { package }),
         }

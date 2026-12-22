@@ -14,6 +14,8 @@
 //!   only after the user allowed it, always or only this time.
 //! - So does a sensor's (the camera): a device Function, but one that sees
 //!   the world around the user (GrapheneOS asks for sensors too).
+//! - So does every server gen connects to, each by itself
+//!   (kernel/src/https.rs): what a request says leaves the device.
 //! - Only an answer the user tapped on the system surface can allow
 //!   anything. The model draws every other surface and can only revoke.
 //!
@@ -54,6 +56,9 @@ pub enum Kind {
     App,
     /// A device Function that reads a sensor (`SENSORS`).
     Sensor,
+    /// A connection to one server. Its package is the server's origin,
+    /// `https://host`, so the user answers for each server by itself.
+    Network,
 }
 
 /// gen's own packages that read a sensor, or what reaches the user, such
@@ -67,7 +72,7 @@ pub fn device_kind(package: &str) -> Kind {
 
 /// Does this kind wait for the user's yes before its first call?
 pub fn asks_first(kind: Kind) -> bool {
-    matches!(kind, Kind::App | Kind::Sensor)
+    matches!(kind, Kind::App | Kind::Sensor | Kind::Network)
 }
 
 /// What may happen to a call right now.
@@ -141,7 +146,7 @@ impl Entry {
             (Entry::Denied, _) => Verdict::Denied,
             (Entry::Allowed | Entry::Once, _) => Verdict::Run,
             (Entry::Unset, Kind::Core | Kind::Generated) => Verdict::Run,
-            (Entry::Unset, Kind::App | Kind::Sensor) => Verdict::Ask,
+            (Entry::Unset, Kind::App | Kind::Sensor | Kind::Network) => Verdict::Ask,
         }
     }
 
@@ -245,10 +250,11 @@ mod proofs {
     const ACTIONS: [&str; 5] = [ALLOW, ALLOW_ONCE, DENY, "gen_permission_allow ", "home"];
 
     fn any_kind() -> Kind {
-        match kani::any::<u8>() % 4 {
+        match kani::any::<u8>() % 5 {
             0 => Kind::Core,
             1 => Kind::Generated,
             2 => Kind::Sensor,
+            3 => Kind::Network,
             _ => Kind::App,
         }
     }
@@ -302,7 +308,7 @@ mod proofs {
         kani::cover!(answers == 3);
     }
 
-    /// An app's or a sensor's Function never runs unless the user allowed
+    /// An app's or a sensor's Function never runs, and no server is reached, unless the user allowed
     /// its package on the system surface, whatever else happened before:
     /// other packages' prompts, revocations, requests ending. Starts from a
     /// new device.
@@ -317,9 +323,11 @@ mod proofs {
             user_allowed |= allowed;
         }
         let permissions: bool = kani::any();
-        let kind = if kani::any() { Kind::App } else { Kind::Sensor };
+        let kind = any_kind();
+        kani::assume(asks_first(kind));
         let verdict = entry.verdict(kind, permissions);
         kani::cover!(verdict == Verdict::Run && kind == Kind::Sensor);
+        kani::cover!(verdict == Verdict::Run && kind == Kind::Network);
         kani::cover!(verdict == Verdict::Ask);
         kani::cover!(verdict == Verdict::Denied);
         if verdict == Verdict::Run {
