@@ -195,6 +195,22 @@ Facts confirmed on the phone, for whoever touches the Pixel 8 board
   the date from the network ([network.md](network.md#the-date)).
 - **Randomness.** The secure monitor's TRNG (SMCCC TRNG_RND64) answers; the
   Pixel 8 is where gen uses it.
+- **PCIe to the Wi-Fi chip.** The chip hangs on the second root complex
+  (HSI2: ELBI 0x1312_0000, DBI 0x1340_0000, PHY 0x1316_0000), one lane. The
+  bootloader leaves the PHY isolated (PMU 0x1546_3EC8 = 0xc0), the link
+  down, WL_REG_ON (gph3-4) and PERST# (gph3-0) low, HSI2 powered with its
+  clock gates automatic, and the block's SysMMU and S2MPU off.
+  `adb shell pcie up` (`kernel/src/zuma_pcie.rs`) takes the PHY out of
+  isolation through the monitor's atomic set-bit alias (0x1546_FEC8, value
+  = bit number; the register then reads 0x01 for a moment and 0xc1 or 0x01
+  later, bits 6 and 7 being the hardware's), powers the chip and waits
+  200 ms, starts the PHY from its external PLL, lets PERST# go and trains
+  the link: Gen3 x1, at the first try on two boots. `pcie config` reads
+  configuration space: 14e4:4444 revision 3, subsystem 14e4:4398, a BCM4398.
+  Its BARs are not set or read, and bus mastering is off on both ends, so
+  the chip cannot reach memory: with the SysMMU and S2MPU off nothing else
+  would stop it. The configuration window (0x60FF_E000) lies in a GiB gen
+  does not map, so `mmu::with_device_view` maps it for the read.
 - **Reboot to Fastboot.** The reboot reason (PMU SYSIP_DAT0 = 0xfc) is
   written through the secure monitor, then PSCI SYSTEM_RESET2 warm-resets.
   A cold reset clears the reason, and the monitor refuses the PMU's own
