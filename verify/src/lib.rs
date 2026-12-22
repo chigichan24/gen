@@ -142,7 +142,7 @@ mod develop_tests {
     fn grey_world_makes_a_flat_frame_grey() {
         let (w, h, stride) = (16, 8, 32);
         let data = pack(&flat(w, h, 64 + 400, 64 + 200, 64 + 100), w, stride);
-        let rgb = develop(&data, Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg }, 8, 4).unwrap();
+        let rgb = develop(&data, Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg }, Look::PLAIN, 8, 4).unwrap();
         assert_eq!(rgb.len(), 8 * 4 * 3);
         for p in rgb.chunks(3) {
             assert!(p[0].abs_diff(p[1]) <= 2 && p[2].abs_diff(p[1]) <= 2, "{p:?}");
@@ -156,11 +156,11 @@ mod develop_tests {
         let mut px = flat(w, h, 64, 64, 64);
         px[2] = 64 + 900; // one green site in the second cell
         let raw = Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg };
-        let rgb = develop(&pack(&px, w, stride), raw, 4, 2).unwrap();
+        let rgb = develop(&pack(&px, w, stride), raw, Look::PLAIN, 4, 2).unwrap();
         assert_eq!(&rgb[0..3], &[0, 0, 0]);
         assert!(rgb[4] > 0);
-        assert!(develop(&pack(&px, w, stride), raw, 5, 2).is_err());
-        assert!(develop(&pack(&px, w, stride), raw, 0, 2).is_err());
+        assert!(develop(&pack(&px, w, stride), raw, Look::PLAIN, 5, 2).is_err());
+        assert!(develop(&pack(&px, w, stride), raw, Look::PLAIN, 0, 2).is_err());
     }
 
     /// A frame whose green steps from `low` to `high` across a ramp
@@ -186,10 +186,78 @@ mod develop_tests {
         // in GRBG.
         let px: Vec<u16> = (0..h).flat_map(|y| (0..w).map(move |x| if x % 2 == 0 && y % 2 == 0 { 900 } else { 64 })).collect();
         let data = pack(&px, w, stride);
-        let rggb = develop(&data, Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Rggb }, 4, 2).unwrap();
+        let rggb = develop(&data, Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Rggb }, Look::PLAIN, 4, 2).unwrap();
         assert!(rggb[0] > 0 && rggb[1] == 0 && rggb[2] == 0, "{:?}", &rggb[..3]);
-        let grbg = develop(&data, Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg }, 4, 2).unwrap();
+        let grbg = develop(&data, Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg }, Look::PLAIN, 4, 2).unwrap();
         assert!(grbg[1] > 0 && grbg[0] == 0 && grbg[2] == 0, "{:?}", &grbg[..3]);
+    }
+
+    #[test]
+    fn clipped_highlights_do_not_tint_the_rest() {
+        let (w, h, stride) = (32, 8, 40);
+        // Left half: a grey under a warm light; right half: a lamp whose
+        // red and green clipped and whose blue did not.
+        let px: Vec<u16> = (0..h).flat_map(|y| (0..w).map(move |x| {
+            let (g, r, b) = if x < w / 2 { (64 + 400, 64 + 300, 64 + 200) } else { (1023, 1023, 64 + 600) };
+            match (x % 2, y % 2) { (1, 0) => r, (0, 1) => b, _ => g }
+        })).collect();
+        let raw = Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg };
+        let rgb = develop(&pack(&px, w, stride), raw, Look::PLAIN, 16, 4).unwrap();
+        let p = &rgb[0..3];
+        assert!(p[0].abs_diff(p[1]) <= 3 && p[2].abs_diff(p[1]) <= 3, "{p:?}");
+    }
+
+    #[test]
+    fn a_frame_too_dark_to_judge_keeps_its_colours() {
+        let (w, h, stride) = (16, 8, 32);
+        let raw = Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg };
+        // A few counts above black: noise, not a colour cast to undo (white
+        // balancing it turned a dark frame green).
+        let rgb = develop(&pack(&flat(w, h, 64 + 6, 64 + 2, 64 + 4), w, stride), raw, Look::PHONE, 8, 4).unwrap();
+        for p in rgb.chunks(3) {
+            assert!(p[0] < p[1] && p[2] < p[1], "{p:?}");
+        }
+    }
+
+    #[test]
+    fn shading_lifts_the_corners_back() {
+        let (w, h, stride) = (64, 48, 80);
+        let look = Look::PHONE;
+        let cells = |c: usize, n: usize| (c as f32 + 0.5 - n as f32 / 4.0) / (n as f32 / 4.0);
+        // A grey wall seen through a lens that darkens toward the corners
+        // exactly as `look` undoes.
+        let px: Vec<u16> = (0..h).flat_map(|y| (0..w).map(move |x| {
+            let (u, v) = (cells(x / 2, w), cells(y / 2, h));
+            let rr = (u * u + v * v) / 2.0;
+            64 + (600.0 / (1.0 + look.shading[0] * rr + look.shading[1] * rr * rr)) as u16
+        })).collect();
+        let raw = Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg };
+        let rgb = develop(&pack(&px, w, stride), raw, look, 32, 24).unwrap();
+        let at = |x: usize, y: usize| rgb[3 * (y * 32 + x) + 1];
+        let (centre, corner) = (at(16, 12), at(0, 0));
+        assert!(centre.abs_diff(corner) <= 8, "centre {centre} corner {corner}");
+        let plain = develop(&pack(&px, w, stride), raw, Look::PLAIN, 32, 24).unwrap();
+        assert!(plain[1] + 40 < plain[3 * (12 * 32 + 16) + 1], "without shading the corner stays dark");
+    }
+
+    #[test]
+    fn the_colour_matrix_keeps_grey_grey_and_saturates_colour() {
+        let (w, h, stride) = (16, 8, 32);
+        let raw = Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg };
+        let grey = develop(&pack(&flat(w, h, 64 + 400, 64 + 400, 64 + 400), w, stride), raw, Look::PHONE, 8, 4).unwrap();
+        let p = &grey[3 * (2 * 8 + 4)..][..3];
+        assert!(p[0].abs_diff(p[1]) <= 3 && p[2].abs_diff(p[1]) <= 3, "{p:?}");
+        // Half grey, half a dull red: the red gets redder against green.
+        let px: Vec<u16> = (0..h).flat_map(|y| (0..w).map(move |x| {
+            let (g, r, b) = if x < w / 2 { (464, 464, 464) } else { (64 + 250, 64 + 400, 64 + 250) };
+            match (x % 2, y % 2) { (1, 0) => r, (0, 1) => b, _ => g }
+        })).collect();
+        let ratio = |look| {
+            let rgb = develop(&pack(&px, w, stride), raw, look, 8, 4).unwrap();
+            let p = &rgb[3 * (2 * 8 + 6)..][..3];
+            p[0] as f32 / p[1].max(1) as f32
+        };
+        assert!(ratio(Look::PHONE) > ratio(Look::PLAIN) * 1.1);
     }
 
     #[test]
