@@ -383,6 +383,24 @@ fn link_up() -> Result<String, String> {
     Ok(link_text())
 }
 
+/// Before a restart: the link down and the chip off, as they were when gen
+/// started, so that nothing on the bus is under way in the reset.
+pub fn off() {
+    if matches!(stage(), Stage::Untouched | Stage::Isolation) {
+        return;
+    }
+    step("link and chip off");
+    PERST.set_level(false);
+    if stage() == Stage::Link {
+        w32(XFER_PENDING, 1);
+        w32(LTSSM_ENABLE, 0);
+        w32(XFER_PENDING, 0);
+    }
+    WL_REG_ON.set_level(false);
+    delay_us(10_000);
+    set_stage(Stage::Failed); // no second start in this boot
+}
+
 fn is_up() -> bool {
     (L0..=L1_IDLE).contains(&(r32(LINK_STATE) & 0x3F))
 }

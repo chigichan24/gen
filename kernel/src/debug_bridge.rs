@@ -1103,6 +1103,8 @@ fn restart() {
     let bootloader = RESTART_TO_BOOTLOADER.load(Ordering::Relaxed);
     crate::println!("debug bridge: restarting{}", if bootloader { " into the bootloader" } else { "" });
     #[cfg(feature = "board-pixel8")]
+    crate::zuma_pcie::off();
+    #[cfg(feature = "board-pixel8")]
     if bootloader {
         // The bootloader reads the reason from SYSIP_DAT0 (0xfc, as on
         // gs101), which only a warm reset keeps. PMU writes from EL2 only
@@ -1111,10 +1113,20 @@ fn restart() {
         // reset works (tested on the phone: Fastboot in about 16 s).
         const PMU_SYSIP_DAT0: usize = 0x1546_0810;
         const MODE_BOOTLOADER: u32 = 0xfc;
-        let status = pmu_smc(PMU_SYSIP_DAT0, 1, MODE_BOOTLOADER as u64, 0);
-        // SAFETY: the PMU's always-on block, in a device GiB of the map.
-        let back = unsafe { (PMU_SYSIP_DAT0 as *const u32).read_volatile() };
-        crate::println!("debug bridge: SYSIP_DAT0 = {back:#x} (monitor said {status:#x}); warm reset");
+        // Without the reason the bootloader goes on to Android, which ends
+        // in its recovery on a phone whose `userdata` is a guest's: so
+        // write it until it reads back, and keep the log for the next boot.
+        for _ in 0..10 {
+            let status = pmu_smc(PMU_SYSIP_DAT0, 1, MODE_BOOTLOADER as u64, 0);
+            // SAFETY: the PMU's always-on block, in a device GiB of the map.
+            let back = unsafe { (PMU_SYSIP_DAT0 as *const u32).read_volatile() };
+            crate::println!("debug bridge: SYSIP_DAT0 = {back:#x} (monitor said {status:#x}); warm reset");
+            if back == MODE_BOOTLOADER {
+                break;
+            }
+            crate::zuma::delay_us(1_000);
+        }
+        crate::lastlog::save();
         // PSCI SYSTEM_RESET2, reset type 0: warm reset.
         let r = monitor([0xc400_0012, 0, 0, 0, 0]);
         crate::println!("debug bridge: warm reset refused ({:#x}); trying a cold one", r[0]);
