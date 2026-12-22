@@ -1021,11 +1021,15 @@ mod anticipate_tests {
     }
 }
 
+#[path = "../../https/src/date.rs"]
+pub mod date;
+
 #[path = "../../kernel/src/s2mpg14_rtc.rs"]
 pub mod s2mpg14_rtc;
 
 #[cfg(test)]
 mod s2mpg14_rtc_tests {
+    use super::date::believable;
     use super::s2mpg14_rtc::*;
 
     #[test]
@@ -1058,10 +1062,10 @@ mod s2mpg14_rtc_tests {
     #[test]
     fn only_dates_after_the_build() {
         let built = 1_797_900_000;
-        assert!(plausible(built, built));
-        assert!(plausible(built + 86_400, built));
-        assert!(!plausible(built - 1, built));
-        assert!(!plausible(946_684_800, built));
-        assert!(!plausible(built + 20 * 365 * 86_400, built));
+        assert!(believable(built, built));
+        assert!(believable(built + 86_400, built));
+        assert!(!believable(built - 1, built));
+        assert!(!believable(946_684_800, built));
+        assert!(!believable(built + 20 * 365 * 86_400, built));
     }
 }

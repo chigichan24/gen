@@ -25,7 +25,6 @@ use super::{DisplayKick, Framebuffer, GicRegions, Timer, Watchdog};
 pub const NAME: &str = "Google Pixel 8";
 
 pub const UART_PL011: Option<usize> = None;
-pub const RTC_PL031: Option<usize> = None;
 
 pub const GIC: GicRegions = GicRegions {
     distributor: 0x1040_0000,

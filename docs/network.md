@@ -36,8 +36,27 @@ request runs: in between it sends nothing and answers nothing, and its
 hardware address is random at every boot.
 
 Keys need randomness, and gen takes it only from hardware: the CPU's
-generator, virtio-rng, or the phone's firmware. Certificates need the date.
-Without either, requests fail; they do not run with less.
+generator, virtio-rng, or the phone's firmware. Without it, requests fail;
+they do not run with less.
+
+## The date
+
+Certificates need the date, and a phone's clock chip can be wrong (the
+Pixel 8 tried was 21 hours slow). gen works it out in three steps, with
+nothing but HTTPS ([kernel/src/rtc.rs](../kernel/src/rtc.rs)):
+
+1. It starts from the clock chip.
+2. If the chip says a time before gen was built, or there is no chip, gen
+   starts from its build time, which has certainly passed.
+3. The first name server that answers corrects it. Its certificate was
+   verified, and its answer carries the date. Only then is the certificate
+   of the server the user asked for checked.
+
+What this leaves open: the name server's own certificate is checked with
+the uncorrected date. Whoever holds the key of a certificate for that name
+server that expired after that date, and sits on the network, could keep
+gen's date in the past. A gen built long ago on a device without a clock
+fails instead: today's certificates are "not valid yet" to it.
 
 ## The user decides per server
 
@@ -90,6 +109,10 @@ the recording: all gen sent is DHCP, ARP or TLS records. The test kernel
 differs only in trusting a test authority instead of Mozilla's (and in
 asking a name server on this machine). `--through-host` runs the same checks
 with `tools/net_host.py` as the router.
+
+It then boots with the clock ten days slow, ten days fast, and at 2001, and
+connects to a certificate issued yesterday (accepted) and one that expired
+yesterday (refused). Without the correction this check fails.
 
 `cargo test` in [https/](../https) runs the client alone against a server
 built on another implementation of the algorithms (ring).

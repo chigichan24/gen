@@ -134,7 +134,7 @@ fn random() -> Result<u64, Error> {
 
 /// The date for checking certificates.
 fn clock() -> Option<u64> {
-    Some(crate::rtc::now()).filter(|s| *s != 0)
+    Some(crate::rtc::now())
 }
 
 #[cfg(not(feature = "test-network"))]
@@ -263,7 +263,14 @@ impl Network {
             let url = Url::parse(r.url).map_err(|e| Error(String::from(e.message())))?;
             match self.exchange(r.address, &doh::request(&url, &question)) {
                 // An answer is final, also "no such host".
-                Ok(response) => return doh::addresses(&response, &question).map_err(|e| Error(format!("{host}: {e}"))),
+                Ok(response) => {
+                    // This device's clock may be wrong. Put it right
+                    // before the certificate the user cares about is checked.
+                    if let Some(date) = response.header("date").and_then(gen_https::date::parse) {
+                        crate::rtc::correct(date);
+                    }
+                    return doh::addresses(&response, &question).map_err(|e| Error(format!("{host}: {e}")));
+                }
                 Err(e) => {
                     crate::println!("gen: network: name server {}: {e}", url.host());
                     last = e;

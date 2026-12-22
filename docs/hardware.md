@@ -190,10 +190,9 @@ Facts confirmed on the phone, for whoever touches the Pixel 8 board
   (0x02 = 24-hour mode), UPDATE 0x01, then second to year, in binary, from
   0x06 (`kernel/src/s2mpg14_rtc.rs`). The registers hold the time of the
   last read until UPDATE bit 0 is written 0, then 1; that bit clears itself
-  and does not change the time. gen reads the clock and never sets it, and
-  does not believe a date before its own build. On the phone tried, the
-  clock ran at the right rate but 21 h 8 min slow, so a gen built that day
-  refused it and made no HTTPS requests.
+  and does not change the time. gen reads the clock and never sets it. On the
+  phone tried, it ran at the right rate but 21 h 8 min slow; gen corrects
+  the date from the network ([network.md](network.md#the-date)).
 - **Randomness.** The secure monitor's TRNG (SMCCC TRNG_RND64) answers; the
   Pixel 8 is where gen uses it.
 - **Reboot to Fastboot.** The reboot reason (PMU SYSIP_DAT0 = 0xfc) is

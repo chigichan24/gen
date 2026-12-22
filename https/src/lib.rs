@@ -18,6 +18,7 @@
 
 extern crate alloc;
 
+pub mod date;
 pub mod doh;
 pub mod http1;
 pub mod tls;

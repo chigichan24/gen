@@ -68,6 +68,7 @@ mod registry;
 mod rtc;
 #[cfg(feature = "board-pixel8")]
 mod s2mpg14_rtc;
+use gen_https::date;
 mod screen_log;
 mod shell;
 mod signals;

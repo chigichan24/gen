@@ -18,6 +18,8 @@ Needs QEMU and openssl.
 """
 
 import argparse
+import datetime
+import email.utils
 import json
 import os
 import socket
@@ -152,19 +154,22 @@ def resolver(names):
         known = ".".join(labels) in names
         head = question[:2] + (b"\x81\x80" if known else b"\x81\x83") + struct.pack(">HHHH", 1, known, 0, 0)
         record = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(HOST) if known else b""
-        return http(head + question[12:] + record, "application/dns-message"), True
+        date = f"Date: {email.utils.formatdate(usegmt=True)}\r\n"
+        return http(head + question[12:] + record, "application/dns-message", extra=date), True
     return answer
 
 
 # -------------------------------------------------------------- the kernel
 
 def build(ca_der):
-    env = dict(os.environ, GEN_TEST_CA=ca_der, GEN_TEST_RESOLVER=f"https://dns.example:{RESOLVER_PORT}/dns-query")
+    # Built at the start of 2026, as far as the kernel knows: its date must
+    # come from elsewhere.
+    env = dict(os.environ, SOURCE_DATE_EPOCH="1767225600", GEN_TEST_CA=ca_der, GEN_TEST_RESOLVER=f"https://dns.example:{RESOLVER_PORT}/dns-query")
     subprocess.run(["cargo", "build", "--features", "conformance,test-network", "--target-dir", TARGET],
                    cwd=os.path.join(ROOT, "kernel"), check=True, env=env)
 
 
-def boot(cases, capture, through_host=False):
+def boot(cases, capture, through_host=False, clock="utc"):
     """Boot once and run `cases` (name -> ops). Returns name -> observed,
     and the serial log."""
     tmp = tempfile.mkdtemp()
@@ -179,7 +184,7 @@ def boot(cases, capture, through_host=False):
         "-display", "none", "-monitor", "none", "-serial", "file:" + serial,
         "-global", "virtio-mmio.force-legacy=false",
         "-device", "virtio-serial-device", "-chardev", f"socket,id=link,path={path}", "-device", "virtconsole,chardev=link",
-        "-device", "virtio-rng-device", "-kernel", KERNEL,
+        "-device", "virtio-rng-device", "-kernel", KERNEL, "-rtc", f"base={clock}",
     ]
     netdev, router = "user,id=net", None
     if through_host:
@@ -293,6 +298,8 @@ def main():
 
     make = lambda name, host, by=ca, **how: certificate(tmp, by, name, host, **how)  # noqa: E731
     good = make("good", "good.example")
+    day = lambda n: (datetime.datetime.now(datetime.timezone.utc)  # noqa: E731
+                     + datetime.timedelta(days=n)).strftime("%Y%m%d%H%M%SZ")
     servers = {
         "good.example": Server(site, good),
         "rsa.example": Server(site, make("rsa", "rsa.example", algorithm="rsa:2048")),
@@ -302,6 +309,8 @@ def main():
         "stranger.example": Server(site, make("stranger", "stranger.example", by=stranger)),
         "old.example": Server(site, make("old", "old.example"), tls=ssl.TLSVersion.TLSv1_2),
         "plain.example": Server(site),
+        "issued-yesterday.example": Server(site, make("issued", "issued-yesterday.example", dates=(day(-1), day(90)))),
+        "expired-yesterday.example": Server(site, make("lapsed", "expired-yesterday.example", dates=(day(-90), day(-1)))),
     }
     Server(resolver({*servers, "nobody.example"}), make("dns", "dns.example"), port=RESOLVER_PORT)
     closed = socket.create_server(("127.0.0.1", 0))
@@ -368,7 +377,22 @@ def main():
             (f"step {i}: {w} (got {json.dumps(o, ensure_ascii=False)[:200]})"
              for i, (e, o) in enumerate(zip(expected, got)) if (w := conformance.match(e, o))), None)
         report(name, why)
-    for host in ("expired.example", "future.example", "stolen.example", "stranger.example", "old.example"):
+    # A device whose clock is wrong: the name server corrects it before the
+    # server's certificate is checked, so both of these come out right.
+    new, old = "issued-yesterday.example", "expired-yesterday.example"
+    clocks = {"slow by days": day(-10), "at 2001, before gen was built": "20010101000000Z", "fast by days": day(10)}
+    for what, clock in clocks.items():
+        clock = datetime.datetime.strptime(clock, "%Y%m%d%H%M%SZ").strftime("%Y-%m-%dT%H:%M:%S")
+        ops = {"new": [allow(new), get(new)], "old": [allow(old), get(old)]}
+        got, clock_log = boot(ops, os.path.join(tmp, "clock.pcap"), args.through_host, clock)
+        log += clock_log
+        for name, host, expected in (("new", new, {"result": {"status": 200}}), ("old", old, {"error": has("expired")})):
+            seen = got.get(name)
+            why = conformance.match(expected, seen[1]) if seen else "the kernel stopped"
+            report(f"a clock {what}: {host}", why and f"{why} (got {seen})")
+        report(f"a clock {what}: corrected", None if "gen: clock: " in clock_log and " corrected to " in clock_log
+               else "no correction in the log")
+    for host in ("expired-yesterday.example", "expired.example", "future.example", "stolen.example", "stranger.example", "old.example"):
         report(f"{host} never saw a request", "it did" if servers[host].seen else None)
     leaked = [d for d in servers["plain.example"].seen if d[:1] != b"\x16" or b"GET" in d]
     report("plain.example saw a TLS hello and no request", "it saw more" if leaked else None)

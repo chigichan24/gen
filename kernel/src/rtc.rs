@@ -1,47 +1,76 @@
-//! The date, for certificates and A2UI timestamps: a PL031 real-time clock
-//! at `board::RTC_PL031`, or the Pixel 8's PMIC. gen never sets a clock.
+//! The date, for certificates and A2UI timestamps.
+//!
+//! It starts from the board's clock chip, which may be wrong or missing.
+//! Two things put it right (docs/network.md): it is never before gen was
+//! built, and a name server whose certificate was verified corrects it
+//! (`correct`). gen never sets the chip.
 
 use alloc::format;
 use alloc::string::String;
 
-/// Seconds since the Unix epoch, or 0 (1970-01-01) if this device does not
-/// know the date.
-pub fn now() -> u64 {
-    match crate::board::RTC_PL031 {
-        // SAFETY: the board's PL031; the data register is at offset 0.
-        Some(base) => unsafe { (base as *const u32).read_volatile() as u64 },
-        #[cfg(feature = "board-pixel8")]
-        None => pmic(),
-        #[cfg(not(feature = "board-pixel8"))]
-        None => 0,
-    }
+use crate::date::believable;
+
+/// The date when the CPU's counter was 0.
+static mut START: Option<u64> = None;
+
+/// When gen was built (build.rs).
+fn built() -> u64 {
+    env!("GEN_BUILT").parse().expect("build.rs writes a number")
 }
 
-/// The PMIC's date. It is read once; from then on the CPU's counter tells
-/// how much time went by. A failed read is tried again at the next call.
-#[cfg(feature = "board-pixel8")]
-fn pmic() -> u64 {
-    use crate::zuma;
-    /// The date when the CPU's counter was 0.
-    static mut START: Option<u64> = None;
-    let uptime = zuma::counter() / zuma::frequency();
+/// Seconds since boot.
+fn uptime() -> u64 {
+    let (count, freq): (u64, u64);
+    // SAFETY: reads the generic timer's counter and frequency.
+    unsafe {
+        core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) count);
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
+    }
+    count / freq
+}
+
+/// What the board's clock chip says.
+fn chip() -> Option<u64> {
+    #[cfg(feature = "board-pixel8")]
+    return crate::zuma::rtc();
+    #[cfg(not(feature = "board-pixel8"))]
+    // SAFETY: the board's PL031; the data register is at offset 0.
+    crate::board::RTC_PL031.map(|base| unsafe { (base as *const u32).read_volatile() as u64 })
+}
+
+fn set(now: u64) {
     // SAFETY: one core runs kernel code, and never from an interrupt here.
+    unsafe { START = Some(now.saturating_sub(uptime())) };
+}
+
+/// Seconds since the Unix epoch, as well as gen knows. The chip is read
+/// once; from then on the CPU's counter tells how much time went by.
+pub fn now() -> u64 {
+    // SAFETY: as in `set`.
     if let Some(start) = unsafe { START } {
-        return start + uptime;
+        return start + uptime();
     }
-    let Some(now) = zuma::rtc() else {
-        crate::println!("gen: clock: the PMIC gives no date");
-        return 0;
+    let now = match chip() {
+        Some(t) if believable(t, built()) => t,
+        said => {
+            let said = said.map_or(String::from("nothing"), utc);
+            crate::println!("gen: clock: the chip says {said}, so gen starts from its own build, {}", utc(built()));
+            built()
+        }
     };
-    let built = env!("GEN_BUILT").parse().unwrap_or(u64::MAX);
-    if !crate::s2mpg14_rtc::plausible(now, built) {
-        crate::println!("gen: clock: the PMIC says {}, but gen was built {}: not used", utc(now), utc(built));
-        return 0;
-    }
-    crate::println!("gen: clock: {} from the PMIC", utc(now));
-    // SAFETY: as above.
-    unsafe { START = Some(now.saturating_sub(uptime)) };
+    set(now);
     now
+}
+
+/// Take the date from a server whose certificate was just verified.
+pub fn correct(date: u64) {
+    let now = now();
+    if !believable(date, built()) {
+        crate::println!("gen: clock: a server says {}: not believed", utc(date));
+    } else if date.abs_diff(now) > 5 {
+        crate::println!("gen: clock: {} corrected to {}", utc(now), utc(date));
+        set(date);
+    }
 }
 
 /// `now()` as an ISO 8601 UTC timestamp, e.g. `2026-12-13T14:42:00Z`.
