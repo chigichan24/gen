@@ -335,7 +335,7 @@ impl Generator {
     }
 
     /// Did the user write their last request in Japanese?
-    fn japanese(&self) -> bool {
+    pub fn japanese(&self) -> bool {
         self.history
             .iter()
             .rev()

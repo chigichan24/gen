@@ -1,0 +1,36 @@
+name: network
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  crates:
+    name: HTTPS and Wi-Fi crates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test gen-https
+        working-directory: https
+        run: cargo test
+      - name: Test gen-wifi
+        working-directory: wifi
+        run: cargo test
+
+  qemu:
+    name: Network and Wi-Fi screen on QEMU
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm openssl
+          pip install pyyaml
+      - name: Install the Rust toolchain
+        working-directory: kernel
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: HTTPS only, with certificates checked
+        run: python3 tools/network_check.py
+      - name: The Wi-Fi screen, and where the password goes
+        run: python3 tools/wifi_check.py

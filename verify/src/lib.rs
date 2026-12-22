@@ -1382,3 +1382,90 @@ mod wifi_proto_tests {
         assert_eq!(text(b"a02-1a-11-22-33-44"), "a02-1a-11-xx-xx-xx");
     }
 }
+
+
+#[path = "../../kernel/src/keyboard.rs"]
+pub mod keyboard;
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::keyboard::*;
+
+    const LAYERS: [Layer; 4] = [Layer::Letters, Layer::Capitals, Layer::Digits, Layer::Signs];
+
+    fn press(k: &mut Keyboard, action: Action) -> Outcome {
+        let key = k.keys().into_iter().find(|key| key.action == action).unwrap_or_else(|| panic!("no key {action:?}"));
+        k.tap(key.x + key.w / 2, key.y + key.h / 2)
+    }
+
+    /// Type `c`, changing layers as a person would.
+    fn type_char(k: &mut Keyboard, c: char) {
+        for _ in 0..4 {
+            if k.keys().iter().any(|key| key.action == Action::Type(c)) {
+                press(k, Action::Type(c));
+                return;
+            }
+            let next = match k.layer {
+                Layer::Letters if c.is_ascii_uppercase() => Layer::Capitals,
+                Layer::Letters | Layer::Capitals => Layer::Digits,
+                Layer::Digits if !c.is_ascii_alphabetic() => Layer::Signs,
+                _ => Layer::Letters,
+            };
+            press(k, Action::Go(next));
+        }
+        panic!("{c:?} cannot be typed");
+    }
+
+    #[test]
+    fn types_every_printable_character() {
+        for c in ' '..='~' {
+            let mut k = Keyboard::new(360, 720, 1);
+            type_char(&mut k, c);
+            assert_eq!(k.into_text().as_str(), c.to_string());
+        }
+        let mut k = Keyboard::new(360, 720, 8);
+        "Aa1 b~B\\9".chars().for_each(|c| type_char(&mut k, c));
+        assert_eq!(k.shown().as_str(), "*********");
+        press(&mut k, Action::Reveal);
+        assert_eq!(k.shown().as_str(), "Aa1 b~B\\9");
+        assert_eq!(press(&mut k, Action::Done), Outcome::Done);
+    }
+
+    /// On any screen, each point of the keyboard is exactly one key, and
+    /// no point above it is.
+    #[test]
+    fn keys_cover_the_keyboard_once() {
+        for (width, height) in [(360, 720), (360, 800), (411, 869), (320, 240), (1080, 2400)] {
+            let mut k = Keyboard::new(width, height, 1);
+            for layer in LAYERS {
+                k.layer = layer;
+                let keys = k.keys();
+                for y in height - HEIGHT..height {
+                    for x in 0..width {
+                        let n = keys.iter().filter(|k| x >= k.x && x < k.x + k.w && y >= k.y && y < k.y + k.h).count();
+                        assert_eq!(n, 1, "{layer:?} at {x},{y} of {width}x{height}");
+                    }
+                }
+                assert!(keys.iter().all(|k| k.y >= height - HEIGHT));
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_its_limits() {
+        let mut k = Keyboard::new(360, 720, 8);
+        assert_eq!(press(&mut k, Action::Done), Outcome::Nothing);
+        assert_eq!(press(&mut k, Action::Delete), Outcome::Changed);
+        assert_eq!(k.tap(10, 10), Outcome::Nothing);
+        for _ in 0..MAX + 5 {
+            press(&mut k, Action::Type('a'));
+        }
+        assert_eq!(k.shown().len(), MAX);
+        // A capital is for one letter.
+        press(&mut k, Action::Delete);
+        press(&mut k, Action::Go(Layer::Capitals));
+        press(&mut k, Action::Type('Q'));
+        assert_eq!(k.layer, Layer::Letters);
+        assert_eq!(press(&mut k, Action::Cancel), Outcome::Cancelled);
+    }
+}

@@ -34,6 +34,9 @@ ed25519-compact = { version = "2", default-features = false }
 # The network (docs/network.md): TCP/IP and DHCP, and the HTTPS client that
 # is the only thing gen uses them for.
 gen-https = { path = "../https" }
+# How to join a protected Wi-Fi network, and its keys (docs/wifi.md).
+gen-wifi = { path = "../wifi" }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 smoltcp = { version = "0.13.1", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4"] }
 getrandom = { version = "0.2", default-features = false, features = ["custom"] }
 
@@ -42,6 +45,9 @@ getrandom = { version = "0.2", default-features = false, features = ["custom"] }
 # Mozilla's, and take name servers from the boot arguments
 # (tools/network_check.py). Never in a build for use.
 test-network = []
+# A radio that only pretends, to try the Wi-Fi screen on QEMU
+# (tools/wifi_check.py). Never in a build for use.
+test-wifi = []
 # Boot into the conformance harness instead of the shell (tools/conformance.py).
 conformance = []
 # Build for the Google Pixel 4 instead of QEMU virt (docs/hardware.md).

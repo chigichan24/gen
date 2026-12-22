@@ -65,7 +65,9 @@ mod net;
 mod nic;
 mod provider;
 mod registry;
+mod keyboard;
 mod rtc;
+mod wifi;
 #[cfg(feature = "board-pixel8")]
 mod s2mpg14_rtc;
 use gen_https::date;
@@ -393,6 +395,8 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     // On the phone the frame source comes over the bridge.
     camera::attach_bridge(function::registry());
     https::register(function::registry());
+    #[cfg(feature = "test-wifi")]
+    wifi::attach(alloc::boxed::Box::new(wifi::test::Pretend));
     #[cfg(feature = "board-pixel8")]
     for camera in [
         camera::Builtin {
