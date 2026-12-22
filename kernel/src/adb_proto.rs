@@ -172,6 +172,18 @@ impl Session {
         self.streams.iter().any(|s| s.waiting)
     }
 
+    /// Forget the host: the connection below started over.
+    pub fn reset(&mut self) {
+        self.parser = Parser::default();
+        self.streams.clear();
+        self.connected = false;
+    }
+
+    /// Has a packet from the host arrived in part?
+    pub fn receiving(&self) -> bool {
+        !self.parser.buf.is_empty()
+    }
+
     /// Take bytes from the host; answers go to `out`.
     pub fn receive(&mut self, bytes: &[u8], services: &mut dyn Services, out: &mut Vec<u8>) {
         self.parser.push(bytes);

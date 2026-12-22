@@ -133,6 +133,15 @@ impl Link {
             Link::Usb(u) => u.write(bytes),
         }
     }
+
+    /// Did the connection start over since the last call?
+    fn restarted(&mut self) -> bool {
+        match self {
+            Link::Virtio(_) => false,
+            #[cfg(feature = "board-pixel8")]
+            Link::Usb(u) => u.restarted(),
+        }
+    }
 }
 
 struct Bridge {
@@ -313,9 +322,16 @@ pub fn service() {
     let (start, freq) = counter();
     let mut incoming = Vec::new();
     let mut out = Vec::new();
+    let mut last = start;
     loop {
         incoming.clear();
         b.link.read(&mut incoming);
+        if b.link.restarted() {
+            b.session.reset();
+        }
+        if !incoming.is_empty() {
+            last = counter().0;
+        }
         let mut commands = Commands { events: &mut b.events, model: &b.model, camera: &b.camera, net: &b.net };
         if incoming.is_empty() {
             b.session.pump(&mut out);
@@ -335,7 +351,9 @@ pub fn service() {
             let p = pipe.borrow();
             p.open && !p.outbound.is_empty()
         });
-        if !b.session.busy() && !model_waiting || counter().0 - start > 2 * freq {
+        // The rest of a packet is on its way, unless the host went quiet.
+        let more = b.session.receiving() && counter().0 - last < freq / 50;
+        if !b.session.busy() && !model_waiting && !more || counter().0 - start > 2 * freq {
             return;
         }
         core::hint::spin_loop();

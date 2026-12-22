@@ -40,6 +40,7 @@ const CMD_SETEPCONFIG: u32 = 1;
 const CMD_SETTRANSFRESOURCE: u32 = 2;
 const CMD_SETSTALL: u32 = 4;
 const CMD_STARTTRANSFER: u32 = 6;
+const CMD_ENDTRANSFER: u32 = 8;
 const CMD_DEPSTARTCFG: u32 = 9;
 const CMD_ACTIVE: u32 = 1 << 10;
 
@@ -157,6 +158,7 @@ pub struct Usb {
     pending_address: Option<u8>,
     configured: bool,
     out_armed: bool,
+    restarted: bool,
     in_busy: bool,
     received: Vec<u8>,
     /// Transfers waiting to go out on bulk IN, each sent as its own.
@@ -223,6 +225,7 @@ impl Usb {
             pending_address: None,
             configured: false,
             out_armed: false,
+            restarted: false,
             in_busy: false,
             received: Vec::new(),
             outgoing: alloc::collections::VecDeque::new(),
@@ -330,12 +333,12 @@ impl Usb {
         match (event >> 8) & 0xf {
             0 => {
                 println!("usb: disconnected");
-                self.configured = false;
+                self.unconfigure();
             }
             1 => {
                 println!("usb: bus reset");
                 w32(DCFG, r32(DCFG) & !(0x7f << 3));
-                self.configured = false;
+                self.unconfigure();
             }
             2 => {
                 println!("usb: connected, speed {}", r32(DSTS) & 7);
@@ -469,6 +472,30 @@ impl Usb {
         self.in_busy = false;
         self.arm_out();
         true
+    }
+
+    /// The host starts over: end what was under way on the bulk endpoints,
+    /// or the next configuration would wait for it for ever.
+    fn unconfigure(&mut self) {
+        self.configured = false;
+        for (ep, active) in [(BULK_OUT, self.out_armed), (BULK_IN, self.in_busy)] {
+            if active {
+                // The transfer's number is what the start command left.
+                let resource = (r32(depcmd(ep) + 0xC) >> 16) & 0x7f;
+                self.command(ep, CMD_ENDTRANSFER | 1 << 11 | resource << 16, [0; 3]);
+            }
+        }
+        self.out_armed = false;
+        self.in_busy = false;
+        self.received.clear();
+        self.sending.clear();
+        self.outgoing.clear();
+        self.restarted = true;
+    }
+
+    /// Has the host started over since the last call?
+    pub fn restarted(&mut self) -> bool {
+        core::mem::take(&mut self.restarted)
     }
 
     fn arm_out(&mut self) {

@@ -653,6 +653,22 @@ mod adb_tests {
         packets(&out)
     }
 
+    /// A host that goes away in the middle of a packet does not keep the
+    /// next one out.
+    #[test]
+    fn starts_over_after_half_a_packet() {
+        let mut s = Session::new("device::");
+        send(&mut s, CNXN, 0x0100_0000, 4096, b"host::");
+        let mut wire = Vec::new();
+        encode(WRTE, 1, 1, &[0; 1000], &mut wire);
+        let mut out = Vec::new();
+        s.receive(&wire[..500], &mut Echo, &mut out);
+        assert!(s.receiving() && out.is_empty());
+        s.reset();
+        assert!(!s.receiving());
+        assert_eq!(send(&mut s, CNXN, 0x0100_0000, 4096, b"host::")[0].command, CNXN);
+    }
+
     #[test]
     fn header_layout() {
         let mut wire = Vec::new();
