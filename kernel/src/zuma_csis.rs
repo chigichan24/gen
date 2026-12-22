@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 
 use crate::camera_tables::{self, Item, PhySection, Tables};
-use crate::develop::{self, Cfa, Raw10};
+use crate::develop::{self, Cfa, Look, Raw10};
 use crate::zuma::{delay_us, wait_for};
 
 fn r32(addr: usize) -> u32 {
@@ -406,6 +406,7 @@ struct Cam {
     /// 8-bit registers (Sony), not 16-bit ones with a page (Samsung)?
     val8: bool,
     cfa: Cfa,
+    look: Look,
     link: usize,
     phy: Phy,
     /// Msps a trio, or Mbps a lane: slowed, and at full speed (the HAL's).
@@ -439,6 +440,7 @@ const CAMS: [Cam; 3] = [
         slow: &[(0x0312, 2), (0x0342, 0x62C0)],
         val8: false,
         cfa: Cfa::Grbg,
+        look: Look::PHONE,
         link: 1,
         phy: Phy::C { trios: 3 },
         rate: 450,
@@ -463,6 +465,7 @@ const CAMS: [Cam; 3] = [
         slow: &[(0x0312, 2), (0x0342, 0x2CA0)],
         val8: false,
         cfa: Cfa::Grbg,
+        look: Look::PHONE,
         link: 6,
         phy: Phy::D { lanes: 4, slave: 0x3100, partner: 0x3600, reset: (1 << 5) | (1 << 6) },
         rate: 832,
@@ -486,6 +489,7 @@ const CAMS: [Cam; 3] = [
         slow: &[],
         val8: true,
         cfa: Cfa::Rggb,
+        look: Look::PHONE,
         link: 0,
         phy: Phy::D { lanes: 4, slave: 0x1200, partner: 0, reset: 1 << 0 },
         rate: 1548,
@@ -839,6 +843,14 @@ fn autofocus(stream: &mut Stream, log: &mut Vec<String>) -> Result<u16, String> 
     Ok(best.1)
 }
 
+/// Develop without corrections (`camera look plain`), to compare?
+static mut PLAIN_LOOK: bool = false;
+
+fn look() -> Look {
+    // SAFETY: as in `tables`.
+    if unsafe { PLAIN_LOOK } { Look::PLAIN } else { cam().look }
+}
+
 /// Take one frame with camera `i` and develop it to at most `max_w` x
 /// `max_h`. Returns the photo's size and RGB, with a log of the steps.
 fn shoot(i: usize, max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32, Vec<u8>), String> {
@@ -861,7 +873,7 @@ fn shoot(i: usize, max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32
         // The next frame was already exposing while the lens moved (and the
         // first after the sensor starts may be dark).
         stream.frame(log)?;
-        Ok(develop::develop(stream.frame(log)?, raw, w, h)?)
+        Ok(develop::develop(stream.frame(log)?, raw, look(), w, h)?)
     })?;
     log.push(format!("developed {w}x{h} in {} ms", (crate::zuma::counter() - start) * 1000 / crate::zuma::frequency()));
     Ok((w, h, rgb))
@@ -938,6 +950,11 @@ pub fn camera_command(args: &[&str]) -> String {
             }
             log.join("\n")
         }
+        ["look", "plain"] | ["look", "phone"] => {
+            // SAFETY: as in `tables`.
+            unsafe { PLAIN_LOOK = args[1] == "plain" };
+            format!("photos developed with the {} look", args[1])
+        }
         ["speed", "full"] | ["speed", "slow"] => {
             // SAFETY: as in `tables`.
             unsafe { FULL = args[1] == "full" };
@@ -953,7 +970,7 @@ pub fn camera_command(args: &[&str]) -> String {
             unsafe { LENS_AT },
             unsafe { FOCUS }
         ),
-        _ => String::from("camera shoot [main|front|wide]|focus N|auto [main|wide]|sweep STEP [main|wide]|burst N|speed full|slow|state"),
+        _ => String::from("camera shoot [main|front|wide]|focus N|auto [main|wide]|sweep STEP [main|wide]|burst N|speed full|slow|look phone|plain|state"),
     }
 }
 
