@@ -130,19 +130,19 @@ mod develop_tests {
 
     #[test]
     fn checks_layout() {
-        let raw = Raw10 { width: 8, height: 4, stride: 16 };
+        let raw = Raw10 { width: 8, height: 4, stride: 16, cfa: Cfa::Grbg };
         assert!(raw.check(16 * 3 + 10).is_ok());
         assert!(raw.check(16 * 3 + 9).is_err());
-        assert!(Raw10 { width: 6, height: 4, stride: 16 }.check(1000).is_err());
-        assert!(Raw10 { width: 8, height: 4, stride: 9 }.check(1000).is_err());
-        assert!(Raw10 { width: 8, height: 3, stride: 16 }.check(1000).is_err());
+        assert!(Raw10 { width: 6, height: 4, stride: 16, cfa: Cfa::Grbg }.check(1000).is_err());
+        assert!(Raw10 { width: 8, height: 4, stride: 9, cfa: Cfa::Grbg }.check(1000).is_err());
+        assert!(Raw10 { width: 8, height: 3, stride: 16, cfa: Cfa::Grbg }.check(1000).is_err());
     }
 
     #[test]
     fn grey_world_makes_a_flat_frame_grey() {
         let (w, h, stride) = (16, 8, 32);
         let data = pack(&flat(w, h, 64 + 400, 64 + 200, 64 + 100), w, stride);
-        let rgb = develop(&data, Raw10 { width: w as u32, height: h as u32, stride: stride as u32 }, 8, 4).unwrap();
+        let rgb = develop(&data, Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg }, 8, 4).unwrap();
         assert_eq!(rgb.len(), 8 * 4 * 3);
         for p in rgb.chunks(3) {
             assert!(p[0].abs_diff(p[1]) <= 2 && p[2].abs_diff(p[1]) <= 2, "{p:?}");
@@ -155,7 +155,7 @@ mod develop_tests {
         let (w, h, stride) = (8, 4, 10);
         let mut px = flat(w, h, 64, 64, 64);
         px[2] = 64 + 900; // one green site in the second cell
-        let raw = Raw10 { width: w as u32, height: h as u32, stride: stride as u32 };
+        let raw = Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg };
         let rgb = develop(&pack(&px, w, stride), raw, 4, 2).unwrap();
         assert_eq!(&rgb[0..3], &[0, 0, 0]);
         assert!(rgb[4] > 0);
@@ -180,9 +180,22 @@ mod develop_tests {
     }
 
     #[test]
+    fn reads_each_colour_filter_order() {
+        let (w, h, stride) = (8, 4, 10);
+        // Only the top-left site of each cell is lit: red in RGGB, green
+        // in GRBG.
+        let px: Vec<u16> = (0..h).flat_map(|y| (0..w).map(move |x| if x % 2 == 0 && y % 2 == 0 { 900 } else { 64 })).collect();
+        let data = pack(&px, w, stride);
+        let rggb = develop(&data, Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Rggb }, 4, 2).unwrap();
+        assert!(rggb[0] > 0 && rggb[1] == 0 && rggb[2] == 0, "{:?}", &rggb[..3]);
+        let grbg = develop(&data, Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg }, 4, 2).unwrap();
+        assert!(grbg[1] > 0 && grbg[0] == 0 && grbg[2] == 0, "{:?}", &grbg[..3]);
+    }
+
+    #[test]
     fn a_sharper_edge_scores_higher() {
         let (w, h, stride) = (64, 32, 80);
-        let raw = Raw10 { width: w as u32, height: h as u32, stride: stride as u32 };
+        let raw = Raw10 { width: w as u32, height: h as u32, stride: stride as u32, cfa: Cfa::Grbg };
         let score = |px: &[u16]| sharpness(&pack(px, w, stride), raw).unwrap();
         assert_eq!(score(&flat(w, h, 300, 200, 100)), 0);
         let sharp = score(&edge(w, h, 100, 900, 1));

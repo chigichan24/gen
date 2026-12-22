@@ -559,7 +559,7 @@ fn lens_move(pos: u16) -> Result<(), String> {
 /// The camera's frame as the WDMA lays it out.
 fn raw() -> Raw10 {
     let c = cam();
-    Raw10 { width: c.width, height: c.height, stride: (c.width * 10 / 8).div_ceil(64) * 64 }
+    Raw10 { width: c.width, height: c.height, stride: (c.width * 10 / 8).div_ceil(64) * 64, cfa: develop::Cfa::Grbg }
 }
 
 fn frame_len() -> u64 {

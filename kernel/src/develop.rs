@@ -1,9 +1,10 @@
 //! Developing a camera sensor's RAW frame into a photo, on the CPU.
 //!
-//! The Pixel 8's main camera writes packed MIPI RAW10 (four pixels in five
-//! bytes, the low two bits of each in the fifth) with a GRBG colour filter
-//! (green on the diagonal; measured: the two diagonal sites of each 2x2
-//! cell are equal and the brightest). A photo is made the simplest way
+//! The Pixel 8's cameras write packed MIPI RAW10 (four pixels in five
+//! bytes, the low two bits of each in the fifth). The Samsung sensors' colour
+//! filter is GRBG (green on the diagonal; measured: the two diagonal sites
+//! of each 2x2 cell are equal and the brightest), the ultra wide IMX386's
+//! RGGB (green off the diagonal, measured the same way). A photo is made the simplest way
 //! that looks right: each 2x2 cell becomes one RGB pixel (no demosaic
 //! beyond that), sampled down to the size asked for, the black level
 //! subtracted, grey-world white balance, the brightest 0.5% clipped, and a
@@ -17,6 +18,23 @@ use alloc::vec::Vec;
 /// The sensor's black level in RAW10 counts (the GN2 with the lens dark).
 pub const BLACK: u16 = 64;
 
+/// The order of the colour filter's 2x2 cell, from its top left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cfa {
+    Grbg,
+    Rggb,
+}
+
+impl Cfa {
+    /// Where red, the two greens and blue sit in a cell, as (dx, dy).
+    fn sites(self) -> [(usize, usize); 4] {
+        match self {
+            Cfa::Grbg => [(1, 0), (0, 0), (1, 1), (0, 1)],
+            Cfa::Rggb => [(0, 0), (1, 0), (0, 1), (1, 1)],
+        }
+    }
+}
+
 /// How a frame lies in memory.
 #[derive(Clone, Copy, Debug)]
 pub struct Raw10 {
@@ -24,6 +42,7 @@ pub struct Raw10 {
     pub height: u32,
     /// Bytes from one line to the next.
     pub stride: u32,
+    pub cfa: Cfa,
 }
 
 impl Raw10 {
@@ -87,7 +106,7 @@ pub fn develop(data: &[u8], raw: Raw10, out_w: u32, out_h: u32) -> Result<Vec<u8
         for ox in 0..out_w as usize {
             let cx = (ox as u64 * cells_w as u64 / out_w as u64) as usize * 2;
             let at = |dx: usize, dy: usize| raw.pixel(data, cx + dx, cy + dy).saturating_sub(BLACK);
-            let (g1, r, b, g2) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+            let [r, g1, g2, b] = raw.cfa.sites().map(|(dx, dy)| at(dx, dy));
             let px = [r, (g1 + g2) / 2, b];
             for c in 0..3 {
                 lin[3 * (oy * out_w as usize + ox) + c] = px[c];
@@ -132,8 +151,9 @@ pub fn develop(data: &[u8], raw: Raw10, out_w: u32, out_h: u32) -> Result<Vec<u8
 pub fn sharpness(data: &[u8], raw: Raw10) -> Result<u64, &'static str> {
     raw.check(data.len())?;
     let (cells_w, cells_h) = (raw.width as usize / 2, raw.height as usize / 2);
+    let [_, (g1x, g1y), (g2x, g2y), _] = raw.cfa.sites();
     let green = |cx: usize, cy: usize| -> i64 {
-        (raw.pixel(data, cx * 2, cy * 2) + raw.pixel(data, cx * 2 + 1, cy * 2 + 1)) as i64
+        (raw.pixel(data, cx * 2 + g1x, cy * 2 + g1y) + raw.pixel(data, cx * 2 + g2x, cy * 2 + g2y)) as i64
     };
     let (x0, x1) = (cells_w / 4, cells_w - cells_w / 4);
     let (y0, y1) = (cells_h / 4, cells_h - cells_h / 4);
@@ -161,7 +181,7 @@ mod proofs {
     /// A layout that passes `check` never reads outside the buffer.
     #[kani::proof]
     fn pixels_stay_inside() {
-        let raw = Raw10 { width: kani::any(), height: kani::any(), stride: kani::any() };
+        let raw = Raw10 { width: kani::any(), height: kani::any(), stride: kani::any(), cfa: Cfa::Grbg };
         let len: usize = kani::any();
         kani::assume(raw.width <= 1 << 14 && raw.height <= 1 << 14 && raw.stride <= 1 << 16);
         if raw.check(len).is_ok() {
