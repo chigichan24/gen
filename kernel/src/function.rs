@@ -222,13 +222,22 @@ impl Registry {
     /// May `function` run now, as far as the user is concerned?
     pub fn verdict(&self, function: &Function, args: &str) -> (String, Verdict) {
         let (package, kind) = Self::subject(function, args);
-        // Revoking `https` itself is the switch for the whole network.
-        let network = String::from(crate::https::PACKAGE);
-        if kind == Kind::Network && self.permissions.verdict(&network, Kind::Core, false) == Verdict::Denied {
-            return (network, Verdict::Denied);
+        if kind == Kind::Network {
+            return self.server_verdict(package);
         }
         let verdict = self.permissions.verdict(&package, kind, package == permission::PERMISSIONS);
         (package, verdict)
+    }
+
+    /// May gen connect to the server `origin` (`https://host`) now?
+    pub fn server_verdict(&self, origin: String) -> (String, Verdict) {
+        // Revoking `https` itself is the switch for the whole network.
+        let network = String::from(crate::https::PACKAGE);
+        if self.permissions.verdict(&network, Kind::Core, false) == Verdict::Denied {
+            return (network, Verdict::Denied);
+        }
+        let verdict = self.permissions.verdict(&origin, Kind::Network, false);
+        (origin, verdict)
     }
 
     /// The packages whose permission a call to `id` would need and nobody

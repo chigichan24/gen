@@ -19,6 +19,7 @@ use crate::contract::{self, Draft};
 use crate::permission::{self, Choice};
 use crate::model::{Message, ModelBackend, Spec, Toolchain};
 use crate::registry::{self as sources, Candidate, Example, Mode};
+use crate::registry_net;
 use crate::signals;
 
 const MAX_HISTORY: usize = 16;
@@ -300,6 +301,15 @@ impl Generator {
                 None => json!({ "id": id, "error": "CANCELLED", "message": "the user did not answer" }),
             });
         }
+        if choice.is_none() && package == registry_net::origin() {
+            // Not answered: the Function that needed the registry is not
+            // looked for, and not generated behind the user's back either.
+            let (held, rest): (Vec<Value>, Vec<Value>) =
+                calls.into_iter().partition(|c| c["id"].as_str().is_some_and(|id| registry().get(id).is_none()));
+            done.extend(held.iter().map(|c| json!({ "id": c["id"], "error": "CANCELLED",
+                "message": "the user did not choose where the Function comes from" })));
+            calls = rest;
+        }
         if choice.is_none() || choice == Some(Choice::Deny) {
             // Nothing of the package runs in this request; other calls do.
             let why = format!("the user did not allow {package}");
@@ -504,6 +514,9 @@ impl Generator {
             crate::println!("gen: {id} failed in the app: error {code}: {message}");
         }
         if matches!(result, Err(function::Error::NotFound)) && is_function_id(id) {
+            if self.registry_needs_permission(id) {
+                return Called::Ask { package: registry_net::origin() };
+            }
             if let Some(candidate) = self.from_registry(id) {
                 if !sources::settings().trusts(&candidate.origin.key) {
                     return Called::Offer(candidate);
@@ -545,6 +558,33 @@ impl Generator {
         Called::Done(call_result(id, result))
     }
 
+    /// Would looking for `id` in the registry on the network be the first
+    /// connection to that server the user has not been asked about?
+    fn registry_needs_permission(&self, id: &str) -> bool {
+        sources::settings().mode != Mode::Off
+            && !self.build_here.iter().any(|b| b == id)
+            && !self.toolchain.has_registry()
+            && crate::net::connected()
+            && registry().server_verdict(registry_net::origin()).1 == permission::Verdict::Ask
+    }
+
+    /// Bundles for `id`: from the host link if it has a registry, else
+    /// from the official one, over gen's own network if the user allows.
+    fn bundles(&mut self, id: &str) -> Vec<String> {
+        if self.toolchain.has_registry() {
+            return self.toolchain.registry_find(id);
+        }
+        let origin = registry_net::origin();
+        if !crate::net::connected() || registry().server_verdict(origin.clone()).1 != permission::Verdict::Run {
+            return Vec::new();
+        }
+        crate::println!("gen: registry: looking for {id} at {origin}");
+        registry_net::fetch(id).unwrap_or_else(|e| {
+            crate::println!("gen: registry: {origin}: {e}");
+            Vec::new()
+        })
+    }
+
     /// The first bundle a registry offers for `id` that passes every check
     /// that can run before the user agrees, preferring a trusted publisher.
     /// `None` when registries are off, the user chose to build `id` here,
@@ -554,7 +594,7 @@ impl Generator {
             return None;
         }
         let mut found: Option<Candidate> = None;
-        for bundle in self.toolchain.registry_find(id) {
+        for bundle in self.bundles(id) {
             match sources::check(&bundle, id) {
                 Ok(c) => {
                     let trusted = sources::settings().trusts(&c.origin.key);
@@ -1143,6 +1183,12 @@ fn permission_surface(package: &str, call: &Value, ja: bool) -> String {
         String::from(t(
             "届いた通知をモデルに渡し、あなたがやりたそうなことを提案します。提案はタップするまで何も実行しません。",
             "gen gives new notifications to the model and suggests what you may want to do. Nothing runs until you tap a suggestion.",
+        ))
+    } else if package == registry_net::origin() && registry().get(id).is_none() {
+        // Not a call of the model's: gen itself looks for the Function.
+        format!("{} {id}", t(
+            "この端末にない機能を gen のレジストリで探します。許可しなければ、この端末で作ります。探す機能:",
+            "gen looks in its registry for a Function this device does not have. If you say no, it is made here. The Function:",
         ))
     } else {
         let name = id.split_once('#').map_or(id, |(_, n)| n);

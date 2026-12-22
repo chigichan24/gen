@@ -25,6 +25,10 @@ pub trait Toolchain {
         None
     }
 
+    fn has_registry(&self) -> bool {
+        false
+    }
+
     /// Bundles a Function registry offers for `id` (docs/registry.md). The
     /// demo has no registry.
     fn registry_find(&mut self, _id: &str) -> Vec<String> {

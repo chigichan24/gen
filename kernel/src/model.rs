@@ -60,6 +60,12 @@ pub trait Toolchain {
         Err(String::from("this toolchain has no proof checker"))
     }
 
+    /// Does this toolchain bring a Function registry of its own? If not,
+    /// gen asks the official one over its own network.
+    fn has_registry(&self) -> bool {
+        false
+    }
+
     /// Bundles a Function registry offers for `id`, as JSON text, newest
     /// first (docs/registry.md). gen checks every byte itself; the
     /// toolchain only fetches them. Empty when there is no registry.
@@ -256,6 +262,13 @@ impl Toolchain for HostToolchain {
         let reply = self.0.borrow_mut().request(json!({ "type": "check_spec", "spec": spec }))?;
         let text = |key: &str| reply[key].as_str().map(String::from).ok_or_else(|| alloc::format!("no {key} in reply"));
         Ok((text("lean")?, text("theorem")?))
+    }
+
+    fn has_registry(&self) -> bool {
+        self.0
+            .borrow_mut()
+            .request(json!({ "type": "registry" }))
+            .is_ok_and(|r| r["available"].as_bool() == Some(true))
     }
 
     fn registry_find(&mut self, id: &str) -> Vec<String> {

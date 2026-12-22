@@ -104,8 +104,13 @@ bundle itself states only what its Cell needs, through its grants.
 On a function fault, with registries on (kernel/src/registry.rs,
 kernel/src/generator.rs):
 
-1. The host fetches bundles for the id (`registry_find` over the model
-   bridge). The host is not trusted: it only carries bytes.
+1. The bundles for the id are fetched. A device with a network does it
+   itself, from the official registry over its own HTTPS
+   (kernel/src/registry_net.rs), after the user allowed that server on
+   gen's own screen. If they say no, nothing is sent and the Function is
+   built here. If the host was given a registry (`--registry`), that one
+   is used instead (`registry_find` over the model bridge). Neither the
+   host nor the network is trusted: they only carry bytes.
 2. gen checks each bundle: format, id, digest, signature, publisher name,
    code size, grants that this device has (a Cell cannot bring a device
    Function along: `camera#capture` must already exist), a proof for a
@@ -158,6 +163,11 @@ tools/qemu.py --model fake --registry ../gen-registry --type "split the bill" --
 tools/qemu.py --model fake --registry https://raw.githubusercontent.com/chigichan24/gen-registry/main ...
 ```
 
+A device with a network needs neither: without `--registry`, gen asks the
+official registry itself. The server learns which bundle was taken. It does
+not learn the name of a Function it lacks, because gen reads the whole index
+and searches it on the device.
+
 `--registry` (or `GEN_REGISTRY` for `tools/model_bridge.py`) is a
 directory or an https URL. Proved Cells need Lean on the host
 (`tools/pcc.py`); without it gen refuses them and builds instead.
@@ -170,9 +180,16 @@ changed code, a recomputed digest without the key, a renamed publisher,
 someone else's key, the wrong Function, a grant the device lacks, a proved
 Cell without its proof, no examples, an example that does not hold.
 
+`tools/network_check.py` runs the whole way on gen's own screens, with a
+registry on this machine: the user takes a Function, refuses the server
+(which then sees no request), does something else (nothing is fetched or
+generated), and is offered nothing when the bundle was changed.
+
 ## Not yet
 
-- Fetching on the phone itself: today the host bridge fetches.
+- Lean on the phone itself: a proved Cell's proof is re-checked by the host
+  at the other end of the model link.
+- Choosing another registry on the device: the official one is built in.
 - Publishing from the device's own screen; today `tools/registry.py` reads
   the Store.
 - Pulling a Cell's missing grants along with it.

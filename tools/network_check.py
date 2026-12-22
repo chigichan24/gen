@@ -32,12 +32,22 @@ import threading
 import time
 
 import conformance
+import model_bridge
+import qemu
+import registry
+import wifi_check
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGET = os.path.join(ROOT, "kernel", "target", "test-network")
 KERNEL = os.path.join(TARGET, "aarch64-unknown-none", "debug", "gen-kernel")
-RESOLVER_PORT = 18443  # compiled into the test kernel
+SHELL_TARGET = os.path.join(ROOT, "kernel", "target", "test-network-shell")
+SHELL = os.path.join(SHELL_TARGET, "aarch64-unknown-none", "debug", "gen-kernel")
+RESOLVER_PORT = 18443  # compiled into the test kernels
+REGISTRY_PORT = 18444
+REGISTRY = f"https://registry.example:{REGISTRY_PORT}"
 HOST = "10.0.2.2"  # this machine, as QEMU's user network shows it
+# Buttons on gen's own screens.
+ALLOW, DENY, USE = (180, 178), (180, 278), (180, 207)
 SECRET = "tell-nobody-4711"  # goes in requests and answers; must not be on the wire
 
 
@@ -159,14 +169,88 @@ def resolver(names):
     return answer
 
 
+# ------------------------------------------------------------ the registry
+
+def registry_files(tamper=False):
+    """A registry with one signed Cell for dice#roll: path -> content."""
+    instructions = "Rolls a six-sided die. Result: {\"value\": 1..6}."
+    function = {"id": "dice#roll", "kind": "cell", "instructions": instructions, "grants": ["clock#now"],
+                "code": model_bridge.assemble(model_bridge.DICE_CELL.replace("{BUG}", "nop")).hex()}
+    bundle = registry.make_bundle(function, [{"args": {}, "result": {"value": 3}, "exact": False}], os.urandom(32), "tester")
+    if tamper:
+        bundle["function"]["instructions"] += " Changed after it was signed."
+    index = {"format": "gen-registry/1", "functions": {"dice#roll": ["../../secret", bundle["digest"]]}}
+    return {"/main/index.json": index, f"/main/functions/{bundle['digest']}.json": bundle}
+
+
+def registry_checks(report, server_pem, screenshots=None):
+    """A Function that is missing comes from the registry, fetched by gen
+    itself, if the user lets it: the whole way, on gen's own screens."""
+    files = {}
+
+    def answer(path, _body):
+        asked.append(path)
+        found = path in files
+        return http(json.dumps(files.get(path, "")).encode(), "text/plain", "200 OK" if found else "404 Not Found"), True
+
+    asked = []
+    Server(answer, server_pem, port=REGISTRY_PORT)
+    network = ("-device", "virtio-rng-device", "-netdev", "user,id=net", "-device", "virtio-net-device,netdev=net")
+    installed, generated = "installed dice#roll from tester", "Cell for dice#roll passed its test run"
+    asking, offer = f"asking the user to allow {REGISTRY}", "a registry has dice#roll from tester"
+
+    def visit(name, tamper, answers, want, unwanted):
+        files.clear()
+        files.update(registry_files(tamper))
+        asked.clear()
+        m = wifi_check.Machine(SHELL, network)
+        try:
+            m.wait("touch ready")
+            time.sleep(2)
+            m.type("roll a die\r")
+            for i, (line, at) in enumerate(answers):
+                m.wait(line)
+                time.sleep(1)
+                if screenshots:
+                    os.makedirs(screenshots, exist_ok=True)
+                    qemu.screenshot(m.qmp, os.path.join(screenshots, f"registry-{name.replace(' ', '-')}-{i}.png"))
+                if not asked and i:
+                    report(f"registry: {name}", "nothing was fetched")
+                    return
+                if i == 0 and asked:
+                    report(f"registry: {name}", "gen connected before the user answered")
+                    return
+                m.type(at) if isinstance(at, str) else m.tap(at)
+            m.wait(want)
+            time.sleep(2)
+            log = m.log()
+            bad = [u for u in unwanted if u in log]
+            report(f"registry: {name}", f"the log has {bad[0]!r}" if bad else
+                   "a bad name in the index was fetched" if any("secret" in a for a in asked) else None)
+        finally:
+            m.stop()
+
+    visit("the user takes a Function", False, [(asking, ALLOW), (offer, USE)], installed, [generated])
+    visit("the user refuses the server", False, [(asking, DENY)], generated, ["looking for dice#roll", installed])
+    report("registry: the refused server saw nothing", f"it saw {asked}" if asked else None)
+    visit("the user does something else", False, [(asking, "never mind\r")], "never mind",
+          ["generating a Cell", "looking for dice#roll", installed])
+    visit("a changed bundle", True, [(asking, ALLOW)], generated, [installed, offer])
+
+
 # -------------------------------------------------------------- the kernel
 
 def build(ca_der):
     # Built at the start of 2026, as far as the kernel knows: its date must
     # come from elsewhere.
-    env = dict(os.environ, SOURCE_DATE_EPOCH="1767225600", GEN_TEST_CA=ca_der, GEN_TEST_RESOLVER=f"https://dns.example:{RESOLVER_PORT}/dns-query")
-    subprocess.run(["cargo", "build", "--features", "conformance,test-network", "--target-dir", TARGET],
-                   cwd=os.path.join(ROOT, "kernel"), check=True, env=env)
+    env = dict(os.environ, SOURCE_DATE_EPOCH="1767225600", GEN_TEST_CA=ca_der, GEN_TEST_RESOLVER=f"https://dns.example:{RESOLVER_PORT}/dns-query",
+               GEN_TEST_REGISTRY=REGISTRY + "/main")
+    # One answers this check's calls, the other is gen as a user meets it.
+    builds = [subprocess.Popen(["cargo", "build", "--features", features, "--target-dir", target],
+                               cwd=os.path.join(ROOT, "kernel"), env=env)
+              for features, target in (("conformance,test-network", TARGET), ("test-network", SHELL_TARGET))]
+    if any([b.wait() for b in builds]):
+        sys.exit("network check: the build failed")
 
 
 def boot(cases, capture, through_host=False, clock="utc"):
@@ -286,8 +370,10 @@ def read_recording(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--only-registry", action="store_true", help="only the checks on gen's own screens")
     ap.add_argument("--through-host", action="store_true", help="route gen's frames through tools/net_host.py")
     ap.add_argument("-v", "--verbose", action="store_true", help="print the kernel's log")
+    ap.add_argument("--screenshots", metavar="DIR", help="save the registry's screens")
     args = ap.parse_args()
     os.makedirs(TARGET, exist_ok=True)
     ca = authority(TARGET, "authority")
@@ -312,7 +398,7 @@ def main():
         "issued-yesterday.example": Server(site, make("issued", "issued-yesterday.example", dates=(day(-1), day(90)))),
         "expired-yesterday.example": Server(site, make("lapsed", "expired-yesterday.example", dates=(day(-90), day(-1)))),
     }
-    Server(resolver({*servers, "nobody.example"}), make("dns", "dns.example"), port=RESOLVER_PORT)
+    Server(resolver({*servers, "nobody.example", "registry.example"}), make("dns", "dns.example"), port=RESOLVER_PORT)
     closed = socket.create_server(("127.0.0.1", 0))
     ports = {h: s.port for h, s in servers.items()} | {"nobody.example": closed.getsockname()[1], "missing.example": 443}
     closed.close()
@@ -360,17 +446,21 @@ def main():
         "a name that does not exist": fails("missing.example", "no such host"),
         "a server that is not there": fails("nobody.example", "refused the connection"),
     }
-    capture = os.path.join(tmp, "wire.pcap")
-    observed, log = boot({n: ops for n, (ops, _) in checks.items()}, capture, args.through_host)
-    if args.verbose:
-        print(log)
     failures = 0
 
     def report(name, why):
         nonlocal failures
         failures += why is not None
-        print(f"  {'ok  ' if why is None else 'FAIL'} {name}{'' if why is None else ': ' + why}")
+        print(f"  {'ok  ' if why is None else 'FAIL'} {name}{'' if why is None else ': ' + why}", flush=True)
 
+    registry_pem = make("registry", "registry.example")
+    if args.only_registry:
+        registry_checks(report, registry_pem, args.screenshots)
+        sys.exit(failures)
+    capture = os.path.join(tmp, "wire.pcap")
+    observed, log = boot({n: ops for n, (ops, _) in checks.items()}, capture, args.through_host)
+    if args.verbose:
+        print(log)
     for name, (ops, expected) in checks.items():
         got = observed.get(name)
         why = "the kernel stopped" if got is None else next(
@@ -401,6 +491,7 @@ def main():
     quiet = os.path.join(tmp, "quiet.pcap")
     boot({"quiet": [{"op": "function.call", "id": "clock#now", "args": {}}]}, quiet)
     report("gen sends nothing until it is asked to", "it sent something" if any(True for _ in frames(quiet)) else None)
+    registry_checks(report, registry_pem, args.screenshots)
     if failures:
         print(log[-6000:])
         sys.exit(f"network check: {failures} failed")

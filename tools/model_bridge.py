@@ -4,6 +4,7 @@
 The kernel sends one JSON line per request over virtio-console:
   {"type": "complete", "id": 1, "system": "...", "messages": [{"role", "content"}]}
   {"type": "assemble", "id": 2, "source": "...AArch64 assembly..."}
+  {"type": "registry", "id": 3}
   {"type": "registry_find", "id": 3, "function": "dice#roll"}
 and gets back:
   {"type": "completion", "id": 1, "text": "..."}
@@ -498,6 +499,9 @@ def serve(conn, complete):
                 if req["type"] == "assemble":
                     code = assemble(req["source"])
                     reply = {"type": "assembled", "id": req["id"], "code": code.hex()}
+                elif req["type"] == "registry":
+                    # Without one here, gen asks the official one over its own network.
+                    reply = {"type": "registry", "id": req["id"], "available": bool(REGISTRY)}
                 elif req["type"] == "registry_find":
                     # Only fetches: gen checks every bundle (kernel/src/registry.rs).
                     bundles = registry.find(REGISTRY, req["function"]) if REGISTRY else []

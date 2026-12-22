@@ -65,6 +65,7 @@ mod net;
 mod nic;
 mod provider;
 mod registry;
+mod registry_net;
 mod keyboard;
 mod rtc;
 mod wifi;

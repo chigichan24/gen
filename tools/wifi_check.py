@@ -78,7 +78,7 @@ def taps(text):
 
 
 class Machine:
-    def __init__(self):
+    def __init__(self, kernel=KERNEL, devices=()):
         self.tmp = tempfile.mkdtemp()
         path = lambda name: os.path.join(self.tmp, name)  # noqa: E731
         self.model_heard = []
@@ -95,14 +95,27 @@ class Machine:
         self.log_path = path("serial.log")
         self.process = subprocess.Popen([
             "qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a72", "-m", "128M", "-semihosting",
-            "-display", "none", "-monitor", "none", "-serial", "file:" + self.log_path,
+            "-display", "none", "-monitor", "none", "-serial", "chardev:serial",
+            "-chardev", f"socket,id=serial,path={path('serial.sock')},server=on,wait=off,logfile={self.log_path}",
             "-global", "virtio-mmio.force-legacy=false",
             "-device", f"virtio-gpu-device,xres={WIDTH},yres={HEIGHT}", "-device", "virtio-tablet-device",
             "-device", "virtio-serial-device", "-chardev", f"socket,id=model,path={path('model.sock')}",
             "-device", "virtconsole,chardev=model",
-            "-qmp", f"unix:{path('qmp.sock')},server=on,wait=off", "-kernel", KERNEL,
+            "-qmp", f"unix:{path('qmp.sock')},server=on,wait=off", "-kernel", kernel, *devices,
         ])
         self.keep, self.qmp = qemu.qmp_connect(path("qmp.sock"), time.time() + 10)
+
+        self.serial = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.serial.connect(path("serial.sock"))
+        threading.Thread(target=self.drain, daemon=True).start()
+
+    def drain(self):
+        with contextlib.suppress(OSError):
+            while self.serial.recv(65536):
+                pass
+
+    def type(self, text):
+        self.serial.sendall(text.encode())
 
     def log(self):
         with open(self.log_path, errors="replace") as f:

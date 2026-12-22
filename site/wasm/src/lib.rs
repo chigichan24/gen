@@ -78,6 +78,23 @@ pub mod timer {
     }
 }
 
+/// The demo has no network of its own, so it asks no registry.
+pub mod net {
+    pub fn connected() -> bool {
+        false
+    }
+}
+pub mod registry_net {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    pub fn origin() -> String {
+        String::new()
+    }
+    pub fn fetch(_id: &str) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+}
+
 /// The browser has no external provider (docs/providers.md), so no
 /// Function is ever external here.
 pub mod provider {

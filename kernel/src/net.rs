@@ -129,6 +129,13 @@ pub fn renew() {
     }
 }
 
+/// Is there an interface with a network behind it?
+pub fn connected() -> bool {
+    // SAFETY: as in `network`.
+    let (network, interfaces) = unsafe { (&*(&raw const NETWORK), &*(&raw const INTERFACES)) };
+    network.as_ref().is_some_and(|n| n.port.0.connected()) || interfaces.iter().any(|n| n.connected())
+}
+
 /// The network, started on first use.
 fn network() -> Result<&'static mut Network, Error> {
     // SAFETY: one core, and only the kernel's main flow (never an interrupt

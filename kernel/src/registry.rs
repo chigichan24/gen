@@ -16,7 +16,11 @@
 //!
 //! 1 and 2 are checked here, before anything is shown. 4 runs only after
 //! 3, because a Cell's grants may reach Functions that change things.
-//! Nothing from the host is trusted: the host only carries bytes.
+//! Nothing that carries a bundle is trusted, be it the host link or the
+//! network: it only moves bytes.
+//!
+//! Without a registry on the host link, gen asks the official one itself,
+//! over its own HTTPS (`registry_net`), once the user allowed that server.
 
 use alloc::format;
 use alloc::string::{String, ToString};
