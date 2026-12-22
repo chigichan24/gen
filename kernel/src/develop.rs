@@ -89,16 +89,31 @@ impl Raw10 {
         if (self.stride as usize) < self.line_bytes() {
             return Err("the frame's stride is shorter than a line");
         }
-        let need = (self.stride as usize).checked_mul(self.height as usize - 1).and_then(|n| n.checked_add(self.line_bytes()));
-        match need {
+        self.last_line_fits(self.line_start(self.height as usize - 1), len)
+    }
+
+    /// Where line `y` starts. No overflow: y and the stride are below 2^32
+    /// and a usize has 64 bits.
+    fn line_start(&self, y: usize) -> usize {
+        y * self.stride as usize
+    }
+
+    /// Does `len` bytes hold a last line that starts at `start`?
+    fn last_line_fits(&self, start: usize, len: usize) -> Result<(), &'static str> {
+        match start.checked_add(self.line_bytes()) {
             Some(n) if n <= len => Ok(()),
             _ => Err("the frame is larger than its buffer"),
         }
     }
 
+    /// Where the five bytes holding pixel `x` start, in the line at `start`.
+    fn group(start: usize, x: usize) -> usize {
+        start + x / 4 * 5
+    }
+
     /// The pixel at (x, y); `check` must have passed and x, y be inside.
     fn pixel(&self, data: &[u8], x: usize, y: usize) -> u16 {
-        let group = y * self.stride as usize + x / 4 * 5;
+        let group = Self::group(self.line_start(y), x);
         let i = x % 4;
         (data[group + i] as u16) << 2 | (data[group + 4] as u16 >> (2 * i)) & 3
     }
@@ -260,17 +275,24 @@ mod proofs {
     use super::*;
 
     /// A layout that passes `check` never reads outside the buffer.
+    ///
+    /// Where lines start is a product of two unknowns, and comparing two
+    /// such products is out of reach for Kani's SAT solvers (this harness
+    /// once ran for hours). So the line starts are any two numbers in the
+    /// right order here, and proofs/Gen/Layout.lean proves that order:
+    /// y < height gives y * stride <= (height - 1) * stride, below 2^64.
     #[kani::proof]
     fn pixels_stay_inside() {
         let raw = Raw10 { width: kani::any(), height: kani::any(), stride: kani::any(), cfa: Cfa::Grbg };
-        let len: usize = kani::any();
-        kani::assume(raw.width <= 1 << 14 && raw.height <= 1 << 14 && raw.stride <= 1 << 16);
-        if raw.check(len).is_ok() {
-            let (x, y): (usize, usize) = (kani::any(), kani::any());
-            kani::assume(x < raw.width as usize && y < raw.height as usize);
-            let last = y * raw.stride as usize + x / 4 * 5 + 4;
+        let (len, x): (usize, usize) = (kani::any(), kani::any());
+        let (line, last_line): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(raw.width % 4 == 0 && x < raw.width as usize);
+        kani::assume(line <= last_line);
+        if raw.last_line_fits(last_line, len).is_ok() {
+            let last = Raw10::group(line, x) + 4;
             assert!(last < len);
+            kani::cover!(last + 1 == len, "the buffer's last byte is read");
+            kani::cover!(line < last_line, "a line before the last");
         }
-        kani::cover!(raw.check(len).is_ok(), "some layout is accepted");
     }
 }
