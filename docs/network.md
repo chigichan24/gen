@@ -7,7 +7,7 @@ to turn it on.
 | Layer | What gen has |
 | --- | --- |
 | Function | `https#get`, `https#post` ([kernel/src/https.rs](../kernel/src/https.rs)) |
-| HTTP/1.1, TLS 1.3, name lookup | the [gen-https](../https) crate, on [rustls](https://github.com/rustls/rustls) with the [RustCrypto](https://github.com/RustCrypto) algorithms |
+| HTTP/1.1, TLS 1.3, name lookup | the [gen-https](https://github.com/chigichan24/gen-https) crate, on [rustls](https://github.com/rustls/rustls) with the [RustCrypto](https://github.com/RustCrypto) algorithms |
 | TCP, IPv4, DHCP | [smoltcp](https://github.com/smoltcp-rs/smoltcp) ([kernel/src/net.rs](../kernel/src/net.rs)) |
 | Network card | virtio-net on QEMU, frames through a host on a phone ([kernel/src/nic.rs](../kernel/src/nic.rs)) |
 
@@ -115,8 +115,16 @@ It then boots with the clock ten days slow, ten days fast, and at 2001, and
 connects to a certificate issued yesterday (accepted) and one that expired
 yesterday (refused). Without the correction this check fails.
 
-`cargo test` in [https/](../https) runs the client alone against a server
-built on another implementation of the algorithms (ring).
+[gen-https](https://github.com/chigichan24/gen-https) has its own checks: the
+client alone against a server built on another implementation of the
+algorithms (ring), and Kani proofs that no other scheme parses.
+
+gen builds with one commit of it, named in kernel/Cargo.toml. To try a
+change in both at once:
+
+```sh
+cargo build --config 'patch."https://github.com/chigichan24/gen-https".gen-https.path="../../gen-https"'
+```
 
 ## Speed
 

@@ -96,10 +96,6 @@ pub mod permission;
 #[path = "../../kernel/src/photo.rs"]
 pub mod photo;
 
-/// The HTTPS client's URLs: no other scheme parses.
-#[path = "../../https/src/url.rs"]
-pub mod url;
-
 #[path = "../../kernel/src/camera_tables.rs"]
 pub mod camera_tables;
 
@@ -1118,15 +1114,15 @@ mod anticipate_tests {
     }
 }
 
-#[path = "../../https/src/date.rs"]
-pub mod date;
+/// As in the kernel, for s2mpg14_rtc.rs.
+#[allow(unused_imports)]
+use gen_https::date;
 
 #[path = "../../kernel/src/s2mpg14_rtc.rs"]
 pub mod s2mpg14_rtc;
 
 #[cfg(test)]
 mod s2mpg14_rtc_tests {
-    use super::date::believable;
     use super::s2mpg14_rtc::*;
 
     #[test]
@@ -1154,16 +1150,6 @@ mod s2mpg14_rtc_tests {
         assert_eq!(unix([0, 0, 24, 0, 1, 1, 27]), None);
         assert_eq!(unix([0, 0, 0, 0, 0, 1, 27]), None);
         assert_eq!(unix([0, 0, 0, 0, 1, 13, 27]), None);
-    }
-
-    #[test]
-    fn only_dates_after_the_build() {
-        let built = 1_797_900_000;
-        assert!(believable(built, built));
-        assert!(believable(built + 86_400, built));
-        assert!(!believable(built - 1, built));
-        assert!(!believable(946_684_800, built));
-        assert!(!believable(built + 20 * 365 * 86_400, built));
     }
 }
 

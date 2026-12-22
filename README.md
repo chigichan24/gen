@@ -115,13 +115,16 @@ On a Pixel 8: see [docs/hardware.md](docs/hardware.md).
 | [docs/anticipation.md](docs/anticipation.md) | Intents gen proposes before the user asks: from notifications now, the user's own state later |
 | [docs/registry.md](docs/registry.md) | Function registries: publish what a device generated, pull it elsewhere, Lean-checked |
 | [docs/network.md](docs/network.md) | HTTPS only: how that is enforced, asked about and checked |
-| [docs/wifi.md](docs/wifi.md) | The plan for the Pixel 8's Wi-Fi chip: how a driver that works starts it |
+| [docs/wifi.md](docs/wifi.md) | The Pixel 8's Wi-Fi chip: how gen starts it, joins a network and confines it |
 | [docs/hypervisor.md](docs/hypervisor.md) | gen's EL2 hypervisor and the Android guest |
 | [docs/text.md](docs/text.md) | Text, fonts and per-language glyphs |
 | [docs/prior-art.md](docs/prior-art.md) | The research behind the design, and what was adopted or rejected |
 
 The Android guest images and the bridge that calls AppFunctions inside
 Android live in [gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions).
+The network's parts that need no hardware are crates of their own:
+[gen-https](https://github.com/chigichan24/gen-https) and
+[gen-wifi](https://github.com/chigichan24/gen-wifi).
 The demo site is built from [site/](site/) by `site/build.sh`.
 
 ## License

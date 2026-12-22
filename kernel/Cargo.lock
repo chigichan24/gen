@@ -371,6 +371,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 [[package]]
 name = "gen-https"
 version = "0.1.0"
+source = "git+https://github.com/chigichan24/gen-https?rev=7d063ff90cf99a66a5fc5c434f3399d9317fbc99#7d063ff90cf99a66a5fc5c434f3399d9317fbc99"
 dependencies = [
  "getrandom",
  "rustls",
@@ -400,6 +401,7 @@ dependencies = [
 [[package]]
 name = "gen-wifi"
 version = "0.1.0"
+source = "git+https://github.com/chigichan24/gen-wifi?rev=817ed3aaa15bb82e599d09f74795dbf625c4b3ee#817ed3aaa15bb82e599d09f74795dbf625c4b3ee"
 dependencies = [
  "aes",
  "hmac",

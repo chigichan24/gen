@@ -51,7 +51,7 @@ phone:
   pages load as before. That it really drops a frame sent unencrypted has
   not been tried: that needs a transmitter.
 
-How a join goes: gen's handshake (`wifi/`) makes the keys and the chip gets
+How a join goes: gen's handshake (gen-wifi) makes the keys and the chip gets
 only those, never the password; the chip's own supplicant is off
 (`sup_wpa` 0). Frames for the access point travel on the first ring after
 the common ones, whole, with the inner header the host adds (the firmware
@@ -87,10 +87,10 @@ without a network may not have one. The model and Cells learn neither the
 networks in reach nor the password. The password is typed on a keyboard gen
 draws ([kernel/src/keyboard.rs](../kernel/src/keyboard.rs)), is wiped from
 memory after joining, and is not stored, so gen asks again after a restart.
-Where the user taps stays out of the log meanwhile. A computer with the debug
-bridge's cable can still take a picture of the screen.
+Where the user taps stays out of the log meanwhile. The debug bridge takes
+no picture of the screen while a password is typed.
 
-[gen-wifi](../wifi) decides how to join: WPA3 if the network and the radio
+[gen-wifi](https://github.com/chigichan24/gen-wifi) decides how to join: WPA3 if the network and the radio
 can, else WPA2, always with AES. Open networks, WEP and TKIP are listed but
 cannot be joined. The crate also holds gen's half of the 4-way handshake,
 checked against recorded ones.

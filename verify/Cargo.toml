@@ -24,3 +24,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # For kernel/src/anticipate.rs, which reads the model's JSON as the kernel does.
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
+# For kernel/src/s2mpg14_rtc.rs, which counts days with it. The same commit
+# as in kernel/Cargo.toml.
+gen-https = { git = "https://github.com/chigichan24/gen-https", rev = "7d063ff90cf99a66a5fc5c434f3399d9317fbc99" }
