@@ -216,17 +216,25 @@ Steps, each checked on the phone over adb (`adb shell i2c ...`,
      one mode's record names 60 fps where the registers give 59.3. The
      init list is the one the HAL's 0x948660 returns (370 writes).
 
-   Left: the stock rate (INT DVFS and the front end's clock), and the ultra
-   wide camera.
+   - The ultra wide IMX386 is on CSIS link 0: D-PHY, four lanes on PHY
+     slave 0x1200 (reset bit 0). Its HAL mode 2016x1508 (2x2 binned)
+     arrives at its stock 1548 Mbps a lane without an error. Its colour
+     filter is RGGB. Its tables come from the same extractor
+     (`--sensor imx386`; on the zuma HAL its model-ID function, too, lacks
+     the BTI landing pad): 139 init writes and four modes, 8-bit values.
+
+   Left: the stock rate (INT DVFS and the front end's clock) for the main
+   and front cameras.
 5. Done: gen develops the frame and `camera#capture` uses the main camera
-   (and the front one, `"camera": "front"`) when no frame source is
-   connected (`kernel/src/zuma_csis.rs`,
+   (and the front and ultra wide ones, `"camera": "front"` or `"wide"`)
+   when no frame source is connected (`kernel/src/zuma_csis.rs`,
    `kernel/src/develop.rs`). The tables stay off the repository and out of
    gen's image: after each boot, `tools/camtable.py DIR` hands them over
    the debug bridge (`gn2-init.txt`, `gn2-mode.txt`, `3j1-init.txt`,
-   `3j1-mode.txt`, `zuma-dcphy.bin`), and until then a camera is not
-   offered. `adb shell camera shoot front` takes one with the front camera
-   (about 0.2 s, fixed focus). `adb shell camera shoot`
+   `3j1-mode.txt`, `imx386-init.txt`, `imx386-mode.txt`,
+   `zuma-dcphy.bin`), and until then a camera is not offered. `adb shell
+   camera shoot front|wide` takes one with the front or ultra wide camera
+   (0.2 s or 0.15 s once loaded, fixed focus). `adb shell camera shoot`
    takes a photo into the album; on the first one gen powers the sensor
    and loads its lists (a few seconds), then sets the PHY and link 1,
    lets LoCH 0 write one frame to 0x941000000, and develops it: one pixel
@@ -248,8 +256,8 @@ Steps, each checked on the phone over adb (`adb shell i2c ...`,
 
 ## Next
 
-- The Pixel 8's cameras at their stock rates, and the ultra wide camera
-  (step 4's "Left").
+- The Pixel 8's main and front cameras at their stock rates (step 4's
+  "Left"), and the ultra wide's lens.
 - Lean, where gen-camera's Functions are published: Cells that use the
   camera go to gen-registry like any other, with their proofs (see the
   registry's format). The camera Functions themselves are device Functions
