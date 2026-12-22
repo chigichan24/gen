@@ -179,6 +179,13 @@ impl Session {
         self.connected = false;
     }
 
+    /// Is something amiss if the host says nothing for long? A packet that
+    /// stopped half way, or a host that never said hello.
+    #[cfg_attr(not(feature = "board-pixel8"), allow(dead_code))]
+    pub fn waiting_for_host(&self) -> bool {
+        self.receiving() || !self.connected
+    }
+
     /// Has a packet from the host arrived in part?
     pub fn receiving(&self) -> bool {
         !self.parser.buf.is_empty()

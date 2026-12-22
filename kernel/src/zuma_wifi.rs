@@ -18,6 +18,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use sha2::Digest;
+
 use crate::wifi_proto::{self as proto, Core, Incoming, Message, Outgoing, Posted, Ram, RingInfo, Shared};
 use crate::zuma::{delay_us, wait_for};
 use crate::zuma_pcie as pcie;
@@ -899,7 +901,7 @@ pub fn command(args: &[&str]) -> String {
             "{:?}, link {}\nfiles: {}",
             w.stage,
             if pcie::alive() { "up" } else { "down" },
-            FILES.iter().zip(&w.files).map(|(n, f)| format!("{n} {}", f.len())).collect::<Vec<_>>().join(", ")
+            FILES.iter().zip(&w.files).map(|(n, f)| format!("{n} {} {}", f.len(), crate::registry::to_hex(&sha2::Sha256::digest(f)))).collect::<Vec<_>>().join(", ")
         )),
         _ => return String::from("wifi clear | cores | start | state | log"),
     };

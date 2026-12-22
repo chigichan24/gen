@@ -14,6 +14,7 @@ one, look at init.shiba.rc in the stock image and give --settings.
 """
 
 import argparse
+import hashlib
 import os
 import subprocess
 import sys
@@ -50,7 +51,7 @@ def main():
     for name, d in data.items():
         subprocess.run(adb + ["exec-in", f"wifi load {name} {len(d)}"], input=d, check=True)
         for _ in range(50):
-            if f"{name} {len(d)}" in shell("wifi", "state").replace(",", "").split("files: ")[-1]:
+            if f"{name} {len(d)} {hashlib.sha256(d).hexdigest()}" in shell("wifi", "state"):
                 break
             time.sleep(0.1)
         else:

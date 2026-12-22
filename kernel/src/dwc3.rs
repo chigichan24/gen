@@ -493,6 +493,10 @@ impl Usb {
         self.restarted = true;
     }
 
+    pub fn configured(&self) -> bool {
+        self.configured
+    }
+
     /// Has the host started over since the last call?
     pub fn restarted(&mut self) -> bool {
         core::mem::take(&mut self.restarted)

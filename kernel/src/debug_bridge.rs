@@ -134,6 +134,20 @@ impl Link {
         }
     }
 
+    /// Start the controller afresh: the host sees the phone leave and come
+    /// back.
+    #[cfg(feature = "board-pixel8")]
+    fn renew(&mut self) {
+        if let Link::Usb(u) = self {
+            if u.configured() {
+                crate::println!("debug bridge: the host went quiet; starting USB again");
+                if let Some(new) = crate::dwc3::Usb::init() {
+                    *u = new;
+                }
+            }
+        }
+    }
+
     /// Did the connection start over since the last call?
     fn restarted(&mut self) -> bool {
         match self {
@@ -144,8 +158,16 @@ impl Link {
     }
 }
 
+/// Seconds, doubled after each fresh start that did not help.
+const PATIENCE: u64 = 30;
+
 struct Bridge {
     link: Link,
+    /// When the host was last heard, and how many seconds of silence are
+    /// too many while something is expected of it.
+    heard: u64,
+    #[cfg_attr(not(feature = "board-pixel8"), allow(dead_code))]
+    patience: u64,
     session: Session,
     events: VecDeque<Event>,
     model: Rc<RefCell<Pipe>>,
@@ -287,6 +309,8 @@ pub fn init() {
     }
     let b = Bridge {
         link,
+        heard: counter().0,
+        patience: PATIENCE,
         session: Session::new(&banner),
         events: VecDeque::new(),
         model: Rc::new(RefCell::new(Pipe::default())),
@@ -331,6 +355,17 @@ pub fn service() {
         }
         if !incoming.is_empty() {
             last = counter().0;
+            b.heard = last;
+            b.patience = PATIENCE;
+        }
+        // Without a working bridge only the phone's buttons are left, so
+        // when it seems dead, try a fresh start, less and less often.
+        #[cfg(feature = "board-pixel8")]
+        if b.session.waiting_for_host() && counter().0 - b.heard > b.patience * freq {
+            b.session.reset();
+            b.link.renew();
+            b.heard = counter().0;
+            b.patience = (b.patience * 2).min(900);
         }
         let mut commands = Commands { events: &mut b.events, model: &b.model, camera: &b.camera, net: &b.net };
         if incoming.is_empty() {
