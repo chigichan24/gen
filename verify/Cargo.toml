@@ -21,5 +21,6 @@ board-pixel8 = []
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [dependencies]
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # For kernel/src/anticipate.rs, which reads the model's JSON as the kernel does.
 serde_json = { version = "1", default-features = false, features = ["alloc"] }

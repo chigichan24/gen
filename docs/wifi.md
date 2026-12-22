@@ -13,6 +13,28 @@ Line numbers are for its head, `83c80f8870fe`, in
 facts (addresses, layouts, order) and writes its own code. What is said here
 is read from that source; gen has measured only what hardware.md says.
 
+## What the user sees
+
+![Networks, and gen's keyboard](images/wifi-password.png)
+
+Home has a Wi-Fi button where there is a radio. It opens gen's own screen
+([kernel/src/wifi.rs](../kernel/src/wifi.rs)), which needs no model: a phone
+without a network may not have one. The model and Cells learn neither the
+networks in reach nor the password. The password is typed on a keyboard gen
+draws ([kernel/src/keyboard.rs](../kernel/src/keyboard.rs)), is wiped from
+memory after joining, and is not stored, so gen asks again after a restart.
+Where the user taps stays out of the log meanwhile. A computer with the debug
+bridge's cable can still take a picture of the screen.
+
+[gen-wifi](../wifi) decides how to join: WPA3 if the network and the radio
+can, else WPA2, always with AES. Open networks, WEP and TKIP are listed but
+cannot be joined. The crate also holds gen's half of the 4-way handshake,
+checked against recorded ones.
+
+`tools/wifi_check.py` runs the screen on QEMU with a radio that pretends:
+it types a wrong and the right password, then searches the log, what the
+model was sent and all of the machine's memory for it.
+
 ## Before anything: memory
 
 Every step from "rings" on needs the chip to write to gen's memory, and

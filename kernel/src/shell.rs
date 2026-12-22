@@ -44,7 +44,7 @@ pub fn run(
     let restored = saved_surface.is_some_and(|s| renderer.apply(&s).is_ok());
     if restored {
         crate::println!("gen: store: restored the last screen");
-    } else if let Err(e) = renderer.apply(HOME) {
+    } else if let Err(e) = renderer.apply(&home()) {
         crate::println!("gen: bad home surface: {e}");
     }
     draw(&mut renderer, &mut gpu);
@@ -87,6 +87,12 @@ pub fn run(
         }
         if let Some((x, y)) = tap {
             if let Some(action) = renderer.tap(x, y) {
+                if opens_wifi(&action) {
+                    let ja = generator.as_ref().is_some_and(Generator::japanese);
+                    crate::wifi::open(&mut gpu, &mut input, ja);
+                    draw(&mut renderer, &mut gpu);
+                    continue;
+                }
                 crate::println!("action: {action}");
                 intent = Some(Intent::Action(action));
             }
@@ -129,6 +135,31 @@ pub fn run(
             }
         }
     }
+}
+
+/// The home screen, with a way to Wi-Fi where there is a radio: without a
+/// network a phone may have no model to ask.
+fn home() -> String {
+    if !crate::wifi::available() {
+        return String::from(HOME);
+    }
+    HOME.replace("\"s3\",\"hint\"", "\"s3\",\"wifi\",\"hint\"").replace(
+        "\n  ]}}",
+        &alloc::format!(
+            r#",
+    {{"id":"wifi","component":"Button","child":"wifi_label","action":{{"event":{{"name":"{}"}}}}}},
+    {{"id":"wifi_label","component":"Text","text":"Wi-Fi"}}
+  ]}}}}"#,
+            crate::wifi::OPEN
+        ),
+    )
+}
+
+/// Is `action` a tap on a Wi-Fi button? It opens gen's own screen and goes
+/// to no model.
+fn opens_wifi(action: &str) -> bool {
+    let action: serde_json::Value = serde_json::from_str(action).unwrap_or_default();
+    crate::wifi::available() && action["action"]["name"] == crate::wifi::OPEN
 }
 
 fn draw(renderer: &mut Renderer, gpu: &mut Gpu) {

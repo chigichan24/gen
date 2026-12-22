@@ -26,12 +26,12 @@ use crate::a2ui_process::{Catalog, Validation, BASIC_CATALOG_ID};
 use crate::font::Lang;
 use crate::gfx::{wrap, Canvas, Style};
 
-const BACKGROUND: u32 = 0xf7f7f5;
-const INK: u32 = 0x1f1f1f;
-const QUIET: u32 = 0x6b6b6b;
-const BORDER: u32 = 0xd0d0d0;
-const ACCENT: u32 = 0x2f6feb;
-const ON_ACCENT: u32 = 0xffffff;
+pub const BACKGROUND: u32 = 0xf7f7f5;
+pub const INK: u32 = 0x1f1f1f;
+pub const QUIET: u32 = 0x6b6b6b;
+pub const BORDER: u32 = 0xd0d0d0;
+pub const ACCENT: u32 = 0x2f6feb;
+pub const ON_ACCENT: u32 = 0xffffff;
 
 const MARGIN: u32 = 16;
 const GAP: u32 = 10;

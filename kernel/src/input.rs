@@ -4,6 +4,7 @@
 //! logical pixels.
 
 use alloc::alloc::{alloc_zeroed, Layout};
+use core::sync::atomic::AtomicBool;
 
 use crate::virtio::{Device, Queue, DEVICE_INPUT};
 
@@ -18,6 +19,10 @@ const ABS_MAX: u32 = 0x7fff;
 
 const EVENT_SIZE: usize = 8; // u16 type, u16 code, u32 value
 const BUFFERS: u16 = 64;
+
+/// Set while the screen shows a keyboard for a password: where the user
+/// taps is then what the user types, and stays out of the log.
+pub static PRIVATE: AtomicBool = AtomicBool::new(false);
 
 pub enum Input {
     Virtio(Virtio),
@@ -45,7 +50,9 @@ impl Input {
                 let fb = crate::board::FRAMEBUFFER?;
                 let (ox, oy, scale) = crate::framebuffer::fit(&fb, *width, *height);
                 let (x, y) = (px.checked_sub(ox)? / scale, py.checked_sub(oy)? / scale);
-                crate::println!("touch: tap at {px},{py} -> {x},{y}");
+                if !PRIVATE.load(core::sync::atomic::Ordering::Relaxed) {
+                    crate::println!("touch: tap at {px},{py} -> {x},{y}");
+                }
                 (x < *width && y < *height).then_some((x, y))
             }
         }
