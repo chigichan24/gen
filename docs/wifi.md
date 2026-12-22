@@ -2,16 +2,17 @@
 
 The Pixel 8's Wi-Fi chip is a BCM4398 (PCI 14e4:4444, revision 3). gen
 brings its PCIe link up and reads its ID
-([hardware.md](hardware.md#board-notes)); nothing in gen drives the chip
-yet. This page is the plan for that: how a driver that works starts the
-same chip on a Pixel 8 Pro, step by step, with where to look.
+([hardware.md](hardware.md#board-notes)), then starts its firmware. This
+page has where that stands, and how a driver that works starts the same chip
+on a Pixel 8 Pro, step by step, with where to look.
 
 The driver is Linux's brcmfmac with the changes of
 [omamobile/linux-omamobile#187](https://github.com/omamobile/linux-omamobile/pull/187).
 Line numbers are for its head, `83c80f8870fe`, in
 `drivers/net/wireless/broadcom/brcm80211/brcmfmac/`. It is GPL: gen uses the
 facts (addresses, layouts, order) and writes its own code. What is said here
-is read from that source; gen has measured only what hardware.md says.
+is read from that source; gen has measured only what hardware.md and "Where
+it stands" below say.
 
 **Where it stands.** The driver
 ([kernel/src/zuma_wifi.rs](../kernel/src/zuma_wifi.rs); what the chip sends
