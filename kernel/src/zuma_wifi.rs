@@ -223,9 +223,7 @@ fn pool_w32(at: usize, v: u32) {
 }
 
 fn pool_read(at: usize, len: usize) -> Vec<u8> {
-    let mut v: Vec<u8> = (0..len.div_ceil(4)).flat_map(|i| pool_r32(at + i * 4).to_le_bytes()).collect();
-    v.truncate(len);
-    v
+    proto::copy(at, len, pool_r32)
 }
 
 fn word(bytes: &[u8]) -> u32 {
@@ -719,10 +717,9 @@ impl Wifi {
                         link.sent.take(id)?;
                     }
                     Message::FlowReady { ring, status } if ring == proto::FLOW.0 => {
-                        if status != 0 {
-                            return Err(format!("no ring for frames to send ({status})"));
-                        }
-                        link.flow = Flow::Ready;
+                        // Refused: there is no ring, and asking for its end
+                        // would stop the firmware from answering at all.
+                        link.flow = if status == 0 { Flow::Ready } else { Flow::None };
                     }
                     Message::FlowGone { ring, .. } if ring == proto::FLOW.0 => link.flow = Flow::None,
                     // Deep sleep: allowed.
@@ -997,6 +994,7 @@ impl Wifi {
             for e in core::mem::take(&mut self.link()?.heard) {
                 match e.code {
                     proto::EVENT_JOINED if e.status == 0 => {
+                        say("join: the access point takes gen");
                         let (peer, own) = (found.access_point, self.address);
                         let link = self.link()?;
                         link.flow_out = Outgoing::new(proto::FLOW.1);
@@ -1005,7 +1003,10 @@ impl Wifi {
                         link.flow = Flow::Asked;
                         link.send_control(|sequence| proto::create_flow(&peer, &own, FLOW as u32, sequence))?;
                         self.ring();
-                        return if self.wait(1000, |l| l.flow == Flow::Ready)? { Ok(()) } else { Err(String::from("no ring for frames to send")) };
+                        return if self.wait(1000, |l| l.flow != Flow::Asked)? && self.link()?.flow == Flow::Ready {
+                            say("join: the ring for frames is ready");
+                            Ok(())
+                        } else { Err(String::from("no ring for frames to send")) };
                     }
                     proto::EVENT_JOINED => return Err(format!("the access point does not answer or refuses (status {}, reason {})", e.status, e.reason)),
                     _ if e.lost() => return Err(format!("the access point turns gen away (status {}, reason {})", e.status, e.reason)),
@@ -1055,6 +1056,7 @@ impl Wifi {
                 }
             };
             let peer = network.access_point;
+            say("handshake: a frame from the access point is good");
             if !step.reply.is_empty() {
                 trouble = Some("the access point does not go on: is the password right?");
                 let reply = [&peer[..], &self.address, &ETHERTYPE.to_be_bytes(), &step.reply].concat();
@@ -1063,12 +1065,15 @@ impl Wifi {
                 if !self.wait(500, |l| l.sent.none_held())? {
                     return Err(String::from("a frame of the handshake is not sent"));
                 }
+                say("handshake: answered");
             }
             if let Some(k) = &step.keys.pairwise {
                 self.set("wsec_key", &*Zeroizing::new(proto::key(0, k, Some(&peer), None)))?;
+                say("handshake: the key for gen alone is in place");
             }
             for k in [&step.keys.group, &step.keys.management].into_iter().flatten() {
                 self.set("wsec_key", &*Zeroizing::new(proto::key(k.index, &k.key, None, Some(&k.counter))))?;
+                say("handshake: a key for everyone is in place");
             }
             if step.joined && !self.network.as_ref().is_some_and(|n| n.joined) {
                 self.ask(proto::AUTHORIZE, &peer, 0).map_err(|e| format!("authorize: {e}"))?;

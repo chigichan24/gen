@@ -1431,6 +1431,21 @@ mod wifi_proto_tests {
     }
 
     #[test]
+    fn copies_from_anywhere_by_whole_words() {
+        let memory: Vec<u8> = (0..64).collect();
+        for at in 0..16 {
+            for len in 0..32 {
+                let copied = copy(at, len, |a| {
+                    assert_eq!(a % 4, 0);
+                    assert!(a + 4 > at && a < at + len, "nothing outside is read");
+                    u32::from_le_bytes(memory[a..a + 4].try_into().unwrap())
+                });
+                assert_eq!(copied, memory[at..at + len]);
+            }
+        }
+    }
+
+    #[test]
     fn frames_out() {
         let frame = [&[1u8; 6][..], &[2; 6], &[0x88, 0x8e], b"hello"].concat();
         assert_eq!(outgoing(&frame, false).unwrap(), b"hello");

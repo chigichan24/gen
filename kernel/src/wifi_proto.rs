@@ -799,6 +799,20 @@ pub fn key(index: u8, key: &[u8; 16], peer: Option<&[u8; 6]>, counter: Option<&[
     v
 }
 
+/// `len` bytes from address `at`, by reads of whole words only: the pool is
+/// device memory, where the CPU takes no read across a word's boundary, and
+/// the chip puts frames where it likes.
+pub fn copy(at: usize, len: usize, mut word: impl FnMut(usize) -> u32) -> Vec<u8> {
+    let skip = at % 4;
+    let mut v = Vec::with_capacity(skip + len + 3);
+    for i in 0..(skip + len).div_ceil(4) {
+        v.extend_from_slice(&word(at - skip + i * 4).to_le_bytes());
+    }
+    v.drain(..skip);
+    v.truncate(len);
+    v
+}
+
 // --- text --------------------------------------------------------------------
 
 /// Bytes from the chip as text for the log: printable ASCII and line ends

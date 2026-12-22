@@ -38,7 +38,12 @@ How a join goes: gen's handshake (`wifi/`) makes the keys and the chip gets
 only those, never the password; the chip's own supplicant is off
 (`sup_wpa` 0). Frames for the access point travel on the first ring after
 the common ones, whole, with the inner header the host adds (the firmware
-lists `host_sfhllc` in `cap`). The last frame of the handshake must have
+lists `host_sfhllc` in `cap`). The chip puts a received frame anywhere in its
+buffer, and the pool is device memory, where a read across a word's boundary
+is an exception: the first real frame stopped gen that way, so frames are
+copied by whole words (`wifi_proto::copy`). A ring for frames that the
+firmware refuses must not be deleted, or the firmware stops answering. The
+last frame of the handshake must have
 left before its keys are installed. The request to join is `SET_SSID` (26):
 this firmware (WLC 18.2) refuses the variable `join` with -14, in the
 versioned layout from 78 to 256 bytes, though the Linux driver sends it

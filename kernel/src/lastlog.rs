@@ -7,6 +7,10 @@
 //! 64 KiB of guest RAM (`save`). The next boot prints it before anything
 //! else uses that memory (`print_saved`), so `adb shell dmesg` shows why
 //! the last boot stopped.
+//!
+//! Do not count on it: on 2026-12-22 words written to five places in RAM,
+//! this area among them, were gone after `adb reboot bootloader` and
+//! `fastboot boot`, and no log came back. The screen is the surer witness.
 
 use alloc::vec::Vec;
 

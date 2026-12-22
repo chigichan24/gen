@@ -660,7 +660,8 @@ fn panic(info: &PanicInfo) -> ! {
         static PANICKED: AtomicBool = AtomicBool::new(false);
         if !PANICKED.swap(true, Ordering::Relaxed) {
             lastlog::save();
-            debug_bridge::restart_after_panic(5);
+            // Long enough to read or photograph: the log is often lost.
+            debug_bridge::restart_after_panic(20);
         }
     }
     loop {
