@@ -443,7 +443,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   dvfs get DOMAIN..|set DOMAIN KHZ   ACPM DVFS rates (MIF 0, INT 1, INTCAM 10, CAM 12; set changes a voltage)
   pcie state|up [isolation|power|phy|link]|config   the Pixel 8's PCIe link to the Wi-Fi chip: bring it up (to a stage), read the chip's ID
   s2mpu state|test|confine   limit what the Wi-Fi chip (and the storage) can reach in memory; test tries it with storage reads (restart after it; Pixel 8)
-  wifi load NAME BYTES|clear|cores|start|state|log   the Pixel 8's Wi-Fi chip: its files from the host (tools/wifi_files.py), its cores, its firmware (Pixel 8)
+  wifi load NAME BYTES|clear|cores|start|scan|state|log   the Pixel 8's Wi-Fi chip: its files from the host (tools/wifi_files.py), its cores, its firmware (Pixel 8)
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
 

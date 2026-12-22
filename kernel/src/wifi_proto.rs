@@ -524,6 +524,142 @@ pub fn pieces(file: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
     })
 }
 
+// --- events and scans --------------------------------------------------------
+
+/// A command with a number of its own: the interface up.
+pub const UP: u32 = 2;
+
+pub const EVENT_SCAN: u32 = 69;
+/// A scan's event brings one more network.
+pub const STATUS_PARTIAL: u32 = 8;
+
+fn le16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at.checked_add(2)?)?.try_into().ok()?))
+}
+
+fn le32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+fn be32(b: &[u8], at: usize) -> Option<u32> {
+    le32(b, at).map(u32::swap_bytes)
+}
+
+/// Something the firmware reports.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    pub code: u32,
+    pub status: u32,
+    pub reason: u32,
+    pub data: Vec<u8>,
+}
+
+/// An event as it lies in its buffer: an Ethernet frame of Broadcom's own
+/// type.
+pub fn event(frame: &[u8]) -> Option<Event> {
+    const HEAD: usize = 14 + 10 + 48;
+    if frame.len() < HEAD || frame[12..14] != [0x88, 0x6C] || frame[19..22] != [0x00, 0x10, 0x18] {
+        return None;
+    }
+    let len = be32(frame, 24 + 20)? as usize;
+    Some(Event {
+        code: be32(frame, 24 + 4)?,
+        status: be32(frame, 24 + 8)?,
+        reason: be32(frame, 24 + 12)?,
+        data: frame.get(HEAD..HEAD.checked_add(len)?)?.into(),
+    })
+}
+
+const MASK: usize = 18;
+
+/// The value of `event_msgs_ext` that turns on these events and no other.
+pub fn event_mask(codes: &[u32]) -> Vec<u8> {
+    let mut v = alloc::vec![0; 4 + MASK];
+    (v[0], v[1], v[2]) = (1, 3, MASK as u8); // version, "set", length
+    for &c in codes {
+        v[4 + c as usize / 8] |= 1 << (c % 8);
+    }
+    v
+}
+
+/// The value of `escan`: listen on every channel the rules allow, and send
+/// nothing. `version` is the firmware's `scan_ver`.
+pub fn passive_scan(version: u16, id: u16) -> Result<Vec<u8>> {
+    if !(2..=4).contains(&version) {
+        return Err("the firmware scans in a way gen does not know");
+    }
+    let mut v = Vec::new();
+    v.extend_from_slice(&(version as u32).to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes()); // start
+    v.extend_from_slice(&id.to_le_bytes());
+    v.extend_from_slice(&version.to_le_bytes());
+    let len: u16 = if version == 4 { 76 } else { 72 };
+    v.extend_from_slice(&len.to_le_bytes());
+    v.extend_from_slice(&[0; 36]); // any name
+    v.extend_from_slice(&[0xFF; 6]); // any access point
+    v.extend_from_slice(&[2, 0]); // any kind
+    v.extend_from_slice(&1u32.to_le_bytes()); // passive
+    if version == 4 {
+        v.extend_from_slice(&[0; 4]);
+    }
+    v.extend_from_slice(&[0xFF; 16]); // probes and times: the firmware's own
+    v.extend_from_slice(&[0; 4]); // no list of channels
+    Ok(v)
+}
+
+/// A network the chip heard.
+#[derive(Clone, PartialEq)]
+pub struct Heard {
+    pub ssid: Vec<u8>,
+    pub access_point: [u8; 6],
+    pub channel: u16,
+    /// 2, 5 or 6 GHz.
+    pub band: u8,
+    pub signal: i8,
+    /// The body of its RSN element.
+    pub rsn: Option<Vec<u8>>,
+}
+
+/// The network in a scan's event.
+pub fn heard(data: &[u8]) -> Option<Heard> {
+    const HEAD: usize = 12;
+    let all = le32(data, 0)? as usize;
+    if le16(data, 10)? != 1 || all < HEAD {
+        return None;
+    }
+    let b = data.get(HEAD..all)?;
+    if !matches!(le32(b, 0)?, 109 | 114) || le32(b, 4)? as usize != b.len() || b.len() < 126 {
+        return None;
+    }
+    let name = b[18] as usize;
+    if name > 32 {
+        return None;
+    }
+    let place = le16(b, 72)?;
+    let from = le16(b, 116)? as usize;
+    let mut rest = b.get(from..from.checked_add(le32(b, 120)? as usize)?)?;
+    let mut rsn = None;
+    while let [kind, len, after @ ..] = rest {
+        let Some(body) = after.get(..*len as usize) else { break };
+        if *kind == 48 && rsn.is_none() {
+            rsn = Some(body.to_vec());
+        }
+        rest = &after[body.len()..];
+    }
+    Some(Heard {
+        ssid: b[19..19 + name].to_vec(),
+        access_point: b[8..14].try_into().ok()?,
+        channel: if b[88] != 0 { b[88] } else { place as u8 } as u16,
+        band: match place >> 14 {
+            0 => 2,
+            3 => 5,
+            _ => 6,
+        },
+        signal: (le16(b, 78)? as i16).clamp(-128, 0) as i8,
+        rsn,
+    })
+}
+
 // --- text --------------------------------------------------------------------
 
 /// Bytes from the chip as text for the log: printable ASCII and line ends

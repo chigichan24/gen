@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 
 use sha2::Digest;
 
-use crate::wifi_proto::{self as proto, Core, Incoming, Message, Outgoing, Posted, Ram, RingInfo, Shared};
+use crate::wifi_proto::{self as proto, Core, Heard, Incoming, Message, Outgoing, Posted, Ram, RingInfo, Shared};
 use crate::zuma::{delay_us, wait_for};
 use crate::zuma_pcie as pcie;
 use crate::zuma_s2mpu::{POOL, POOL_SIZE};
@@ -93,6 +93,11 @@ const _: () = {
     assert!(RECEIVE + RECEIVE_BUFFERS * RECEIVE_BUFFER <= POOL + POOL_SIZE);
 };
 
+/// Whose rules for the air: the name twice, around the rules' revision
+/// (-1: the newest). This phone was sold in Japan (`tools/wifi_files.py`).
+const COUNTRY: [u8; 12] = *b"JP\0\0\xFF\xFF\xFF\xFFJP\0\0";
+const SCAN_SECONDS: u64 = 20;
+
 const FILES: [&str; 4] = ["firmware", "settings", "clm", "txcap"];
 const MAX_FILE: usize = 3 * 1024 * 1024;
 
@@ -117,6 +122,8 @@ struct Link {
     replies: Posted,
     receive: Posted,
     transaction: u16,
+    /// Reports from the firmware that nobody has looked at.
+    heard: Vec<proto::Event>,
 }
 
 struct Wifi {
@@ -574,6 +581,7 @@ impl Wifi {
             replies: Posted::new(1 + CONTROL_BUFFERS as u32, CONTROL_BUFFERS),
             receive: Posted::new(1 + 2 * CONTROL_BUFFERS as u32, RECEIVE_BUFFERS.min(shared.receive_buffers as usize)),
             transaction: 0,
+            heard: Vec::new(),
         });
         dsb();
         self.write(if shared.second_doorbells() { SECOND_DOORBELL_READY } else { DOORBELL_READY }, 0x1234_5678);
@@ -625,6 +633,8 @@ impl Wifi {
                         if len as usize > CONTROL_BUFFER {
                             return Err(String::from("an event longer than its buffer"));
                         }
+                        let event = proto::event(&pool_read(EVENTS + place * CONTROL_BUFFER, len as usize));
+                        link.heard.extend(event.filter(|_| link.heard.len() < 256));
                         link.post_control(true, id, place)?;
                         posted = true;
                     }
@@ -720,8 +730,57 @@ impl Wifi {
         }
         let rules = self.get("clmver", 256)?;
         say(&format!("rules: {}", proto::text(&rules).trim().replace('\n', ", ")));
+        self.set("country", &COUNTRY).or_else(|e| {
+            // The firmware's own choice is the narrow one for anywhere.
+            say(&format!("{e}; the firmware's own rules stay"));
+            Ok::<(), String>(())
+        })?;
+        let country = self.get("country", 12)?;
+        say(&format!("country: {}", proto::text(&country)));
+        self.set("event_msgs_ext", &proto::event_mask(&[proto::EVENT_SCAN]))?;
+        self.ask(proto::UP, &[], 0).map_err(|e| format!("up: {e}"))?;
         self.stage = Stage::Running;
         Ok(())
+    }
+
+    /// Listen on every channel, sending nothing.
+    fn scan(&mut self) -> Result<Vec<Heard>> {
+        if self.stage != Stage::Running {
+            return Err(String::from("the firmware does not run (`wifi start` first)"));
+        }
+        let version = self.get("scan_ver", 6)?;
+        let version = match version[..] {
+            [_, _, _, _, low, high] => u16::from_le_bytes([low, high]),
+            _ => return Err(String::from("no scan version")),
+        };
+        self.link.as_mut().ok_or("no firmware runs")?.heard.clear();
+        self.set("escan", &proto::passive_scan(version, 1)?)?;
+        let end = crate::zuma::counter() + SCAN_SECONDS * crate::zuma::frequency();
+        let mut found: Vec<Heard> = Vec::new();
+        let mut odd = 0;
+        loop {
+            self.look()?;
+            let events = core::mem::take(&mut self.link.as_mut().ok_or("no firmware runs")?.heard);
+            for e in events.iter().filter(|e| e.code == proto::EVENT_SCAN) {
+                if e.status != proto::STATUS_PARTIAL {
+                    say(&format!("scan done (version {version}, status {}, {} networks, {odd} not understood)", e.status, found.len()));
+                    return if e.status == 0 { Ok(found) } else { Err(format!("the scan ends with status {}", e.status)) };
+                }
+                let Some(h) = proto::heard(&e.data) else {
+                    odd += 1;
+                    continue;
+                };
+                match found.iter().position(|f| f.access_point == h.access_point && f.band == h.band) {
+                    Some(i) if found[i].signal < h.signal => found[i] = h,
+                    None if found.len() < 256 => found.push(h),
+                    _ => {}
+                }
+            }
+            if crate::zuma::counter() > end {
+                return Err(format!("the scan does not end ({} networks so far)", found.len()));
+            }
+            delay_us(1_000);
+        }
     }
 
     /// The end of the firmware's own log.
@@ -886,7 +945,7 @@ pub fn let_go() {
     w.stage = Stage::Broken;
 }
 
-/// `wifi clear | cores | start | state | log`.
+/// `wifi clear | cores | start | scan | state | log`.
 pub fn command(args: &[&str]) -> String {
     let w = wifi();
     let result = match args {
@@ -896,6 +955,17 @@ pub fn command(args: &[&str]) -> String {
         }
         ["cores"] => w.up(Stage::Halted).map(|_| String::from("the chip is halted; its cores are in dmesg")),
         ["start"] => w.up(Stage::Running).map(|_| String::from("the firmware runs; see dmesg")),
+        // Counts only: names and addresses of networks stay on the phone.
+        ["scan"] => w.scan().map(|found| {
+            let bands = [2, 5, 6].map(|band| {
+                let signals: Vec<i8> = found.iter().filter(|f| f.band == band).map(|f| f.signal).collect();
+                match (signals.iter().min(), signals.iter().max()) {
+                    (Some(low), Some(high)) => format!("{band} GHz: {}, {low} to {high} dBm", signals.len()),
+                    _ => format!("{band} GHz: 0"),
+                }
+            });
+            format!("{} access points\n{}", found.len(), bands.join("\n"))
+        }),
         ["log"] => w.log(),
         ["state"] => Ok(format!(
             "{:?}, link {}\nfiles: {}",
@@ -903,7 +973,7 @@ pub fn command(args: &[&str]) -> String {
             if pcie::alive() { "up" } else { "down" },
             FILES.iter().zip(&w.files).map(|(n, f)| format!("{n} {} {}", f.len(), crate::registry::to_hex(&sha2::Sha256::digest(f)))).collect::<Vec<_>>().join(", ")
         )),
-        _ => return String::from("wifi clear | cores | start | state | log"),
+        _ => return String::from("wifi clear | cores | start | scan | state | log"),
     };
     result.unwrap_or_else(|e| format!("wifi: {e}"))
 }

@@ -1375,6 +1375,87 @@ mod wifi_proto_tests {
         assert_eq!(variable("ver", b"x"), b"ver\0x");
     }
 
+    fn event_frame(code: u32, status: u32, len: u32, data: &[u8]) -> Vec<u8> {
+        let mut f = vec![0; 72];
+        f[12..14].copy_from_slice(&[0x88, 0x6c]);
+        f[19..22].copy_from_slice(&[0, 0x10, 0x18]);
+        f[28..32].copy_from_slice(&code.to_be_bytes());
+        f[32..36].copy_from_slice(&status.to_be_bytes());
+        f[44..48].copy_from_slice(&len.to_be_bytes());
+        f.extend_from_slice(data);
+        f
+    }
+
+    #[test]
+    fn events() {
+        let f = event_frame(69, 8, 3, b"abcd");
+        assert_eq!(event(&f), Some(Event { code: 69, status: 8, reason: 0, data: b"abc".to_vec() }));
+        assert_eq!(event(&event_frame(69, 8, 5, b"abcd")), None);
+        assert_eq!(event(&event_frame(69, 8, u32::MAX, b"abcd")), None);
+        assert!((0..72).all(|n| event(&f[..n]).is_none()));
+        assert_eq!(event_mask(&[0, 69])[..], [1, 3, 18, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1 << 5, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn scan_request_is_passive() {
+        for (version, len) in [(2, 72), (3, 72), (4, 76)] {
+            let v = passive_scan(version, 7).unwrap();
+            assert_eq!(v.len(), 8 + len);
+            assert_eq!(u16::from_le_bytes([v[10], v[11]]) as usize, len);
+            assert_eq!(v[8 + 48..8 + 52], [1, 0, 0, 0]);
+            assert_eq!(v[v.len() - 4..], [0; 4]);
+        }
+        assert!(passive_scan(1, 7).is_err() && passive_scan(5, 7).is_err());
+    }
+
+    fn network(elements: &[u8]) -> Vec<u8> {
+        let mut b = vec![0; 128];
+        b[..4].copy_from_slice(&114u32.to_le_bytes());
+        b[4..8].copy_from_slice(&(128 + elements.len() as u32).to_le_bytes());
+        b[8..14].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+        b[18] = 3;
+        b[19..22].copy_from_slice(b"abc");
+        b[72..74].copy_from_slice(&0xd024u16.to_le_bytes());
+        b[78..80].copy_from_slice(&(-60i16).to_le_bytes());
+        b[88] = 36;
+        b[116] = 128;
+        b[120..124].copy_from_slice(&(elements.len() as u32).to_le_bytes());
+        b.extend_from_slice(elements);
+        let mut d = (12 + b.len() as u32).to_le_bytes().to_vec();
+        d.extend_from_slice(&[0, 0, 0, 0, 7, 0, 1, 0]);
+        d.extend_from_slice(&b);
+        d
+    }
+
+    #[test]
+    fn networks() {
+        let d = network(&[0, 1, 9, 48, 2, 1, 0, 48, 1, 5]);
+        let h = heard(&d).unwrap();
+        assert_eq!((h.ssid.as_slice(), h.channel, h.band, h.signal, h.rsn), (&b"abc"[..], 36, 5, -60, Some(vec![1, 0])));
+        // An element that runs over the end is dropped.
+        assert_eq!(heard(&network(&[48, 9, 1, 0])).unwrap().rsn, None);
+        assert_eq!(heard(&network(&[48])).unwrap().rsn, None);
+        assert!((0..d.len()).all(|n| heard(&d[..n]).is_none()));
+        // Any byte wrong, in any way: no panic.
+        for i in 0..d.len() {
+            for v in 0..=255 {
+                let mut e = d.clone();
+                e[i] = v;
+                if let Some(h) = heard(&e) {
+                    assert!(h.ssid.len() <= 32);
+                }
+            }
+        }
+        for at in [0, 16, 12 + 116, 12 + 120] {
+            let mut e = d.clone();
+            e[at..at + 4].fill(0xff);
+            assert!(heard(&e).is_none());
+        }
+        let mut long = d.clone();
+        long[12 + 18] = 33;
+        assert!(heard(&long).is_none());
+    }
+
     #[test]
     fn log_text_hides_addresses() {
         assert_eq!(text(b"mac 02:1A:11:22:33:44\r\n\x1b[1mok\0"), "mac 02:1A:11:xx:xx:xx\n[1mok");
