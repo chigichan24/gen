@@ -365,6 +365,11 @@ pub fn power_main() -> Result<String, String> {
     power_checked(&SENSORS[1], "reg 0x0000: [08, ef")
 }
 
+/// Power the ultra wide camera (`zuma_csis`), the IMX386.
+pub fn power_wide() -> Result<String, String> {
+    power_checked(&SENSORS[0], "reg 0x0016: [03, 86")
+}
+
 /// Power the front camera (`zuma_csis`), the 3J1.
 pub fn power_front() -> Result<String, String> {
     power_checked(&SENSORS[2], "reg 0x0000: [30, a1")

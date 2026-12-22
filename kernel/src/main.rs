@@ -387,6 +387,13 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
             ready: zuma_csis::ready_front,
             shoot: zuma_csis::shoot_front,
         },
+        camera::Builtin {
+            id: "wide",
+            name: "Ultra wide camera",
+            facing: "back",
+            ready: zuma_csis::ready_wide,
+            shoot: zuma_csis::shoot_wide,
+        },
     ] {
         camera::add_builtin(function::registry(), camera);
     }

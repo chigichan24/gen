@@ -1,14 +1,15 @@
 //! The Pixel 8's cameras as frame sources inside gen (docs/camera.md,
 //! "Pixel 8: the phone's own cameras", steps 4 and 5): the main GN2 on I2C
 //! bus 1 with its C-PHY on CSIS link 1, the front 3J1 on bus 2 with its
-//! D-PHY on link 6, the ISP front end's CSIS core writing RAW10 frames to
+//! D-PHY on link 6, the ultra wide IMX386 on bus 3 with its D-PHY on link
+//! 0, the ISP front end's CSIS core writing RAW10 frames to
 //! memory through LoCH 0, and `develop` turning one into a photo. The order
 //! is the one `tools/csis_bringup.py` found on the phone.
 //!
 //! The sensors' register lists and the PHY's settings are Google's and are
 //! not in this repository: `tools/camtable.py` hands them over the debug
 //! bridge (`camtable put`) into `TABLES`, as "gn2-init", "gn2-mode",
-//! "3j1-init", "3j1-mode" and "dcphy". A camera whose tables are missing
+//! "3j1-init", "3j1-mode", "imx386-init", "imx386-mode" and "dcphy". A camera whose tables are missing
 //! is not offered.
 //!
 //! Bring-up limits, all measured: ABL leaves the ISP front end's NOC at
@@ -23,7 +24,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 
 use crate::camera_tables::{self, Item, PhySection, Tables};
-use crate::develop::{self, Raw10};
+use crate::develop::{self, Cfa, Raw10};
 use crate::zuma::{delay_us, wait_for};
 
 fn r32(addr: usize) -> u32 {
@@ -70,6 +71,16 @@ pub fn ready_front() -> bool {
 /// A photo from the main camera (`shoot`).
 pub fn shoot_main(max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32, Vec<u8>), String> {
     shoot(MAIN, max_w, max_h, log)
+}
+
+/// Can the ultra wide camera take a photo?
+pub fn ready_wide() -> bool {
+    ready_cam(WIDE)
+}
+
+/// A photo from the ultra wide camera (`shoot`).
+pub fn shoot_wide(max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32, u32, Vec<u8>), String> {
+    shoot(WIDE, max_w, max_h, log)
 }
 
 /// A photo from the front camera (`shoot`).
@@ -388,6 +399,9 @@ struct Cam {
     mode: &'static str,
     /// Written after the mode, before each stream.
     overrides: &'static [(u16, u16)],
+    /// 8-bit registers (Sony), not 16-bit ones with a page (Samsung)?
+    val8: bool,
+    cfa: Cfa,
     link: usize,
     phy: Phy,
     /// Msps a trio, or Mbps a lane.
@@ -401,7 +415,8 @@ struct Cam {
 
 const MAIN: usize = 0;
 const FRONT: usize = 1;
-const CAMS: [Cam; 2] = [
+const WIDE: usize = 2;
+const CAMS: [Cam; 3] = [
     // The GN2: the HAL's 4080x3072 mode, then no PDAF lines (0x0720), no
     // embedded data (0x0118; the link's channel takes DT 0x2b only), the
     // output clock at a quarter (0x0312) with lines four times as long
@@ -416,6 +431,8 @@ const CAMS: [Cam; 2] = [
         init: "gn2-init",
         mode: "gn2-mode",
         overrides: &[(0x0720, 0), (0x0118, 0), (0x0312, 2), (0x0342, 0x62C0), (0x0202, 0x2800)],
+        val8: false,
+        cfa: Cfa::Grbg,
         link: 1,
         phy: Phy::C { trios: 3 },
         rate: 450,
@@ -436,6 +453,8 @@ const CAMS: [Cam; 2] = [
         init: "3j1-init",
         mode: "3j1-mode",
         overrides: &[(0x0118, 0), (0x0312, 2), (0x0342, 0x2CA0), (0x0202, 0x0900)],
+        val8: false,
+        cfa: Cfa::Grbg,
         link: 6,
         phy: Phy::D { lanes: 4, slave: 0x3100, partner: 0x3600, reset: (1 << 5) | (1 << 6) },
         rate: 832,
@@ -443,12 +462,33 @@ const CAMS: [Cam; 2] = [
         power: crate::zuma_camera::power_front,
         lens: false,
     },
+    // The IMX386: the HAL's 2016x1508 binned mode as it is (D-PHY, four
+    // lanes, 1548 Mbps; measured: no overrun at this size). Its lens driver
+    // (i2c3 0x0f) is left alone: at rest it is focused far enough.
+    Cam {
+        id: "wide",
+        bus: "3",
+        addr: 0x1A,
+        width: 2016,
+        height: 1508,
+        init: "imx386-init",
+        mode: "imx386-mode",
+        overrides: &[],
+        val8: true,
+        cfa: Cfa::Rggb,
+        link: 0,
+        phy: Phy::D { lanes: 4, slave: 0x1200, partner: 0, reset: 1 << 0 },
+        rate: 1548,
+        epd: false,
+        power: crate::zuma_camera::power_wide,
+        lens: false,
+    },
 ];
 
 /// The camera the functions below work on (`select`).
 static mut CURRENT: usize = MAIN;
 /// Has each camera's sensor been powered and loaded?
-static mut LOADED: [bool; 2] = [false; 2];
+static mut LOADED: [bool; 3] = [false; 3];
 
 fn cam() -> &'static Cam {
     // SAFETY: as in `tables`.
@@ -481,6 +521,7 @@ fn run_table(name: &str) -> Result<usize, String> {
     let items = camera_tables::sensor_items(tables().get(name).ok_or_else(|| format!("no table {name}"))?)?;
     for item in &items {
         match *item {
+            Item::Write { reg, value } if cam().val8 => write8(reg, value as u8)?,
             Item::Write { reg, value } => write16(reg, value)?,
             Item::WaitUs(us) => delay_us(us as u64),
         }
@@ -496,7 +537,9 @@ fn sensor_on(log: &mut Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     log.push((cam().power)()?);
-    write16(0xFCFC, 0x4000)?;
+    if !cam().val8 {
+        write16(0xFCFC, 0x4000)?;
+    }
     for name in [cam().init, cam().mode] {
         log.push(format!("{name}: {} items", run_table(name)?));
     }
@@ -559,7 +602,7 @@ fn lens_move(pos: u16) -> Result<(), String> {
 /// The camera's frame as the WDMA lays it out.
 fn raw() -> Raw10 {
     let c = cam();
-    Raw10 { width: c.width, height: c.height, stride: (c.width * 10 / 8).div_ceil(64) * 64, cfa: develop::Cfa::Grbg }
+    Raw10 { width: c.width, height: c.height, stride: (c.width * 10 / 8).div_ceil(64) * 64, cfa: c.cfa }
 }
 
 fn frame_len() -> u64 {
@@ -585,7 +628,9 @@ fn setup(log: &mut Vec<String>) -> Result<(), String> {
     }
     sensor_on(log)?;
     write8(0x0100, 0)?;
-    write16(0xFCFC, 0x4000)?;
+    if !cam().val8 {
+        write16(0xFCFC, 0x4000)?;
+    }
     for &(reg, value) in cam().overrides {
         write16(reg, value)?;
     }
@@ -752,7 +797,8 @@ pub fn camera_command(args: &[&str]) -> String {
             let i = match args.get(1) {
                 None | Some(&"main") => MAIN,
                 Some(&"front") => FRONT,
-                Some(_) => return String::from("camera shoot [main|front]"),
+                Some(&"wide") => WIDE,
+                Some(_) => return String::from("camera shoot [main|front|wide]"),
             };
             let mut log = Vec::new();
             let r = shoot(i, crate::photo::MAX_WIDTH, crate::photo::MAX_HEIGHT, &mut log)
@@ -800,13 +846,14 @@ pub fn camera_command(args: &[&str]) -> String {
             log.join("\n")
         }
         ["state"] | [] => format!(
-            "main {}, front {}; lens {:?}; focus {:?}",
+            "main {}, front {}, wide {}; lens {:?}; focus {:?}",
             if ready_main() { "ready" } else { "tables missing" },
             if ready_front() { "ready" } else { "tables missing" },
+            if ready_wide() { "ready" } else { "tables missing" },
             // SAFETY: as in `tables`.
             unsafe { LENS_AT },
             unsafe { FOCUS }
         ),
-        _ => String::from("camera shoot [main|front]|focus N|auto|sweep STEP|burst N|state"),
+        _ => String::from("camera shoot [main|front|wide]|focus N|auto|sweep STEP|burst N|state"),
     }
 }
