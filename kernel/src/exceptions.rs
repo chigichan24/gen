@@ -2,7 +2,8 @@
 //!
 //! When the CPU takes an exception (a fault, a system call from EL0, or an
 //! interrupt), it jumps to an entry in this table. Each entry saves every
-//! general-purpose register into a `TrapFrame` on the stack and calls Rust.
+//! general-purpose register into a `TrapFrame` on the stack, the FP/SIMD
+//! registers below it, and calls Rust.
 
 use core::arch::{asm, global_asm};
 
@@ -100,7 +101,51 @@ exception_vectors:
     VECTOR 15
 
 exception_tail:
+    // The handler is Rust, which uses FP/SIMD registers as it likes, and so
+    // does the kernel code it interrupted (TLS above all): keep them.
+    sub     sp, sp, #(34 * 16)
+    stp     q0, q1, [sp, #(0 * 16)]
+    stp     q2, q3, [sp, #(2 * 16)]
+    stp     q4, q5, [sp, #(4 * 16)]
+    stp     q6, q7, [sp, #(6 * 16)]
+    stp     q8, q9, [sp, #(8 * 16)]
+    stp     q10, q11, [sp, #(10 * 16)]
+    stp     q12, q13, [sp, #(12 * 16)]
+    stp     q14, q15, [sp, #(14 * 16)]
+    stp     q16, q17, [sp, #(16 * 16)]
+    stp     q18, q19, [sp, #(18 * 16)]
+    stp     q20, q21, [sp, #(20 * 16)]
+    stp     q22, q23, [sp, #(22 * 16)]
+    stp     q24, q25, [sp, #(24 * 16)]
+    stp     q26, q27, [sp, #(26 * 16)]
+    stp     q28, q29, [sp, #(28 * 16)]
+    stp     q30, q31, [sp, #(30 * 16)]
+    mrs     x9, fpsr
+    mrs     x10, fpcr
+    str     x9,       [sp, #512]
+    str     x10,      [sp, #520]
     bl      handle_exception
+    ldr     x9,       [sp, #512]
+    ldr     x10,      [sp, #520]
+    msr     fpsr, x9
+    msr     fpcr, x10
+    ldp     q0, q1, [sp, #(0 * 16)]
+    ldp     q2, q3, [sp, #(2 * 16)]
+    ldp     q4, q5, [sp, #(4 * 16)]
+    ldp     q6, q7, [sp, #(6 * 16)]
+    ldp     q8, q9, [sp, #(8 * 16)]
+    ldp     q10, q11, [sp, #(10 * 16)]
+    ldp     q12, q13, [sp, #(12 * 16)]
+    ldp     q14, q15, [sp, #(14 * 16)]
+    ldp     q16, q17, [sp, #(16 * 16)]
+    ldp     q18, q19, [sp, #(18 * 16)]
+    ldp     q20, q21, [sp, #(20 * 16)]
+    ldp     q22, q23, [sp, #(22 * 16)]
+    ldp     q24, q25, [sp, #(24 * 16)]
+    ldp     q26, q27, [sp, #(26 * 16)]
+    ldp     q28, q29, [sp, #(28 * 16)]
+    ldp     q30, q31, [sp, #(30 * 16)]
+    add     sp, sp, #(34 * 16)
     RESTORE_REGS
     eret
 "#
@@ -149,6 +194,20 @@ extern "C" fn handle_exception(frame: &mut TrapFrame, index: u64) {
         return;
     }
 
+    // `fp_self_test`: use registers the interrupted code was using.
+    if kind == 0 && class == 0x3c && esr & 0xffff == FP_TEST_BRK {
+        // SAFETY: clears registers this function may clobber.
+        unsafe {
+            asm!(
+                "movi v0.2d, #0", "movi v7.2d, #0", "movi v8.2d, #0", "movi v15.2d, #0",
+                "movi v16.2d, #0", "movi v23.2d, #0", "movi v31.2d, #0",
+                out("v0") _, out("v7") _, out("v8") _, out("v15") _, out("v16") _, out("v23") _, out("v31") _,
+            );
+        }
+        frame.elr += 4;
+        return;
+    }
+
     // BRK from the kernel: report it and step over the instruction.
     if kind == 0 && class == 0x3c {
         crate::println!(
@@ -164,4 +223,44 @@ extern "C" fn handle_exception(frame: &mut TrapFrame, index: u64) {
         "unhandled {} exception from {}: ESR={esr:#x} (class {class:#x}) ELR={:#x} FAR={far:#x}",
         KINDS[kind], ORIGINS[origin], frame.elr
     );
+}
+
+/// The breakpoint whose handler overwrites FP/SIMD registers on purpose.
+const FP_TEST_BRK: u64 = 43;
+
+/// Check that exceptions, interrupts included, leave the FP/SIMD registers
+/// of the code they interrupt alone: fill some, take an exception that
+/// overwrites them, and compare. A TLS key that changed while it was in a
+/// register would be hard to find any other way.
+pub fn fp_self_test() {
+    for round in 0..3u32 {
+        let changed: u64;
+        // SAFETY: uses only the registers declared here; the handler steps
+        // over the breakpoint.
+        unsafe {
+            asm!(
+                "dup v0.2d, {p}", "dup v7.2d, {p}", "dup v8.2d, {p}", "dup v15.2d, {p}",
+                "dup v16.2d, {p}", "dup v23.2d, {p}", "dup v31.2d, {p}",
+                "brk #{brk}",
+                "mov {c}, #0",
+                "dup v1.2d, {p}",
+                "eor v0.16b, v0.16b, v1.16b", "eor v7.16b, v7.16b, v1.16b",
+                "eor v8.16b, v8.16b, v1.16b", "eor v15.16b, v15.16b, v1.16b",
+                "eor v16.16b, v16.16b, v1.16b", "eor v23.16b, v23.16b, v1.16b",
+                "eor v31.16b, v31.16b, v1.16b",
+                "orr v0.16b, v0.16b, v7.16b", "orr v0.16b, v0.16b, v8.16b",
+                "orr v0.16b, v0.16b, v15.16b", "orr v0.16b, v0.16b, v16.16b",
+                "orr v0.16b, v0.16b, v23.16b", "orr v0.16b, v0.16b, v31.16b",
+                "umov {t}, v0.d[0]", "orr {c}, {c}, {t}",
+                "umov {t}, v0.d[1]", "orr {c}, {c}, {t}",
+                p = in(reg) 0x5a5a_0f0f_3c3c_9696u64.rotate_left(round * 7),
+                brk = const FP_TEST_BRK,
+                c = out(reg) changed,
+                t = out(reg) _,
+                out("v0") _, out("v1") _, out("v7") _, out("v8") _, out("v15") _,
+                out("v16") _, out("v23") _, out("v31") _,
+            );
+        }
+        assert_eq!(changed, 0, "FP self-test: an exception changed the kernel's registers");
+    }
 }
