@@ -409,8 +409,8 @@ struct Cam {
     /// Does it end packets with LRTE delimiters?
     epd: bool,
     power: fn() -> Result<String, String>,
-    /// Has it a focus lens (`LENS`)?
-    lens: bool,
+    /// Its focus lens's driver on the same bus, if it has one (`lens_move`).
+    lens: Option<u8>,
 }
 
 const MAIN: usize = 0;
@@ -438,7 +438,7 @@ const CAMS: [Cam; 3] = [
         rate: 450,
         epd: true,
         power: crate::zuma_camera::power_main,
-        lens: true,
+        lens: Some(0x0C),
     },
     // The 3J1: the HAL's 1920x1368 binned mode (D-PHY, four lanes, 1665
     // Mbps stock), the output clock halved (0x0312) with lines twice as
@@ -460,11 +460,11 @@ const CAMS: [Cam; 3] = [
         rate: 832,
         epd: false,
         power: crate::zuma_camera::power_front,
-        lens: false,
+        lens: None,
     },
     // The IMX386: the HAL's 2016x1508 binned mode as it is (D-PHY, four
     // lanes, 1548 Mbps; measured: no overrun at this size). Its lens driver
-    // (i2c3 0x0f) is left alone: at rest it is focused far enough.
+    // is the same AK7375 type at 0x0f (stock "act-cornerfolk-sandworm").
     Cam {
         id: "wide",
         bus: "3",
@@ -481,7 +481,7 @@ const CAMS: [Cam; 3] = [
         rate: 1548,
         epd: false,
         power: crate::zuma_camera::power_wide,
-        lens: false,
+        lens: Some(0x0F),
     },
 ];
 
@@ -537,6 +537,9 @@ fn sensor_on(log: &mut Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     log.push((cam().power)()?);
+    // Powered afresh, the lens is asleep again.
+    // SAFETY: as in `tables`.
+    unsafe { LENS_AT[CURRENT] = None };
     if !cam().val8 {
         write16(0xFCFC, 0x4000)?;
     }
@@ -550,12 +553,12 @@ fn sensor_on(log: &mut Vec<String>) -> Result<(), String> {
 
 // --- the lens ---------------------------------------------------------------------
 
-/// The main camera's focus actuator: an AKM AK7375-type VCM driver at 0x0c
-/// on the sensor's bus (stock "act-slenderman"), powered with the sensor
-/// (LDO12S and the camera PMIC's LDO4). Register 0x02 is its mode (0x20
+/// The main and ultra wide cameras' focus actuators: AKM AK7375-type VCM
+/// drivers on the sensor's bus (stock "act-cornerfolk" at 0x0c and
+/// "act-cornerfolk-sandworm" at 0x0f), powered with the sensor (LDO12S and
+/// the camera PMIC's LDO1, LDO4 and LDO8). Register 0x02 is the mode (0x20
 /// asleep after power-up, 0 active), 0x00-0x01 the target, 12 bits from
-/// bit 4. omamobile's ak7375 driver.
-const LENS: u8 = 0x0C;
+/// bit 4. omamobile's ak7375 driver. They read back one register a read.
 const LENS_MODE: u8 = 0x02;
 const LENS_TARGET: u8 = 0x00;
 pub const LENS_MAX: u16 = 4095;
@@ -563,20 +566,22 @@ pub const LENS_MAX: u16 = 4095;
 /// the lens does not ring).
 const LENS_STEP: u16 = 256;
 
-/// Where the lens is, once it was woken.
-static mut LENS_AT: Option<u16> = None;
-/// A fixed focus position (`camera focus N`), or None to focus by contrast.
-static mut FOCUS: Option<u16> = None;
+/// Where each camera's lens is, once it was woken.
+static mut LENS_AT: [Option<u16>; 3] = [None; 3];
+/// Each camera's fixed focus position (`camera focus N`), or None to focus
+/// by contrast.
+static mut FOCUS: [Option<u16>; 3] = [None; 3];
 
 fn lens_write(bytes: &[u8]) -> Result<(), String> {
-    i2c()?.write_read(LENS, bytes, 0).map(|_| ()).map_err(|e| format!("lens: {e}"))
+    let addr = cam().lens.ok_or_else(|| format!("{} has no lens", cam().id))?;
+    i2c()?.write_read(addr, bytes, 0).map(|_| ()).map_err(|e| format!("lens: {e}"))
 }
 
 /// Move the lens to `pos` (0..=LENS_MAX), waking it first.
 fn lens_move(pos: u16) -> Result<(), String> {
     let pos = pos.min(LENS_MAX);
     // SAFETY: as in `tables`.
-    let mut at = match unsafe { LENS_AT } {
+    let mut at = match unsafe { LENS_AT[CURRENT] } {
         Some(at) => at,
         None => {
             lens_write(&[LENS_MODE, 0])?;
@@ -590,7 +595,7 @@ fn lens_move(pos: u16) -> Result<(), String> {
         lens_write(&[LENS_TARGET, hi, lo])?;
         delay_us(1000);
         // SAFETY: as in `tables`.
-        unsafe { LENS_AT = Some(at) };
+        unsafe { LENS_AT[CURRENT] = Some(at) };
         if at == pos {
             return Ok(());
         }
@@ -758,9 +763,9 @@ fn shoot(i: usize, max_w: u32, max_h: u32, log: &mut Vec<String>) -> Result<(u32
     let raw = raw();
     let (w, h) = crate::photo::fit(raw.width / 2, raw.height / 2, max_w, max_h);
     let rgb = with_stream(log, |stream, log| {
-        if cam().lens {
+        if cam().lens.is_some() {
             // SAFETY: as in `tables`.
-            let pos = match unsafe { FOCUS } {
+            let pos = match unsafe { FOCUS[CURRENT] } {
                 Some(pos) => pos,
                 None => autofocus(stream, log)?,
             };
@@ -794,12 +799,7 @@ fn burst(n: u32, log: &mut Vec<String>) -> Result<(), String> {
 pub fn camera_command(args: &[&str]) -> String {
     match args {
         ["shoot"] | ["shoot", _] => {
-            let i = match args.get(1) {
-                None | Some(&"main") => MAIN,
-                Some(&"front") => FRONT,
-                Some(&"wide") => WIDE,
-                Some(_) => return String::from("camera shoot [main|front|wide]"),
-            };
+            let Some(i) = by_name(args.get(1)) else { return String::from("camera shoot [main|front|wide]") };
             let mut log = Vec::new();
             let r = shoot(i, crate::photo::MAX_WIDTH, crate::photo::MAX_HEIGHT, &mut log)
                 .and_then(|(w, h, rgb)| crate::photo::album().add(w, h, rgb, CAMS[i].id).map(|p| p.url()).map_err(String::from));
@@ -809,23 +809,29 @@ pub fn camera_command(args: &[&str]) -> String {
             });
             log.join("\n")
         }
-        ["focus", "auto"] => {
+        ["focus", n] | ["focus", n, _] => {
+            let Some(i) = by_name(args.get(2)).filter(|&i| CAMS[i].lens.is_some()) else {
+                return String::from("focus N|auto [main|wide]");
+            };
+            let focus = match (*n, n.parse::<u16>()) {
+                ("auto", _) => None,
+                (_, Ok(pos)) if pos <= LENS_MAX => Some(pos),
+                _ => return format!("focus takes 0..={LENS_MAX} or auto"),
+            };
             // SAFETY: as in `tables`.
-            unsafe { FOCUS = None };
-            String::from("focus by contrast")
-        }
-        ["focus", n] => match n.parse::<u16>() {
-            Ok(pos) if pos <= LENS_MAX => {
-                // SAFETY: as in `tables`.
-                unsafe { FOCUS = Some(pos) };
-                format!("focus fixed at {pos}")
+            unsafe { FOCUS[i] = focus };
+            match focus {
+                Some(pos) => format!("{} focus fixed at {pos}", CAMS[i].id),
+                None => format!("{} focuses by contrast", CAMS[i].id),
             }
-            _ => format!("focus takes 0..={LENS_MAX} or auto"),
-        },
-        ["sweep", step] => {
-            let Ok(step) = step.parse::<u16>() else { return String::from("sweep STEP") };
+        }
+        ["sweep", step] | ["sweep", step, _] => {
+            let Ok(step) = step.parse::<u16>() else { return String::from("sweep STEP [main|wide]") };
+            let Some(i) = by_name(args.get(2)).filter(|&i| CAMS[i].lens.is_some()) else {
+                return String::from("sweep STEP [main|wide]");
+            };
             let mut log = Vec::new();
-            select(MAIN);
+            select(i);
             let r = with_stream(&mut log, |stream, log| {
                 for pos in (0..=LENS_MAX).step_by(step.max(16) as usize) {
                     sharpness_at(stream, pos, log)?;
@@ -854,6 +860,14 @@ pub fn camera_command(args: &[&str]) -> String {
             unsafe { LENS_AT },
             unsafe { FOCUS }
         ),
-        _ => String::from("camera shoot [main|front|wide]|focus N|auto|sweep STEP|burst N|state"),
+        _ => String::from("camera shoot [main|front|wide]|focus N|auto [main|wide]|sweep STEP [main|wide]|burst N|state"),
+    }
+}
+
+/// A camera by its id ("main" when none is given).
+fn by_name(name: Option<&&str>) -> Option<usize> {
+    match name {
+        None => Some(MAIN),
+        Some(n) => CAMS.iter().position(|c| c.id == *n),
     }
 }
