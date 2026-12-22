@@ -60,11 +60,14 @@ pub struct Request<'a> {
     pub body: Option<(&'a str, &'a [u8])>,
     /// Keep at most this much of the response's body.
     pub max_body: usize,
+    /// Give the body to this as it arrives, up to `max_body`, and keep none
+    /// of it in the response.
+    pub body_to: Option<&'a dyn Fn(&[u8])>,
 }
 
 impl<'a> Request<'a> {
     pub fn get(url: &'a Url, max_body: usize) -> Self {
-        Request { url, accept: "*/*", headers: &[], body: None, max_body }
+        Request { url, accept: "*/*", headers: &[], body: None, max_body, body_to: None }
     }
 }
 

@@ -26,6 +26,7 @@ Then:
 adb exec-out screencap -p > screen.png   # what the screen shows, as PNG
 adb shell input tap 180 104              # tap at a screenshot pixel
 adb shell input text '買い物リストを作って'  # type a line, as on the serial console
+adb shell net speed https://example.com/large 10  # read up to 10 MB and time it (dmesg)
 adb shell notify 冷蔵庫 牛乳が残りわずかです  # a notification comes in (anticipation.md)
 adb shell dmesg                          # the kernel log (last 16 KiB)
 adb shell peek 0x40080000 8              # read 32-bit words

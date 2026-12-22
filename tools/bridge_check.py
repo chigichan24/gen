@@ -114,6 +114,9 @@ def virtio_gpu():
         big = d.exec_out("memdump", hex(KERNEL_BASE), str(1 << 20))
         check("memdump 1 MiB", len(big) == 1 << 20 and big[:16] == dump)
         check("unmapped refused", b"not all mapped" in d.shell("memdump", "0x7fff0000", "16"))
+        check("net speed takes https only", b"measuring" not in d.shell("net", "speed", "http://example.com/"))
+        d.shell("net", "speed", "https://example.com/")
+        check("net speed needs the user's permission", wait_for(d, "speed: the user has not allowed https://example.com"))
         check("unknown command", b"not a gen command" in d.shell("frobnicate"))
 
         check("reboot answers", d.reboot() == b"restarting\n")

@@ -90,11 +90,14 @@ enum State {
 }
 
 /// Reads a response as it arrives, in pieces of any size.
-pub struct Reader {
+pub struct Reader<'a> {
     state: State,
     /// Bytes of a head or line that is not complete yet.
     pending: Bytes,
     max_body: usize,
+    /// Bytes of body so far, and who gets them if not the response.
+    seen: usize,
+    body_to: Option<&'a dyn Fn(&[u8])>,
     response: Response,
 }
 
@@ -102,12 +105,19 @@ fn bad(what: &str) -> Error {
     Error(format!("the server's answer is not valid HTTP: {what}"))
 }
 
-impl Reader {
+impl<'a> Reader<'a> {
     pub fn new(max_body: usize) -> Self {
+        Self::giving(max_body, None)
+    }
+
+    /// As `new`, but the body goes to `body_to`, if any, piece by piece.
+    pub fn giving(max_body: usize, body_to: Option<&'a dyn Fn(&[u8])>) -> Self {
         Reader {
             state: State::Head,
             pending: Vec::new(),
             max_body,
+            seen: 0,
+            body_to,
             response: Response { status: 0, headers: Vec::new(), body: Vec::new(), truncated: false },
         }
     }
@@ -195,8 +205,13 @@ impl Reader {
     /// Keep up to `left` bytes of body, and no more than `max_body`.
     fn keep(&mut self, bytes: &mut &[u8], left: u64) -> u64 {
         let n = usize::try_from(left).unwrap_or(usize::MAX).min(bytes.len());
-        let room = self.max_body - self.response.body.len();
-        self.response.body.extend_from_slice(&bytes[..n.min(room)]);
+        let room = self.max_body - self.seen;
+        let piece = &bytes[..n.min(room)];
+        self.seen += piece.len();
+        match self.body_to {
+            Some(take) => take(piece),
+            None => self.response.body.extend_from_slice(piece),
+        }
         self.response.truncated |= n > room;
         *bytes = &bytes[n..];
         n as u64
@@ -289,6 +304,24 @@ mod tests {
             assert_eq!(run(&[&bytes[..at], &bytes[at..]]), whole, "cut at {at}");
         }
         whole
+    }
+
+    #[test]
+    fn a_body_given_away_is_not_kept() {
+        let got = core::cell::RefCell::new(Vec::new());
+        let take = |b: &[u8]| got.borrow_mut().extend_from_slice(b);
+        let answer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n4\r\ndefg\r\n0\r\n\r\n";
+        for (max, want, cut) in [(100, &b"abcdefg"[..], false), (5, b"abcde", true)] {
+            got.borrow_mut().clear();
+            let mut r = Reader::giving(max, Some(&take));
+            for b in answer.chunks(3) {
+                r.push(b).unwrap();
+            }
+            assert!(r.done());
+            let r = r.finish(true).unwrap();
+            assert_eq!((r.status, r.body.len(), r.truncated), (200, 0, cut));
+            assert_eq!(*got.borrow(), want);
+        }
     }
 
     #[test]

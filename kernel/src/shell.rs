@@ -92,6 +92,7 @@ pub fn run(
                 Some(crate::debug_bridge::Event::Notification(app, text)) => {
                     crate::signals::post(&app, &text);
                 }
+                Some(crate::debug_bridge::Event::Speed(url, max)) => crate::net::speed(&url, max),
                 None => {}
             }
         }

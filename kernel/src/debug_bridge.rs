@@ -109,6 +109,8 @@ pub enum Event {
     Text(String),
     /// A notification from an app (kernel/src/signals.rs).
     Notification(String, String),
+    /// Measure the network with up to so many bytes of a URL.
+    Speed(gen_https::Url, usize),
 }
 
 enum Link {
@@ -448,7 +450,8 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   dvfs get DOMAIN..|set DOMAIN KHZ   ACPM DVFS rates (MIF 0, INT 1, INTCAM 10, CAM 12; set changes a voltage)
   pcie state|up [isolation|power|phy|link]|config   the Pixel 8's PCIe link to the Wi-Fi chip: bring it up (to a stage), read the chip's ID
   s2mpu state|test|confine   limit what the Wi-Fi chip (and the storage) can reach in memory; test tries it with storage reads (restart after it; Pixel 8)
-  wifi load NAME BYTES|clear|cores|start|scan|state|log   the Pixel 8's Wi-Fi chip: its files from the host (tools/wifi_files.py), its cores, its firmware (Pixel 8)
+  wifi load NAME BYTES|clear|cores|start|scan|state|marks|restrict 0|1|log   the Pixel 8's Wi-Fi chip: its files from the host (tools/wifi_files.py), its cores, its firmware (Pixel 8)
+  net speed URL [MB]        read up to MB (default 2) from a server the user allowed, and time it; see dmesg
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
 
@@ -506,6 +509,17 @@ impl Services for Commands<'_> {
             ["notify", app, rest @ ..] if !rest.is_empty() => {
                 self.events.push_back(Event::Notification(String::from(*app), rest.join(" ")));
                 text("")
+            }
+            ["net", "speed", url, rest @ ..] if rest.len() < 2 => {
+                let mb = rest.first().map_or(Some(2), |m| number(m)).filter(|m| (1..=100).contains(m));
+                match (gen_https::Url::parse(url), mb) {
+                    (Ok(url), Some(mb)) => {
+                        self.events.push_back(Event::Speed(url, mb as usize * 1_000_000));
+                        text("measuring; see dmesg")
+                    }
+                    (Err(e), _) => text(format!("net speed: {}", e.message())),
+                    (_, None) => text("net speed: MB is 1 to 100"),
+                }
             }
             ["notify", ..] => text("notify: give APP and TEXT"),
             ["dmesg" | "logcat", ..] => {

@@ -48,7 +48,7 @@ pub fn question(host: &str) -> Result<Vec<u8>, Error> {
 
 /// The HTTPS request that asks `question` of the resolver at `url`.
 pub fn request<'a>(url: &'a Url, question: &'a [u8]) -> Request<'a> {
-    Request { url, accept: CONTENT_TYPE, headers: &[], body: Some((CONTENT_TYPE, question)), max_body: MAX_ANSWER }
+    Request { url, accept: CONTENT_TYPE, headers: &[], body: Some((CONTENT_TYPE, question)), max_body: MAX_ANSWER, body_to: None }
 }
 
 /// The addresses in a resolver's response to `question`.

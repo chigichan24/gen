@@ -80,7 +80,7 @@ impl Client {
         Exchange { connection, incoming: vec![0; INCOMING], used: 0, outgoing: Vec::new() }.run(
             stream,
             &plaintext,
-            Reader::new(request.max_body),
+            Reader::giving(request.max_body, request.body_to),
         )
     }
 }
@@ -103,7 +103,7 @@ enum Next {
 }
 
 impl Exchange {
-    fn run(mut self, stream: &mut dyn Stream, request: &[u8], mut reader: Reader) -> Result<Response, Error> {
+    fn run(mut self, stream: &mut dyn Stream, request: &[u8], mut reader: Reader<'_>) -> Result<Response, Error> {
         let mut unsent = request;
         loop {
             let UnbufferedStatus { discard, state } = self.connection.process_tls_records(&mut self.incoming[..self.used]);

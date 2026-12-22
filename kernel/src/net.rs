@@ -355,6 +355,39 @@ impl Stream for Connection<'_> {
     }
 }
 
+/// Read up to `max` bytes from `url` and throw them away, to measure the
+/// network (`adb shell net speed`). Only from a server the user already
+/// allowed for good: this asks nobody.
+pub fn speed(url: &Url, max: usize) {
+    use core::cell::Cell;
+    let origin = url.origin();
+    if crate::function::registry().server_verdict(origin.clone()).1 != crate::permission::Verdict::Run {
+        crate::println!("gen: speed: the user has not allowed {origin}; ask gen to read a page there first");
+        return;
+    }
+    let start = now();
+    let (bytes, first) = (Cell::new(0usize), Cell::new(None));
+    let take = |piece: &[u8]| {
+        if first.get().is_none() {
+            first.set(Some(now()));
+        }
+        bytes.set(bytes.get() + piece.len());
+    };
+    let result = fetch(&Request { body_to: Some(&take), ..Request::get(url, max) });
+    let end = now();
+    let began = first.get().unwrap_or(end);
+    let (to_first, body) = ((began - start).total_millis(), (end - began).total_millis());
+    crate::println!(
+        "gen: speed: {} from {origin}: first byte after {to_first} ms, {} bytes in {body} ms more, {} KB/s",
+        match &result {
+            Ok(r) => format!("{}", r.status),
+            Err(e) => format!("stopped ({e})"),
+        },
+        bytes.get(),
+        bytes.get() as u64 / body.max(1)
+    );
+}
+
 /// Send an HTTPS request and read the answer.
 pub fn fetch(request: &Request) -> Result<Response, Error> {
     let network = network()?;
