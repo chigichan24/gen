@@ -504,6 +504,30 @@ impl Dvfs {
     }
 }
 
+/// The date in the main PMIC, in seconds since the Unix epoch. The only
+/// register written is the clock's UPDATE, and in it only the bit that
+/// copies the running time to where it can be read, in the order of
+/// Google's driver.
+pub fn rtc() -> Option<u64> {
+    use crate::s2mpg14_rtc as rtc;
+    const BLOCK: u32 = 2;
+    let mut pmic = Pmic(Acpm::pmic()?);
+    if pmic.read_in(PMIC_BUS, BLOCK, rtc::CTRL)? & rtc::CTRL_24H == 0 {
+        return None;
+    }
+    for (value, wait_us) in [(0, 50), (rtc::UPDATE_READ, 1000)] {
+        if !pmic.update_in(PMIC_BUS, BLOCK, rtc::UPDATE, value, rtc::UPDATE_READ) {
+            return None;
+        }
+        delay_us(wait_us);
+    }
+    let mut r = [0; rtc::COUNT];
+    for (i, r) in r.iter_mut().enumerate() {
+        *r = pmic.read_in(PMIC_BUS, BLOCK, rtc::FIRST + i as u8)?;
+    }
+    rtc::unix(r)
+}
+
 // --- touch power and reset ---------------------------------------------------
 
 pub fn touch_reset(high: bool) {

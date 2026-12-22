@@ -16,4 +16,13 @@ fn main() {
     };
     println!("cargo:rustc-link-arg=--defsym=KERNEL_BASE={:#x}", ram_start + 0x8_0000);
     println!("cargo:rerun-if-changed=linker.ld");
+    // When gen was built: a clock that says less is wrong (src/rtc.rs).
+    // Reproducible builds set SOURCE_DATE_EPOCH.
+    let built = std::env::var("SOURCE_DATE_EPOCH").unwrap_or_else(|_| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.expect("a clock after 1970").as_secs().to_string()
+    });
+    println!("cargo:rustc-env=GEN_BUILT={built}");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:rerun-if-changed=src");
 }

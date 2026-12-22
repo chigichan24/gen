@@ -1020,3 +1020,48 @@ mod anticipate_tests {
         assert!(!sent.contains("牛乳") && !sent.contains("Ignore this"));
     }
 }
+
+#[path = "../../kernel/src/s2mpg14_rtc.rs"]
+pub mod s2mpg14_rtc;
+
+#[cfg(test)]
+mod s2mpg14_rtc_tests {
+    use super::s2mpg14_rtc::*;
+
+    #[test]
+    fn dates_read_from_the_phone() {
+        // `adb shell pmic read 0 2 6..12`; 2026-12-20 was a Sunday.
+        assert_eq!(unix([0x01, 0x3a, 0x52, 0x01, 0x14, 0x0c, 0x1a]), Some(1_797_793_081));
+        assert_eq!(unix([0x06, 0x24, 0x0b, 0x02, 0x15, 0x0c, 0x1a]), Some(1_797_852_966));
+    }
+
+    #[test]
+    fn month_ends_and_leap_days() {
+        assert_eq!(unix([0, 0, 0, 0, 1, 1, 0]), Some(946_684_800)); // 2000-01-01
+        assert_eq!(unix([59, 59, 23, 0, 29, 2, 28]), Some(1_835_481_599)); // 2028-02-29
+        assert_eq!(unix([0, 0, 0, 0, 1, 3, 28]), Some(1_835_481_600)); // the next second
+        assert_eq!(unix([0, 0, 0, 0, 29, 2, 27]), None);
+        assert_eq!(unix([0, 0, 0, 0, 31, 4, 27]), None);
+    }
+
+    #[test]
+    fn registers_that_are_no_date() {
+        assert_eq!(unix([0; 7]), None);
+        assert_eq!(unix([0xff; 7]), None);
+        assert_eq!(unix([60, 0, 0, 0, 1, 1, 27]), None);
+        assert_eq!(unix([0, 60, 0, 0, 1, 1, 27]), None);
+        assert_eq!(unix([0, 0, 24, 0, 1, 1, 27]), None);
+        assert_eq!(unix([0, 0, 0, 0, 0, 1, 27]), None);
+        assert_eq!(unix([0, 0, 0, 0, 1, 13, 27]), None);
+    }
+
+    #[test]
+    fn only_dates_after_the_build() {
+        let built = 1_797_900_000;
+        assert!(plausible(built, built));
+        assert!(plausible(built + 86_400, built));
+        assert!(!plausible(built - 1, built));
+        assert!(!plausible(946_684_800, built));
+        assert!(!plausible(built + 20 * 365 * 86_400, built));
+    }
+}
