@@ -141,6 +141,7 @@ On the Pixel 8 that showed where the time went: 200 random bytes, what two
 connections take, took 1.55 s straight from the firmware. With the generator
 they take microseconds, and over a USB cable the first byte of a page came
 after 63 to 71 ms instead of 940 to 974 (one connection, the name known).
+Over the phone's own Wi-Fi it is 56 to 80 ms.
 
 ## Not yet
 
