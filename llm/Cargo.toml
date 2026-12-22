@@ -1,0 +1,15 @@
+[package]
+name = "gen-llm"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A small language model runtime for gen: no_std, no dependencies but libm, GGUF weights read in place"
+
+[dependencies]
+libm = "0.2"
+
+[profile.dev]
+opt-level = 3
+
+[profile.release]
+panic = "abort"
