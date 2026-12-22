@@ -1,6 +1,8 @@
 //! Run a model on this computer, to compare with other runtimes and to
 //! measure: `run MODEL.gguf CORES SYSTEM_FILE TEXT...` (TEXTs alternate
-//! user, assistant, user...). GEN_TOKENS=1 prints the prompt's token ids.
+//! user, assistant, user...). GEN_TOKENS=1 prints the prompt's token ids,
+//! GEN_TOP=1 what the model finds likeliest after it (id and logarithm of
+//! the probability) in place of a reply.
 
 use gen_llm::{Pool, Session};
 use std::io::Write;
@@ -82,6 +84,16 @@ fn main() {
     let warm = s.warm(&pool, &system).unwrap();
     let t = start.elapsed().as_secs_f32();
     eprintln!("read {warm} tokens of system prompt in {t:.2} s ({:.1}/s)", warm as f32 / t);
+    if std::env::var("GEN_TOP").is_ok() {
+        s.reply(&pool, &prompt, 1, |_| false).unwrap();
+        let all = s.logits();
+        let most = all.iter().copied().fold(f32::MIN, f32::max);
+        let sum = most + all.iter().map(|l| (l - most).exp()).sum::<f32>().ln();
+        let mut top: Vec<(usize, f32)> = all.iter().map(|l| l - sum).enumerate().collect();
+        top.sort_by(|a, b| b.1.total_cmp(&a.1));
+        println!("{:?}", &top[..10]);
+        return;
+    }
     let start = Instant::now();
     let mut first = None;
     let mut shown = 0;

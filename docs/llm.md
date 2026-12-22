@@ -54,6 +54,24 @@ screen is drawn while it is being written, line by line.
 What the sketch cannot say, the small model cannot draw: images, text
 fields, and layouts beyond rows of buttons.
 
+### How well it does
+
+Three sets of short requests in five languages, answered through llama.cpp
+with gen's prompt and graded by a pattern (and by eye where the pattern was
+too kind):
+
+| Set | First prompt that was tried on it | Now |
+| --- | --- | --- |
+| 16 cases the prompt was written with | 11 | 15 |
+| 14 more | 8 | 12 |
+| 14 more | 9 | 11 |
+
+The prompt was changed after looking at each set, so "now" flatters it;
+expect something like the 8 and 9 of 14 on requests it has not met, and
+better on taps, which were most of the failures. It still answers from
+memory where it should call a Function (a BMI, the weekday of a date), and
+does not try a Function it was not told about (taking a photo).
+
 ## The runtime
 
 `llm/` (the crate `gen-llm`) reads GGUF and runs this one architecture. It
@@ -68,6 +86,14 @@ cargo run --release --target aarch64-apple-darwin --example run -- MODEL.gguf 4 
 - Matrix products use `SDOT`, or `SMMLA` where the core has it, which reads
   prompts about 1.4 times as fast. Both are chosen at run time, and a test
   compares every path with plain arithmetic.
+- It agrees with llama.cpp as well as llama.cpp agrees with itself. On two
+  prompts the token ids are identical, and the log probabilities of the
+  likeliest tokens differ by up to 0.2 and 0.5, as they do between
+  llama.cpp's own settings (`-ub 32`, `--no-repack`): activations are rounded
+  to 8 bits on the way. Against the same arithmetic without that rounding,
+  gen's error on the shorter prompt lies inside the range of llama.cpp's.
+  Small differences can still tip a close choice: 5 of 8 replies were the
+  same to the letter. `GEN_TOP=1` prints the numbers.
 - gen always takes the likeliest token: the same request gives the same
   screen.
 - The part of a prompt that was already read is not read again. gen reads
