@@ -35,8 +35,8 @@ the phone, and it is driven from a Mac over the USB cable.
   phone calls an Android app's AppFunction through gen's permission
   screen ([hypervisor.md](hypervisor.md#real-hardware)).
 
-Not yet: a Store partition (so gen's own Cells do not persist on the phone), a clock,
-the network, and typing on the phone itself. gen runs on the fastest core
+Not yet: a Store partition (so gen's own Cells do not persist on the phone),
+the network without a computer at the other end of the cable, and typing on the phone itself. gen runs on the fastest core
 (the Cortex-X3) and gives Android's guest five vCPUs on it and the four
 middle cores ([hypervisor.md](hypervisor.md#more-than-one-core)).
 
@@ -186,6 +186,16 @@ Facts confirmed on the phone, for whoever touches the Pixel 8 board
   Linux's order: PMU USB 2.0 PHY isolation off (0x1546_3EB0 bit 0), link
   init in the control block at 0x1110_0000, then the Synopsys eUSB2 PHY at
   0x1111_0000 with a 19.2 MHz reference clock.
+- **Clock.** The date is in the main PMIC, S2MPG14 block 2: CTRL 0x00
+  (0x02 = 24-hour mode), UPDATE 0x01, then second to year, in binary, from
+  0x06 (`kernel/src/s2mpg14_rtc.rs`). The registers hold the time of the
+  last read until UPDATE bit 0 is written 0, then 1; that bit clears itself
+  and does not change the time. gen reads the clock and never sets it, and
+  does not believe a date before its own build. On the phone tried, the
+  clock ran at the right rate but 21 h 8 min slow, so a gen built that day
+  refused it and made no HTTPS requests.
+- **Randomness.** The secure monitor's TRNG (SMCCC TRNG_RND64) answers; the
+  Pixel 8 is where gen uses it.
 - **Reboot to Fastboot.** The reboot reason (PMU SYSIP_DAT0 = 0xfc) is
   written through the secure monitor, then PSCI SYSTEM_RESET2 warm-resets.
   A cold reset clears the reason, and the monitor refuses the PMU's own
