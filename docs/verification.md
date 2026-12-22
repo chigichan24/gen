@@ -67,7 +67,15 @@ anything, and Kani still reports success. Every harness therefore has
 `kani::cover!` conditions for the cases it is about (the first and last byte
 of the window, a granted call that is invoked, an `svc` and a non-`svc`
 trap, ...), and `tools/kani_check.py` fails unless every one of them is
-reachable. 28 harnesses, 62 cover conditions, all reached (on each board).
+reachable. 29 harnesses, 64 cover conditions, all reached (on each board).
+
+**No endless proofs.** A SAT solver may never decide a harness that compares
+products of two unknowns. `tools/kani_check.py` fails a harness that has no
+answer after 10 minutes. `develop::proofs::pixels_stay_inside` (a camera
+frame's pixels are read inside its buffer) leaves its one such step, that a
+line starts no later than the last line, to Lean:
+[`proofs/Gen/Layout.lean`](../proofs/Gen/Layout.lean). That the Lean
+statement is about the kernel's `line_start` is by reading, not checked.
 
 **Checked on the hardware, at every boot.** Kani proves the rules; the boot
 self-test (`isolation_self_test` in `main.rs`) checks that the CPU, as the
