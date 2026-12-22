@@ -865,6 +865,10 @@ impl Screen {
 
     /// Pixel (x, y) as 0x00RRGGBB.
     fn pixel(&self, x: u32, y: u32) -> u32 {
+        // A capture that started before the password's keyboard opened.
+        if crate::input::PRIVATE.load(Ordering::Relaxed) {
+            return 0;
+        }
         match self {
             // SAFETY: inside the board's framebuffer; aligned 32-bit read,
             // as the framebuffer may be mapped as device memory.
@@ -896,6 +900,9 @@ fn screencap(args: &[&str]) -> Option<Box<dyn Stream>> {
     let Some(screen) = screen() else {
         return text("screencap: no screen");
     };
+    if crate::input::PRIVATE.load(Ordering::Relaxed) {
+        return text("screencap: not while a password is typed");
+    }
     match args {
         ["-p"] => {
             let encoder = crate::png::Encoder::new(screen.width(), screen.height(), move |y, row: &mut [u8]| {

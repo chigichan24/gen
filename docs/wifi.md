@@ -30,7 +30,8 @@ own screen. On the phone:
 - Three passive scans ended with status 0 and every result understood: 19,
   10 and 17 access points, one or two of them on 5 GHz, none on 6 GHz. One
   passive pass (5 s) therefore misses networks, and gen's screen merges two.
-- gen's Wi-Fi screen lists the networks. The home screen gets its Wi-Fi
+- gen's Wi-Fi screen lists the networks, in pages. The debug bridge takes no
+  screen capture while a password is typed. The home screen gets its Wi-Fi
   button once the firmware runs.
 
 How a join goes: gen's handshake (`wifi/`) makes the keys and the chip gets
