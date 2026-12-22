@@ -108,6 +108,10 @@ mod s2mpu;
 mod zuma_s2mpu;
 #[cfg(feature = "board-pixel8")]
 mod zuma_pcie;
+#[cfg(feature = "board-pixel8")]
+mod wifi_proto;
+#[cfg(feature = "board-pixel8")]
+mod zuma_wifi;
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;

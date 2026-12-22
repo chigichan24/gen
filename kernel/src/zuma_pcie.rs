@@ -1,9 +1,9 @@
 //! The Pixel 8's second PCIe root complex (HSI2, one Gen3 lane), which the
 //! Wi-Fi chip hangs on: from what the bootloader leaves (PHY isolated, link
 //! down) to a trained link and the chip's vendor and device ID, read over
-//! configuration space. Nothing more: no BAR of the chip is read or set,
-//! and bus mastering stays off on both ends, so the chip cannot reach
-//! memory.
+//! configuration space. No BAR of the chip is read or set here, and bus
+//! mastering stays off on both ends, so the chip cannot reach memory, until
+//! its driver (`zuma_wifi.rs`) asks and the S2MPU confines the chip.
 //!
 //! Runs only when the host asks (`adb shell pcie ...`), never at boot, and
 //! in stages, so that a bus access that hangs the phone can be placed: each
@@ -25,6 +25,8 @@
 use alloc::format;
 use alloc::string::String;
 use core::arch::asm;
+
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::zuma::{delay_us, wait_for, Pin};
 
@@ -390,6 +392,8 @@ pub fn off() {
         return;
     }
     step("link and chip off");
+    crate::zuma_wifi::let_go();
+    let _ = bus_master(false);
     PERST.set_level(false);
     if stage() == Stage::Link {
         w32(XFER_PENDING, 1);
@@ -475,6 +479,92 @@ fn state() -> String {
     out
 }
 
+// --- for the chip's driver (zuma_wifi.rs) ----------------------------------------
+
+/// The CPU's window to the chip's memory space, in the phone's DT
+/// (`ranges`), up to the configuration window.
+pub const MEMORY: u32 = 0x6000_0000;
+pub const MEMORY_END: u32 = 0x60FF_0000;
+
+/// Is the link kept from saving power?
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// One outbound region: `from..from + size` to the same bus address, or,
+/// for configuration, to bus 1, device 0.
+fn translate(region: usize, from: u64, size: u32, kind: u32, target: u32) -> Result<(), String> {
+    let at = ATU0 + region * 0x200;
+    w32(at + 0x04, 0);
+    w32(at + 0x08, from as u32);
+    w32(at + 0x0C, (from >> 32) as u32);
+    w32(at + 0x10, from as u32 + size - 1);
+    w32(at + 0x14, target);
+    w32(at + 0x18, 0);
+    w32(at, kind);
+    w32(at + 0x04, 1 << 31);
+    if wait_for(10_000, || r32(at + 0x04) & (1 << 31) != 0) {
+        Ok(())
+    } else {
+        Err(String::from("the address translation does not take effect"))
+    }
+}
+
+fn map_config() -> Result<(), String> {
+    // Type 0 configuration requests to bus 1, device 0, function 0.
+    translate(0, CONFIG, CONFIG_SIZE, 4, 1 << 24)
+}
+
+/// The link up and kept awake, and both windows open. Bus mastering stays
+/// off.
+pub fn open() -> Result<(), String> {
+    if stage() != Stage::Link {
+        up(Stage::Link);
+    }
+    if stage() != Stage::Link || !is_up() {
+        return Err(String::from("no PCIe link"));
+    }
+    HELD.store(true, Ordering::Relaxed);
+    w32(XFER_PENDING, 1);
+    map_config()?;
+    w32(DBI + 0x20, (MEMORY_END - 1) & 0xFFF0_0000 | MEMORY >> 16);
+    translate(1, MEMORY as u64, MEMORY_END - MEMORY, 0, MEMORY)
+}
+
+pub fn alive() -> bool {
+    stage() == Stage::Link && is_up()
+}
+
+/// The chip's configuration space, after `open`.
+pub fn config_read(offset: u32) -> u32 {
+    assert!(offset % 4 == 0 && offset < 0x1000);
+    crate::mmu::with_device_view(CONFIG + offset as u64, 4, |p| {
+        // SAFETY: a word of the configuration window, mapped as device memory.
+        unsafe { p.cast::<u32>().read_volatile() }
+    })
+}
+
+pub fn config_write(offset: u32, value: u32) {
+    assert!(offset % 4 == 0 && offset < 0x1000);
+    crate::mmu::with_device_view(CONFIG + offset as u64, 4, |p| {
+        // SAFETY: as in `config_read`.
+        unsafe { p.cast_mut().cast::<u32>().write_volatile(value) }
+    })
+}
+
+/// Let the chip reach memory, or stop it. Only once the S2MPU, asked again
+/// here, holds it to its pool.
+pub fn bus_master(on: bool) -> Result<(), String> {
+    if on && !crate::zuma_s2mpu::pool_only() {
+        return Err(String::from("the chip is not confined, so it gets no bus mastering"));
+    }
+    let bit = if on { 1 << 2 } else { 0 };
+    if on || alive() {
+        // The upper half are status bits that a one would clear.
+        config_write(0x04, config_read(0x04) & 0xFFFB | bit);
+    }
+    w32(DBI + 0x04, r32(DBI + 0x04) & 0xFFFB | bit);
+    Ok(())
+}
+
 /// The first 64 bytes of the chip's configuration space (bus 1, device 0,
 /// function 0), read only.
 fn config() -> String {
@@ -483,28 +573,18 @@ fn config() -> String {
     }
     step("config read of bus 1 device 0");
     w32(XFER_PENDING, 1);
-    // Region 0: the config window goes out as type 0 configuration
-    // requests to bus 1, device 0, function 0.
-    w32(ATU0 + 0x08, CONFIG as u32);
-    w32(ATU0 + 0x0C, (CONFIG >> 32) as u32);
-    w32(ATU0 + 0x10, CONFIG as u32 + CONFIG_SIZE - 1);
-    w32(ATU0 + 0x14, 1 << 24);
-    w32(ATU0 + 0x18, 0);
-    w32(ATU0, 4);
-    w32(ATU0 + 0x04, 1 << 31);
-    let enabled = wait_for(10_000, || r32(ATU0 + 0x04) & (1 << 31) != 0);
     let mut words = [0u32; 16];
-    if enabled {
-        crate::mmu::with_device_view(CONFIG, 64, |p| {
-            for (i, w) in words.iter_mut().enumerate() {
-                // SAFETY: 64 bytes at `p` are mapped as device memory.
-                *w = unsafe { p.cast::<u32>().add(i).read_volatile() };
-            }
-        });
+    let mapped = map_config();
+    if mapped.is_ok() {
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = config_read(i as u32 * 4);
+        }
     }
-    w32(XFER_PENDING, 0);
-    if !enabled {
-        return String::from("pcie: the address translation does not take effect");
+    if !HELD.load(Ordering::Relaxed) {
+        w32(XFER_PENDING, 0);
+    }
+    if let Err(e) = mapped {
+        return format!("pcie: {e}");
     }
     let id = words[0];
     let mut out = format!(

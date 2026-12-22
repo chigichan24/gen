@@ -408,6 +408,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   dvfs get DOMAIN..|set DOMAIN KHZ   ACPM DVFS rates (MIF 0, INT 1, INTCAM 10, CAM 12; set changes a voltage)
   pcie state|up [isolation|power|phy|link]|config   the Pixel 8's PCIe link to the Wi-Fi chip: bring it up (to a stage), read the chip's ID
   s2mpu state|test|confine   limit what the Wi-Fi chip (and the storage) can reach in memory; test tries it with storage reads (restart after it; Pixel 8)
+  wifi load NAME BYTES|clear|cores|start|state|log   the Pixel 8's Wi-Fi chip: its files from the host (tools/wifi_files.py), its cores, its firmware (Pixel 8)
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
 
@@ -550,6 +551,13 @@ impl Services for Commands<'_> {
             ["pcie", rest @ ..] => text(crate::zuma_pcie::command(rest)),
             #[cfg(feature = "board-pixel8")]
             ["s2mpu", rest @ ..] => text(crate::zuma_s2mpu::command(rest)),
+            #[cfg(feature = "board-pixel8")]
+            ["wifi", "load", name, bytes] => match number(bytes).and_then(|n| crate::zuma_wifi::Load::new(name, n)) {
+                Some(load) => Some(Box::new(load)),
+                None => text("wifi load: NAME is firmware, settings, clm or txcap, BYTES at most 3 MiB"),
+            },
+            #[cfg(feature = "board-pixel8")]
+            ["wifi", rest @ ..] => text(crate::zuma_wifi::command(rest)),
             #[cfg(feature = "board-pixel8")]
             ["camtable", rest @ ..] => text(crate::zuma_csis::camtable_command(rest)),
             #[cfg(feature = "board-pixel8")]

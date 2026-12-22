@@ -1166,3 +1166,219 @@ mod s2mpg14_rtc_tests {
         assert!(!believable(built + 20 * 365 * 86_400, built));
     }
 }
+
+#[path = "../../kernel/src/wifi_proto.rs"]
+pub mod wifi_proto;
+
+#[cfg(test)]
+mod wifi_proto_tests {
+    use super::wifi_proto::*;
+
+    const RAM: Ram = Ram { base: 0x2a_0000, size: 0x24_0000 };
+    const LIST: u32 = 0x1810_1000;
+
+    /// A chip's list of cores in memory: `words` from LIST on, and the
+    /// descriptions at the router just below.
+    fn chip(words: &[u32], router: &[(u32, u32)]) -> impl Fn(u32) -> u32 {
+        let words = words.to_vec();
+        let router = router.to_vec();
+        move |a| {
+            assert!(a % 4 == 0 && (0x1810_0000..0x1810_4000).contains(&a), "read of {a:#x}");
+            if let Some(&(_, w)) = router.iter().find(|(at, _)| LIST - 0x1000 + at == a) {
+                return w;
+            }
+            words.get(a.wrapping_sub(LIST) as usize / 4).copied().unwrap_or(u32::MAX)
+        }
+    }
+
+    #[test]
+    fn finds_the_cores() {
+        // The ARM: a host connection on the network, and registers on APB
+        // bus 2 with one 32-bit range that has a bound; then the memory
+        // core, sharing that APB node.
+        let words = [
+            0x1820_0000, 1 << 28 | 1 << 26 | 0x100,
+            0x1830_0000, 1 << 28 | 2 << 20 | 0x100, 0x1800_4040, 0x1800_4fff,
+            0x1830_0000, 2 << 20 | 0x110, 0x1800_5020, 0, 0, 0,
+        ];
+        let router = [(0x100, 0x047 | 13 << 12), (0x104, 2 << 12), (0x110, 0x049 | 12 << 12), (0x114, 1 << 12)];
+        let cores = scan_cores(LIST, chip(&words, &router)).unwrap();
+        assert_eq!(cores.len(), 2);
+        let arm = &cores[0];
+        assert_eq!((arm.id, arm.rev, arm.base, arm.wrapper), (CORE_ARM, 13, 0x1800_4000, 0x1820_0000));
+        assert_eq!(arm.control, LIST - 0x1000 + 0x108);
+        assert_eq!(arm.nodes.iter().map(|n| n.shared).collect::<Vec<_>>(), [false, true]);
+        assert_eq!((cores[1].id, cores[1].rev, cores[1].base), (CORE_MEMORY, 12, 0x1800_5000));
+    }
+
+    /// Whatever the chip answers, the walk ends, stays in the lists and
+    /// does not panic.
+    #[test]
+    fn any_list_of_cores_ends() {
+        let mut x = 1u32;
+        for round in 0..20_000 {
+            let mut reads = 0;
+            let _ = scan_cores(LIST, |a| {
+                reads += 1;
+                assert!((LIST - 0x1000..LIST + 0x2004).contains(&a) && a % 4 == 0);
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                // Node addresses that pass, half of the time.
+                if round % 2 == 0 && x & 3 != 0 { x & 0x00FF_FFFF | 0x1800_0000 } else { x }
+            });
+            assert!(reads < 4096);
+        }
+        assert!(scan_cores(u32::MAX, |_| 0).is_err());
+        assert!(scan_cores(0x18FF_E000, |_| 0).is_err());
+        assert!(scan_cores(0x1810_1002, |_| 0).is_err());
+    }
+
+    #[test]
+    fn ram_holds_only_itself() {
+        let end = RAM.base + RAM.size;
+        assert!(RAM.holds(RAM.base, RAM.size) && RAM.holds(end - 1, 1));
+        assert!(!RAM.holds(RAM.base, RAM.size + 1) && !RAM.holds(RAM.base - 1, 2) && !RAM.holds(end, 1));
+        assert!(!RAM.holds(RAM.base, 0) && !RAM.holds(u32::MAX, u32::MAX) && !RAM.holds(RAM.base, u32::MAX));
+    }
+
+    #[test]
+    fn packs_the_settings() {
+        let p = pack_settings(b"# board\r\nboardrev=0x1\n\n  a=b c # note\nx=\n").unwrap();
+        let (text, last) = p.split_at(p.len() - 4);
+        assert_eq!(text, b"boardrev=0x1\0a=b c\0x=\0\0\0");
+        let words = text.len() as u32 / 4;
+        assert_eq!(last, (!words << 16 | words).to_le_bytes());
+        assert!(pack_settings(b"a=1\n").unwrap().starts_with(b"a=1\0boardrev=0xff\0\0"));
+        for bad in [&b"# only\n"[..], b"name\n", b"=1\n", b"a=\x01\n", b"a=\xff\n"] {
+            assert!(pack_settings(bad).is_err());
+        }
+    }
+
+    fn shared_words() -> [u32; SHARED_WORDS] {
+        let mut w = [0; SHARED_WORDS];
+        w[0] = 0x1017_0009;
+        w[5] = RAM.base + 0x100;
+        w[8] = 200 << 16;
+        w[12] = RAM.base + 0x200;
+        w[32] = RAM.base + 0x300;
+        w
+    }
+
+    #[test]
+    fn shared_area() {
+        let at = RAM.base + 0x1000;
+        let s = Shared::parse(&RAM, at, &shared_words()).unwrap();
+        assert_eq!((s.receive_buffers, s.index_size(), s.second_doorbells()), (200, 2, false));
+        assert_eq!(s.check(), Check { sequence: true, checksum: true });
+        assert!(Shared::parse(&RAM, at + 2, &shared_words()).is_err());
+        assert!(Shared::parse(&RAM, RAM.base + RAM.size - 136, &shared_words()).is_err());
+        let bad = [(0, 0x1017_0007), (0, 0x1006_0009 & !0x1_0000), (0, 0x0017_0009), (0, 0x1217_0009), (9, 4), (12, 0), (12, RAM.base + RAM.size - 56), (32, 1), (12, u32::MAX - 3)];
+        for (i, v) in bad {
+            let mut w = shared_words();
+            w[i] = v;
+            assert!(Shared::parse(&RAM, at, &w).is_err(), "word {i} = {v:#x}");
+        }
+    }
+
+    #[test]
+    fn firmware_log() {
+        assert!(console(&RAM, &[0, 0, RAM.base, 0x1000, 5]).is_ok());
+        for w in [[0, 0, RAM.base, 0, 0], [0, 0, RAM.base, 0x1000, 0x1000], [0, 0, RAM.base - 4, 0x1000, 0], [0, 0, RAM.base, 0x2_0000, 0], [0, 0, u32::MAX, 0x1000, 0]] {
+            assert!(console(&RAM, &w).is_err());
+        }
+    }
+
+    #[test]
+    fn ring_information() {
+        let info = |table, flows: u32, to: u32, from| {
+            let mut w = [0; RING_INFO_WORDS];
+            (w[0], w[13], w[14]) = (table, flows | to << 16, from);
+            RingInfo::parse(&RAM, &w)
+        };
+        let r = info(RAM.base, 280, 283, 5).unwrap();
+        assert_eq!((r.to_chip, r.from_chip), (283, 5));
+        for bad in [info(RAM.base, 0, 10, 5), info(RAM.base, 513, 600, 5), info(RAM.base, 10, 11, 5), info(RAM.base, 10, 12, 2), info(RAM.base, 10, 1025, 5), info(RAM.base, 10, 12, 1025), info(0, 10, 12, 5), info(RAM.base + RAM.size - 76, 10, 12, 5)] {
+            assert!(bad.is_err());
+        }
+        for (to, from) in [(12, 3), (283, 5), (1024, 1024)] {
+            for size in [2, 4] {
+                let (at, all) = RingInfo { table: 0, to_chip: to, from_chip: from }.index_offsets(size);
+                let len = [to, to, from, from].map(|n| n as usize * size);
+                for i in 0..4 {
+                    assert!(at[i] % 8 == 0 && at[i] + len[i] <= at.get(i + 1).copied().unwrap_or(all));
+                }
+                assert!(all <= 0x4000);
+            }
+        }
+    }
+
+    #[test]
+    fn rings_go_round() {
+        let mut out = Outgoing::new(4);
+        assert_eq!(out.next(0), Ok((0, 1)));
+        assert_eq!(out.next(0), Ok((1, 2)));
+        assert_eq!(out.next(0), Ok((2, 3)));
+        assert!(out.next(0).is_err() && out.next(4).is_err() && out.next(u32::MAX).is_err());
+        assert_eq!(out.next(1), Ok((3, 4)));
+        assert_eq!(out.write, 0);
+        let mut out = Outgoing::new(1024);
+        let sequences: Vec<u8> = (0..300).map(|_| out.next(1023).unwrap().1).collect();
+        assert_eq!(&sequences[250..255], [251, 252, 0, 1, 2]);
+
+        let mut ring = Incoming::new(2);
+        assert_eq!((ring.waiting(0), ring.waiting(1)), (Ok(false), Ok(true)));
+        assert!(ring.waiting(2).is_err() && ring.waiting(u32::MAX).is_err());
+        let both = Check { sequence: true, checksum: true };
+        let good = [0x0100_000c, 7, 0x0100_000c ^ 7];
+        assert!(ring.arrived(both, &good));
+        assert!(!ring.arrived(both, &[0x0100_000c, 7, 8]) && !ring.arrived(both, &[0, 0, 0]));
+        ring.advance();
+        assert!(!ring.arrived(both, &good));
+        assert_eq!(ring.waiting(1), Ok(false));
+    }
+
+    #[test]
+    fn messages() {
+        assert_eq!(post_control(true, 3, 0xf980_0000, 8192, 9), [0x0900_000d, 3, 8192, 0, 0xf980_0000, 0, 0, 0, 0, 0]);
+        assert_eq!(post_receive(20, 0xf990_0000, 2048, 1), [0x0100_0011, 20, 2048 << 16, 0, 0, 0, 0xf990_0000, 0]);
+        assert_eq!(command(262, 5, 0xf984_0000, 4, 256, 2), [0x0200_0009, 0xfffe, 262, 4 << 16 | 5, 256, 0, 0xf984_0000, 0, 0, 0]);
+        assert_eq!(
+            message(&[0x0100_000c, 9, 0xffe9, 5 << 16 | 256, 262, 0]),
+            Message::Reply { id: 9, status: -23, len: 256, transaction: 5, number: 262 }
+        );
+        assert_eq!(message(&[0xe, 2, 0, 100, 0, 0]), Message::Event { id: 2, len: 100 });
+        assert_eq!(message(&[0x7f, 2, 0, 100, 0, 0]), Message::Other(0x7f));
+    }
+
+    #[test]
+    fn buffers_come_back_once() {
+        let mut p = Posted::new(9, 2);
+        assert_eq!(p.ids().collect::<Vec<_>>(), [(9, 0), (10, 1)]);
+        assert!(p.take(9).is_err());
+        p.give(0);
+        p.give(1);
+        assert_eq!(p.take(10), Ok(1));
+        assert!(p.take(10).is_err() && p.take(8).is_err() && p.take(11).is_err() && p.take(u32::MAX).is_err() && p.take(0).is_err());
+        assert_eq!(p.take(9), Ok(0));
+    }
+
+    #[test]
+    fn files_in_pieces() {
+        let file: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
+        let p: Vec<Vec<u8>> = pieces(&file).collect();
+        assert_eq!(p.iter().map(|v| u16::from_le_bytes([v[0], v[1]])).collect::<Vec<_>>(), [0x1002, 0x1000, 0x1004]);
+        assert_eq!(p.iter().flat_map(|v| v[12..].to_vec()).collect::<Vec<_>>(), file);
+        assert_eq!(&p[2][2..12], [2, 0, 200, 0, 0, 0, 0, 0, 0, 0]);
+        let one: Vec<Vec<u8>> = pieces(&file[..10]).collect();
+        assert_eq!((one.len(), one[0][0]), (1, 6));
+        assert_eq!(variable("ver", b"x"), b"ver\0x");
+    }
+
+    #[test]
+    fn log_text_hides_addresses() {
+        assert_eq!(text(b"mac 02:1A:11:22:33:44\r\n\x1b[1mok\0"), "mac 02:1A:11:xx:xx:xx\n[1mok");
+        assert_eq!(text(b"12:34:56:78:9"), "12:34:56:78:9");
+        assert_eq!(text(b"a02-1a-11-22-33-44"), "a02-1a-11-xx-xx-xx");
+    }
+}
