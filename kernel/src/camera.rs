@@ -4,7 +4,7 @@
 //! `gen-camera/1` protocol (docs/camera.md): on QEMU the console on a
 //! two-port bus (`tools/qemu.py --camera`), on the Pixel 8 the debug
 //! bridge's `localabstract:gen-camera` stream. The frame source is the
-//! gen-camera package's (github.com/chigichan24/gen-camera): a test card,
+//! gen-camera package's (github.com/gen-mobile/gen-camera): a test card,
 //! an image file, or a computer's camera. A sensor driver on the phone can
 //! take its place later without changing the Functions.
 //!

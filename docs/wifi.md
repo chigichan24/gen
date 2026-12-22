@@ -91,7 +91,7 @@ memory after joining, and is not stored, so gen asks again after a restart.
 Where the user taps stays out of the log meanwhile. The debug bridge takes
 no picture of the screen while a password is typed.
 
-[gen-wifi](https://github.com/chigichan24/gen-wifi) decides how to join: WPA3 if the network and the radio
+[gen-wifi](https://github.com/gen-mobile/gen-wifi) decides how to join: WPA3 if the network and the radio
 can, else WPA2, always with AES. Open networks, WEP and TKIP are listed but
 cannot be joined. The crate also holds gen's half of the 4-way handshake,
 checked against recorded ones.

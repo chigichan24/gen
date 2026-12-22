@@ -8,8 +8,8 @@ useful, and lets the rest go.
 It is a new kernel written from scratch in Rust for AArch64. It runs on
 QEMU and on a real Google Pixel 8, and its core also runs in your browser.
 
-**[Try it in your browser](https://chigichan24.github.io/gen/)** ·
-**[Learn how it works](https://chigichan24.github.io/gen/learn/)**
+**[Try it in your browser](https://gen-mobile.github.io/gen/)** ·
+**[Learn how it works](https://gen-mobile.github.io/gen/learn/)**
 
 | On a Pixel 8 | Generated on demand | Japanese and Chinese glyphs, side by side |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ starts empty still does what you ask.
 
 ## Running it
 
-In a browser: open the [demo](https://chigichan24.github.io/gen/). The
+In a browser: open the [demo](https://gen-mobile.github.io/gen/). The
 kernel's Generator, Store and renderer run there as WebAssembly, and Cells
 run as AArch64 machine code under the same isolation rules.
 
@@ -111,7 +111,7 @@ On a Pixel 8: see [docs/hardware.md](docs/hardware.md).
 | [docs/verification.md](docs/verification.md) | Kani isolation proofs, proof-carrying Cells, contracts |
 | [docs/compatibility.md](docs/compatibility.md) | What compatibility with A2UI and AppFunctions means, and the conformance harness |
 | [docs/providers.md](docs/providers.md) | Calling the AppFunctions of existing apps |
-| [docs/camera.md](docs/camera.md) | The camera Functions, photos on screen, and frame sources ([gen-camera](https://github.com/chigichan24/gen-camera)) |
+| [docs/camera.md](docs/camera.md) | The camera Functions, photos on screen, and frame sources ([gen-camera](https://github.com/gen-mobile/gen-camera)) |
 | [docs/anticipation.md](docs/anticipation.md) | Intents gen proposes before the user asks: from notifications now, the user's own state later |
 | [docs/registry.md](docs/registry.md) | Function registries: publish what a device generated, pull it elsewhere, Lean-checked |
 | [docs/network.md](docs/network.md) | HTTPS only: how that is enforced, asked about and checked |
@@ -121,10 +121,10 @@ On a Pixel 8: see [docs/hardware.md](docs/hardware.md).
 | [docs/prior-art.md](docs/prior-art.md) | The research behind the design, and what was adopted or rejected |
 
 The Android guest images and the bridge that calls AppFunctions inside
-Android live in [gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions).
+Android live in [gen-AppFunctions](https://github.com/gen-mobile/gen-AppFunctions).
 The network's parts that need no hardware are crates of their own:
-[gen-https](https://github.com/chigichan24/gen-https) and
-[gen-wifi](https://github.com/chigichan24/gen-wifi).
+[gen-https](https://github.com/gen-mobile/gen-https) and
+[gen-wifi](https://github.com/gen-mobile/gen-wifi).
 The demo site is built from [site/](site/) by `site/build.sh`.
 
 ## License

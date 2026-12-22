@@ -6,7 +6,7 @@ AppFunctions, and answers the way the platform would: results under
 `androidAppfunctionsReturnValue`, failures as AppFunctionException codes.
 It exists so gen's side of the protocol can be tested without an Android
 guest. The real provider, which calls AppFunctions of installed APKs, lives
-in https://github.com/chigichan24/gen-AppFunctions. See docs/providers.md.
+in https://github.com/gen-mobile/gen-AppFunctions. See docs/providers.md.
 
   tools/provider_stub.py --socket /tmp/provider.sock
 

@@ -144,7 +144,7 @@
   <h2>Two guests: a small Linux, then Android</h2>
   <p>gen boots a guest from a <em>guest bundle</em>: a Linux kernel, an initial RAM disk and
     a command line, built in
-    <a href="https://github.com/chigichan24/gen-appfunctions">gen-AppFunctions</a>.</p>
+    <a href="https://github.com/gen-mobile/gen-appfunctions">gen-AppFunctions</a>.</p>
   <ol>
     <li><strong>A minimal Linux</strong> with a tiny provider that plays a notes app. It
       boots on both interrupt-controller versions, sleeps for the right time, sees the RAM gen
@@ -242,8 +242,8 @@
   <table>
     <thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead>
     <tbody>
-      <tr><td>Android froze after a few minutes</td><td>With five devices interrupting, every list register could be busy. gen masked the expired timer <em>before</em> trying to inject it; the injection failed, and the guest never heard from its timer again.</td><td>Mask the timer only once it is injected (<a href="https://github.com/chigichan24/gen/commit/641721d"><code>641721d</code></a>).</td></tr>
-      <tr><td>Android froze early in boot</td><td>A guest re-armed its timer inside the timer's own handler, and it expired again before the handler finished. gen saw the interrupt still in a list register, treated it as already delivered, and masked it.</td><td>Make an interrupt that is still being handled also pending again (<a href="https://github.com/chigichan24/gen/commit/9004209"><code>9004209</code></a>).</td></tr>
+      <tr><td>Android froze after a few minutes</td><td>With five devices interrupting, every list register could be busy. gen masked the expired timer <em>before</em> trying to inject it; the injection failed, and the guest never heard from its timer again.</td><td>Mask the timer only once it is injected (<a href="https://github.com/gen-mobile/gen/commit/641721d"><code>641721d</code></a>).</td></tr>
+      <tr><td>Android froze early in boot</td><td>A guest re-armed its timer inside the timer's own handler, and it expired again before the handler finished. gen saw the interrupt still in a list register, treated it as already delivered, and masked it.</td><td>Make an interrupt that is still being handled also pending again (<a href="https://github.com/gen-mobile/gen/commit/9004209"><code>9004209</code></a>).</td></tr>
     </tbody>
   </table>
   <p>Both came with a boot self-test that reproduces the situation and fails without the fix.
@@ -284,9 +284,9 @@
 </main>
 
 <footer class="wrap">
-  <p>More in the repository: <a href="https://github.com/chigichan24/gen/blob/main/docs/hypervisor.md">hypervisor</a>,
-    <a href="https://github.com/chigichan24/gen/blob/main/docs/providers.md">providers</a>, and
-    <a href="https://github.com/chigichan24/gen-appfunctions">gen-AppFunctions</a>.</p>
+  <p>More in the repository: <a href="https://github.com/gen-mobile/gen/blob/main/docs/hypervisor.md">hypervisor</a>,
+    <a href="https://github.com/gen-mobile/gen/blob/main/docs/providers.md">providers</a>, and
+    <a href="https://github.com/gen-mobile/gen-appfunctions">gen-AppFunctions</a>.</p>
 </footer>
 </body>
 </html>

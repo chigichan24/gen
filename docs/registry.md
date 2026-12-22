@@ -18,7 +18,7 @@ Both ways of living with it are first-class:
   on the device, as before. gen without a registry is the same minimal
   system.
 
-The official registry is [gen-registry](https://github.com/chigichan24/gen-registry).
+The official registry is [gen-registry](https://github.com/gen-mobile/gen-registry).
 Anyone can run another: a registry is a directory of static files.
 
 ## Where Lean checks
@@ -160,7 +160,7 @@ was tested with. `--asm` publishes a hand-written Cell with `--example`s.
 
 ```sh
 tools/qemu.py --model fake --registry ../gen-registry --type "split the bill" --wait 30
-tools/qemu.py --model fake --registry https://raw.githubusercontent.com/chigichan24/gen-registry/main ...
+tools/qemu.py --model fake --registry https://raw.githubusercontent.com/gen-mobile/gen-registry/main ...
 ```
 
 A device with a network needs neither: without `--registry`, gen asks the

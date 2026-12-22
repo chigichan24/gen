@@ -35,9 +35,9 @@ chacha20 = { version = "0.9", default-features = false }
 ed25519-compact = { version = "2", default-features = false }
 # The network (docs/network.md): TCP/IP and DHCP, and the HTTPS client that
 # is the only thing gen uses them for.
-gen-https = { git = "https://github.com/chigichan24/gen-https", rev = "7d063ff90cf99a66a5fc5c434f3399d9317fbc99" }
+gen-https = { git = "https://github.com/gen-mobile/gen-https", rev = "7d063ff90cf99a66a5fc5c434f3399d9317fbc99" }
 # How to join a protected Wi-Fi network, and its keys (docs/wifi.md).
-gen-wifi = { git = "https://github.com/chigichan24/gen-wifi", rev = "817ed3aaa15bb82e599d09f74795dbf625c4b3ee" }
+gen-wifi = { git = "https://github.com/gen-mobile/gen-wifi", rev = "817ed3aaa15bb82e599d09f74795dbf625c4b3ee" }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 smoltcp = { version = "0.13.1", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4"] }
 getrandom = { version = "0.2", default-features = false, features = ["custom"] }

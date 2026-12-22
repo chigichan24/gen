@@ -8,7 +8,7 @@ An **external provider** lets gen call those, so a function fault becomes
 The provider is optional and lives outside gen. gen holds only the hook and
 the protocol defined here; the Android side (the guest, the bridge that calls
 AppFunctions, and their build) lives in
-[gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions). Without
+[gen-AppFunctions](https://github.com/gen-mobile/gen-AppFunctions). Without
 a provider, gen behaves exactly as it does today.
 
 ## What changes and what does not

@@ -8,10 +8,10 @@ card, an image file or a computer's camera today, a sensor driver on the
 phone later.
 
 The frame sources, and a checker for them, live in
-[gen-camera](https://github.com/chigichan24/gen-camera), the first of gen's
+[gen-camera](https://github.com/gen-mobile/gen-camera), the first of gen's
 official per-capability packages (`gen-XXX`). gen holds only the Functions,
 the link and the protocol below. Grouping capabilities ("sensors") is left
-to [gen-registry](https://github.com/chigichan24/gen-registry)'s index;
+to [gen-registry](https://github.com/gen-mobile/gen-registry)'s index;
 there is no abstract sensor layer in gen.
 
 | Typed "写真を撮って" | After "許可する" |

@@ -13,7 +13,7 @@ use serde_json::Value;
 
 /// The registry gen asks over its own network (docs/registry.md).
 #[cfg(not(feature = "test-network"))]
-const SOURCE: &str = "https://raw.githubusercontent.com/chigichan24/gen-registry/main";
+const SOURCE: &str = "https://raw.githubusercontent.com/gen-mobile/gen-registry/main";
 /// A server of tools/network_check.py's.
 #[cfg(feature = "test-network")]
 const SOURCE: &str = env!("GEN_TEST_REGISTRY");

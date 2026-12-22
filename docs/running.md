@@ -2,7 +2,7 @@
 
 gen runs on QEMU's AArch64 `virt` machine, on a Pixel 8
 ([hardware.md](hardware.md)) and, in part, in a browser (the
-[demo](https://chigichan24.github.io/gen/), built from `site/`). This page
+[demo](https://gen-mobile.github.io/gen/), built from `site/`). This page
 is about QEMU.
 
 Requirements: Rust (stable) with the `aarch64-unknown-none` target, and

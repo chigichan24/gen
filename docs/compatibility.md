@@ -156,7 +156,7 @@ tools/conformance.py --update-baseline
 - A2 and F3, above. F3 should cover gen's and apps' Functions together.
 - Level P against a real app: run `tools/provider_check.py` and the
   `providers` cases against the bridge in
-  [gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions).
+  [gen-AppFunctions](https://github.com/gen-mobile/gen-AppFunctions).
 - Evaluate A2UI functions on the client, for `validation_result.yaml`.
 - Write `app_functions_v2.xml` byte for byte, so gen's Functions can be read
   by Android tooling directly.

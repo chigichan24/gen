@@ -93,7 +93,7 @@ command line, with a small header (format in `kernel/src/guest.rs`). QEMU
 loads it into guest RAM (`tools/qemu.py --guest FILE`); gen checks the
 header, lays the kernel, initrd and device tree out as Linux's arm64 boot
 protocol asks, and starts it. Bundles are built in
-[gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions)
+[gen-AppFunctions](https://github.com/gen-mobile/gen-AppFunctions)
 (`guest/build.sh`), which also checks one boots under gen
 (`tests/guest_boot.py`):
 
@@ -303,7 +303,7 @@ that reason: it copies registers and nothing else.
 | M5 | The same on the Pixel 8 | Done (see Real hardware) |
 
 The guest images and their build live in
-[gen-AppFunctions](https://github.com/chigichan24/gen-AppFunctions), not
+[gen-AppFunctions](https://github.com/gen-mobile/gen-AppFunctions), not
 here.
 
 ## Real hardware

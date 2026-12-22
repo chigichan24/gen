@@ -77,7 +77,7 @@ anything, and Kani still reports success. Every harness therefore has
 of the window, a granted call that is invoked, an `svc` and a non-`svc`
 trap, ...), and `tools/kani_check.py` fails unless every one of them is
 reachable. 31 harnesses, every condition reached (on each board); three more,
-about URLs, are in [gen-https](https://github.com/chigichan24/gen-https).
+about URLs, are in [gen-https](https://github.com/gen-mobile/gen-https).
 
 **No endless proofs.** A SAT solver may never decide a harness that compares
 products of two unknowns. `tools/kani_check.py` fails a harness that has no
