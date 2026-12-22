@@ -31,6 +31,10 @@ tools/qemu.py --model anthropic --interactive
 # waits for tmp/manual/response-NNN.txt. Drive the device by appending
 # commands (type, tap X,Y, screenshot PATH, sleep S, quit) to tmp/ctl.
 tools/qemu.py --model manual --control tmp/ctl --disk tmp/gen.img
+
+# The model that runs inside gen itself (docs/llm.md; very slow in QEMU).
+tools/fetch_model.py model.gguf
+tools/qemu.py --local-model model.gguf --control tmp/ctl
 ```
 
 | Home (static) | After "Count my taps" and two taps | After typing "roll a die" |

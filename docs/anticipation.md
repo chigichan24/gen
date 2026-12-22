@@ -62,8 +62,9 @@ marked *enforced* are in the code today.
 7. **The closer to the body, the closer to the device.** Today signals go
    to whichever model backend gen uses, and the prompt says so. Step 2
    signals should go only to an on-device model, and step 3 signals must
-   not leave the device at all, not even to a registry. *Planned*: it needs
-   the on-device model backend ([concepts.md](concepts.md), Generator).
+   not leave the device at all, not even to a registry. The on-device
+   model exists ([llm.md](llm.md)) and proposals stay with it when it is
+   there; refusing to use any other for these signals is *planned*.
 8. **States, not streams.** Raw biosignals are reduced on the device to a
    few named states ("slept 4 h", "heart rate high for 10 min while still")
    before any model sees them. The reducer is a Cell, ideally a proved one,
@@ -139,7 +140,7 @@ inbox).
    permissions), through an app's AppFunctions or a connector.
 3. **Learning from "Not now"**, kept on the device: what the user declines
    lowers what is proposed for that app.
-4. **On-device model** for step 2 and 3 signals (rule 7).
+4. **Only the on-device model** ([llm.md](llm.md)) for step 2 and 3 signals (rule 7).
 5. **Body signals**: a heart-rate source over Bluetooth LE (the standard
    Heart Rate profile) reduced by a proved Cell to named states (rule 8).
 6. **A proof of rule 2**: a Kani harness that the anticipation path can

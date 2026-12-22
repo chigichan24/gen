@@ -151,9 +151,9 @@ complete(request) -> stream of tokens
 ```
 
 The Generator only builds requests and parses A2UI, Function calls and Cell
-code out of the stream. The first backend is a remote model reached over the
-network; an on-device backend replaces it later for latency, privacy and
-offline use. The kernel never sees the model.
+code out of the stream. One backend is a large model reached through a
+computer; the other is a small one on the device itself ([llm.md](llm.md)),
+for latency, privacy and offline use.
 
 ### Store
 

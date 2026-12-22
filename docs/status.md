@@ -11,6 +11,7 @@ What gen can do, where it runs, and what comes next. The design is in
 | A2UI screens drawn by gen's renderer | virtio-gpu | the panel the bootloader leaves lit | canvas |
 | Input | virtio-input, serial console | touch screen, volume and power keys | mouse, keyboard |
 | Generator and model backend | host bridge over virtio-console | host bridge over USB (adb) | in the page |
+| The model on the device ([llm.md](llm.md)) | yes, slowly (emulated) | not yet tried | no |
 | Generated screens (a tap counter generated from a tap) | yes | yes | yes |
 | Function fault: Cells generated, test-run, repaired, registered | yes | same code, not yet tried on the phone | yes (Cells interpreted) |
 | Store: Cells and the last screen survive a reboot | virtio-blk | not yet (UFS works; no Store partition yet) | localStorage |
@@ -33,10 +34,10 @@ and [compatibility.md](compatibility.md).
 
 ## Not done yet
 
-- **A model on the device.** Today the model runs on a computer: Claude,
-  a deterministic fake for tests, or a person or isolated agent writing
-  each answer by hand. The model backend is one small interface so an
-  on-device model can replace it.
+- **The on-device model on the phone** ([llm.md](llm.md)). gen runs a small
+  model on its own cores on QEMU; the phone still asks a model on a
+  computer. Writing Cells on the device, and running the model beside an
+  Android guest, are open.
 - **The rest of a phone**, each built when something needs it: storage on
   the Pixel 8 (so its Cells persist), typing on the phone.
 - **Provenance in the Store**: which Intent and which model made each Cell.
