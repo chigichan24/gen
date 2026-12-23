@@ -1809,3 +1809,242 @@ mod speech_tests {
         assert_eq!(samples(&[1, 0, 0xff, 0xff, 9]), [1, -1]);
     }
 }
+
+#[path = "../../kernel/src/aoc_proto.rs"]
+pub mod aoc_proto;
+
+#[cfg(test)]
+mod aoc_proto_tests {
+    use super::aoc_proto::*;
+
+    /// The Pixel 8's map: its own memory, a reserved part behind it, and
+    /// blocks of registers and of on-chip memory.
+    const WINDOWS: [(u32, u64, u32); 7] = [
+        (0x9800_0000, 0x9400_0000, 0x300_0000),
+        (0x9B00_0000, 0x9700_0000, 0x40_0000),
+        (0x9E00_0000, 0x1510_0000, 0x20_0000),
+        (0x9E20_0000, 0x1640_0000, 0x10_0000),
+        (0x9E50_0000, 0x1120_0000, 0x10_0000),
+        (0x9E30_0000, 0x4000_0000, 0x8_0000),
+        (0x9E38_0000, 0x4040_0000, 0x8_0000),
+    ];
+
+    fn windows() -> Vec<Window> {
+        WINDOWS.iter().map(|&(from, to, size)| Window { from, to, size }).collect()
+    }
+
+    fn file() -> Vec<u8> {
+        let mut f = vec![0u8; HEADER + 256];
+        let mut put = |at: usize, v: u32| f[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(0x400, u32::from_le_bytes(*b"AOC\0"));
+        put(0x404, 2);
+        put(0x584, 0x9400_0000);
+        put(0x588, 0x1C0_0000);
+        put(0x594, 0x38 << 16 | 0xC0);
+        for (i, (from, to, size)) in WINDOWS.into_iter().enumerate() {
+            let v = from as u64 >> 12 | (to >> 12) << 20 | (size as u64 >> 12) << 44;
+            put(0x640 + 8 * i, v as u32);
+            put(0x644 + 8 * i, (v >> 32) as u32);
+        }
+        put(HEADER, 0xAABB_CCDD);
+        put(HEADER + 12, 0x1C0_0000);
+        put(HEADER + 32, 0x8000);
+        put(HEADER + 36, 0x2280);
+        f[HEADER + 48..HEADER + 56].copy_from_slice(b"1-test\0x");
+        f
+    }
+
+    #[test]
+    fn the_firmware_file_says_what_it_needs() {
+        let i = image(&file()).unwrap();
+        assert_eq!((i.version.as_str(), i.load, i.shared, i.commands), ("1-test", 0x9400_0000, 0x1C0_0000, (0x8000, 0x2280)));
+        assert_eq!(i.windows, windows());
+    }
+
+    #[test]
+    fn a_damaged_file_is_refused() {
+        let good = file();
+        for len in [0, 100, 0x584, HEADER, HEADER + 40] {
+            assert!(image(&good[..len]).is_err());
+        }
+        for (at, v) in [(0x400, 0u32), (0x404, 3), (0x594, 0xFFFF_FFFF), (0x594, 0), (0x588, 4096), (HEADER, 0)] {
+            let mut bad = good.clone();
+            bad[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            assert!(image(&bad).is_err(), "{at:#x}");
+        }
+    }
+
+    #[test]
+    fn the_memory_unit_leads_to_the_windows_and_nowhere_else() {
+        const LEVEL2: u64 = 0xFA44_0000;
+        let w = windows();
+        let (first, second) = tables(&w, LEVEL2).unwrap();
+        assert!(first.iter().all(|e| e.0 < LEVEL1) && second.iter().all(|t| t.len() == super::aoc_proto::LEVEL2));
+        for page in 0..1u32 << 20 {
+            let from = page << 12 | 0x234;
+            let wanted = w.iter().find(|w| (w.from..w.from + w.size).contains(&from)).map(|w| w.to + (from - w.from) as u64);
+            assert_eq!(walk(&first, &second, LEVEL2, from), wanted, "{from:#x}");
+        }
+        let twice = [w[0], w[0]];
+        assert!(tables(&twice, LEVEL2).is_err());
+        assert!(tables(&[w[5], w[5]], LEVEL2).is_err());
+        assert!(tables(&[Window { size: 100, ..w[0] }], LEVEL2).is_err());
+    }
+
+    struct Fake(Vec<u32>);
+
+    impl Memory for Fake {
+        fn size(&self) -> u32 {
+            4 * self.0.len() as u32
+        }
+        fn read(&self, at: u32) -> u32 {
+            assert!(at % 4 == 0, "{at:#x}");
+            self.0[at as usize / 4]
+        }
+        fn write(&mut self, at: u32, value: u32) {
+            assert!(at % 4 == 0, "{at:#x}");
+            self.0[at as usize / 4] = value;
+        }
+        fn barrier(&self) {}
+    }
+
+    const FIRST: u32 = 0x100;
+    const EACH: u32 = 92;
+    /// Offsets of the counters of service `s`.
+    fn up(s: u32) -> u32 {
+        FIRST + s * EACH + 36
+    }
+    fn down(s: u32) -> u32 {
+        up(s) + 28
+    }
+
+    /// A queue (4 messages of up to 24 bytes each way) and a ring (64 bytes).
+    fn fake() -> Fake {
+        let mut m = Fake(vec![0; 1024]);
+        m.write(0, RUNNING);
+        for (at, v) in [(24, 2), (28, EACH), (32, FIRST), (36, u32::from_le_bytes(*b"v1\0\0"))] {
+            m.write(at, v);
+        }
+        m.write(FIRST, u32::from_le_bytes(*b"talk"));
+        m.write(FIRST + 32, 35 % 32 << 19);
+        m.write(FIRST + EACH, u32::from_le_bytes(*b"ring"));
+        m.write(FIRST + EACH + 32, 1 << 16 | 5 << 19);
+        for (at, r) in [(up(0), [0x400, 32, 4]), (down(0), [0x500, 32, 4]), (up(1), [0x600, 64, 1])] {
+            (0..3).for_each(|i| m.write(at + 4 * i, r[i as usize]));
+        }
+        m
+    }
+
+    #[test]
+    fn services_are_found_and_nonsense_is_not_followed() {
+        let mut m = fake();
+        let (version, s) = services(&m).unwrap();
+        assert_eq!(version, "v1");
+        assert_eq!((s[0].name.as_str(), s[0].ring, s[0].doorbell), ("talk", false, 3));
+        assert_eq!((s[1].name.as_str(), s[1].ring, s[1].doorbell, s[1].down.size), ("ring", true, 5, 0));
+        // A queue that would lie outside the memory is no queue.
+        m.write(down(0), 0xFFFF_FF00);
+        let s = services(&m).unwrap().1;
+        assert!(!s[0].down.send(&mut m, b"hello"));
+        for (at, v) in [(0, 0), (24, 0), (24, 100_000), (28, 8), (32, 0xFFFF_FFFC)] {
+            let mut m = fake();
+            m.write(at, v);
+            assert!(services(&m).is_err(), "{at}");
+        }
+    }
+
+    #[test]
+    fn messages_go_through_a_queue_in_order() {
+        let mut m = fake();
+        let s = services(&m).unwrap().1.remove(0);
+        // The counters only ever grow, and wrap at 2^32.
+        for at in [down(0) + 12, down(0) + 16] {
+            m.write(at, 0xFFFF_FFFC);
+        }
+        // What gen sends is what the other side takes, seen from there.
+        for round in 0..5u8 {
+            for i in 0..4 {
+                assert!(s.down.send(&mut m, &[round, i, 7, 8, 9]));
+            }
+            assert!(!s.down.send(&mut m, &[1]), "full");
+            for i in 0..4 {
+                assert_eq!(s.down.receive(&mut m).unwrap(), [round, i, 7, 8, 9]);
+            }
+            assert!(s.down.receive(&mut m).is_none());
+        }
+        assert!(s.down.send(&mut m, &[0; 24]) && !s.down.send(&mut m, &[0; 25]));
+        // A length from the other side that is too much is cut.
+        m.write(0x400, 0xFFFF);
+        m.write(up(0) + 12, 1);
+        assert_eq!(s.up.receive(&mut m).unwrap().len(), 24);
+    }
+
+    #[test]
+    fn sound_comes_out_of_the_ring_whole_or_is_counted_as_lost() {
+        let mut m = fake();
+        let s = services(&m).unwrap().1.remove(1);
+        let mut next = 0u32;
+        let mut put = |m: &mut Fake, n: u32| {
+            for _ in 0..n {
+                m.write(0x600 + next * 4 % 64, next);
+                next += 1;
+            }
+            m.write(up(1) + 12, next * 4);
+        };
+        put(&mut m, 10);
+        assert_eq!(s.up.take(&mut m, 4), ((0..4).collect(), 0));
+        assert_eq!(s.up.take(&mut m, 100), ((4..10).collect(), 0));
+        assert_eq!(s.up.take(&mut m, 100), (vec![], 0));
+        put(&mut m, 16);
+        assert_eq!(s.up.take(&mut m, 100), ((10..26).collect(), 0));
+        put(&mut m, 30); // more than the ring holds: 26..56
+        assert_eq!(s.up.take(&mut m, 100), ((48..56).collect(), 22));
+        put(&mut m, 5);
+        s.up.empty(&mut m);
+        put(&mut m, 3);
+        assert_eq!(s.up.take(&mut m, 100), ((61..64).collect(), 0));
+        // A place outside the ring is not read.
+        put(&mut m, 3);
+        m.write(up(1) + 24, 4096);
+        assert_eq!(s.up.take(&mut m, 100), (vec![], 0));
+    }
+
+    #[test]
+    fn commands_have_their_lengths_and_answers_are_checked() {
+        let all = start(0, 22);
+        let lengths: Vec<_> = all.iter().map(|c| (c.id, c.bytes(1).len())).collect();
+        assert_eq!(lengths, [(233, 18), (224, 22), (359, 17), (233, 18), (208, 9), (319, 9), (293, 8)]);
+        assert_eq!(stop().bytes(9), [0, 9, 8, 0, 209, 0, 0, 0]);
+        let mut known = vec![0u8; 32];
+        assert!(!stop().known(&known));
+        known[16..].copy_from_slice(&stop().name.to_be_bytes());
+        assert!(stop().known(&known));
+        assert!(done(209, &[0, 9, 8, 0, 209, 0, 0, 0]).is_ok());
+        assert!(done(209, &[0, 9, 8, 0, 209, 0, 0xEA, 0xFF]).is_err());
+        assert!(done(208, &[0, 9, 8, 0, 209, 0, 0, 0]).is_err());
+        assert!(done(209, &[1, 2, 3, 4]).is_err());
+    }
+
+    #[test]
+    fn slower_sound_keeps_speech_and_loses_what_would_fold_over() {
+        let tone = |hz: f32| -> Vec<u32> {
+            (0..48_000).map(|i| ((i as f32 * hz * std::f32::consts::TAU / 48_000.0).sin() * 1e9) as i32 as u32).collect()
+        };
+        let loud = |s: &[i16]| (s.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / s.len() as f64).sqrt();
+        let through = |hz: f32| {
+            // In odd pieces, as it arrives.
+            let mut slower = Slower::new();
+            let out: Vec<i16> = tone(hz).chunks(481).flat_map(|c| slower.push(c)).collect();
+            assert!((15_990..=16_000).contains(&out.len()), "{}", out.len());
+            assert_eq!(out, Slower::new().push(&tone(hz)));
+            loud(&out[100..])
+        };
+        let full = 1e9 / 65536.0 / 2f64.sqrt();
+        for hz in [100.0, 1000.0, 5000.0] {
+            assert!((through(hz) / full - 1.0).abs() < 0.02, "{hz}");
+        }
+        for hz in [10_000.0, 15_000.0, 20_000.0] {
+            assert!(through(hz) < full / 500.0, "{hz}");
+        }
+    }
+}

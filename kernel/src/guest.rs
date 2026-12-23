@@ -590,5 +590,7 @@ pub fn idle() {
     crate::provider::poll();
     #[cfg(feature = "board-pixel8")]
     crate::zuma_wifi::idle();
+    #[cfg(feature = "board-pixel8")]
+    crate::zuma_aoc::idle();
     run_guest(false);
 }

@@ -66,6 +66,8 @@ impl Pool for Cores {
         crate::debug_bridge::service();
         #[cfg(feature = "board-pixel8")]
         crate::zuma_wifi::idle();
+        #[cfg(feature = "board-pixel8")]
+        crate::zuma_aoc::idle();
         LAST.store(smp::counter(), Ordering::Relaxed);
     }
 }

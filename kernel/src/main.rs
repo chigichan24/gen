@@ -121,6 +121,12 @@ mod zuma_pcie;
 mod wifi_proto;
 #[cfg(feature = "board-pixel8")]
 mod zuma_wifi;
+#[cfg(feature = "board-pixel8")]
+mod aoc_proto;
+#[cfg(feature = "board-pixel8")]
+mod trusty;
+#[cfg(feature = "board-pixel8")]
+mod zuma_aoc;
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;

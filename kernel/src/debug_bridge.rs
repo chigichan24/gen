@@ -474,6 +474,7 @@ const HELP: &str = "gen debug bridge commands (adb shell CMD, or adb exec-out CM
   pcie state|up [isolation|power|phy|link]|config   the Pixel 8's PCIe link to the Wi-Fi chip: bring it up (to a stage), read the chip's ID
   s2mpu state|test|confine   limit what the Wi-Fi chip (and the storage) can reach in memory; test tries it with storage reads (restart after it; Pixel 8)
   wifi load NAME BYTES|clear|cores|start|scan|state|marks|restrict 0|1|pm [0|1|2]|log   the Pixel 8's Wi-Fi chip: its files from the host (tools/wifi_files.py), its cores, its firmware (Pixel 8)
+  aoc load BYTES|state|trusty [gsa]|map|verify|start|up|services|record MS [MIC [GAIN]]   the Pixel 8's audio processor: its firmware from the host (tools/aoc_file.py), one step or all of its start, and its microphones (record: 16 kHz s16le, use exec-out)
   net speed URL [MB]        read up to MB (default 2) from a server the user allowed, and time it; see dmesg
   reboot [bootloader]       restart (bootloader: stop in Fastboot; Pixel 8)
 Addresses must be mapped; device registers are read as 32-bit words.";
@@ -640,6 +641,18 @@ impl Services for Commands<'_> {
             },
             #[cfg(feature = "board-pixel8")]
             ["wifi", rest @ ..] => text(crate::zuma_wifi::command(rest)),
+            #[cfg(feature = "board-pixel8")]
+            ["aoc", "load", bytes] => match number(bytes).and_then(crate::zuma_aoc::Load::new) {
+                Some(load) => Some(Box::new(load)),
+                None => text("aoc load: BYTES is the size of aoc.bin, and only before `aoc map`"),
+            },
+            #[cfg(feature = "board-pixel8")]
+            ["aoc", "record", rest @ ..] => match crate::zuma_aoc::record(rest) {
+                Ok(sound) => Some(Box::new(Bytes::new(sound))),
+                Err(e) => text(format!("aoc record: {e}")),
+            },
+            #[cfg(feature = "board-pixel8")]
+            ["aoc", rest @ ..] => text(crate::zuma_aoc::command(rest)),
             #[cfg(feature = "board-pixel8")]
             ["camtable", rest @ ..] => text(crate::zuma_csis::camtable_command(rest)),
             #[cfg(feature = "board-pixel8")]
