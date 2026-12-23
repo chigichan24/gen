@@ -489,8 +489,11 @@ impl Generator {
     fn push(&mut self, role: &'static str, content: String) {
         self.history.push(Message { role, content });
         if self.history.len() > MAX_HISTORY {
-            // Drop the oldest exchange, keeping user/assistant alternation.
-            self.history.drain(..2);
+            // Drop the older half at once, not an exchange each time: a model
+            // that remembers what it has read starts over whenever the
+            // beginning changes. Whole exchanges, so that user and
+            // assistant still take turns.
+            self.history.drain(..MAX_HISTORY / 4 * 2);
         }
     }
 }
