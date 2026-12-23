@@ -20,6 +20,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::fdt_read::CpuList;
 
 pub const MAX_WORKERS: usize = 4;
+/// Workers, and after them the cores left over (on the Pixel 8 the four
+/// little ones), which only `start_rest` starts.
+const MAX_CORES: usize = 8;
 
 const OFF: u64 = 0;
 const IDLE: u64 = 1;
@@ -43,7 +46,7 @@ const EMPTY: Slot = Slot {
     arg: AtomicU64::new(0),
     result: AtomicU64::new(0),
 };
-static SLOTS: [Slot; MAX_WORKERS] = [EMPTY; MAX_WORKERS];
+static SLOTS: [Slot; MAX_CORES] = [EMPTY; MAX_CORES];
 
 /// What a starting worker needs before its MMU is on: MAIR, TCR, TTBR0
 /// and SCTLR of EL1, as gen's core has them. Read with the MMU off, so
@@ -99,13 +102,42 @@ pub fn start_workers() -> usize {
     }
     let want = crate::guest::args().get("workers").and_then(|w| w.parse().ok()).unwrap_or(MAX_WORKERS);
     let (cores, n) = candidates();
+    start(0, &cores[..n.min(want)])
+}
+
+/// Start every core that is not up yet, for work that must visit them all
+/// (`run_on_all`); they take no part in `run_everywhere`. They stay up,
+/// asleep. Returns how many answered.
+#[cfg_attr(not(feature = "board-pixel8"), allow(dead_code))]
+pub fn start_rest() -> usize {
+    if !crate::hyp::available() || (MAX_WORKERS..MAX_CORES).any(|i| worker_core(i).is_some()) {
+        return 0;
+    }
+    // SAFETY: written once before this runs.
+    let cpus = unsafe { *(&raw const CPUS) };
+    let me = affinity(mpidr());
+    let mut cores = [0; MAX_CORES - MAX_WORKERS];
+    let mut n = 0;
+    for (m, _) in cpus.iter() {
+        let up = affinity(m) == me || (0..MAX_WORKERS).any(|i| worker_core(i) == Some(affinity(m)));
+        if !up && n < cores.len() {
+            cores[n] = m;
+            n += 1;
+        }
+    }
+    start(MAX_WORKERS, &cores[..n])
+}
+
+/// Start `cores`, with the slots from `first` on.
+fn start(first: usize, cores: &[u64]) -> usize {
     save_boot_regs();
     unsafe extern "C" {
         static _secondary: u8;
     }
     let entry = &raw const _secondary as u64;
     let mut up = 0;
-    for (i, &core) in cores[..n.min(want)].iter().enumerate() {
+    for (i, &core) in cores.iter().enumerate() {
+        let i = first + i;
         let slot = &SLOTS[i];
         slot.mpidr.store(core, Ordering::Relaxed);
         // PSCI CPU_ON (64-bit): target, entry point, context = slot index.
@@ -196,6 +228,23 @@ pub fn run_everywhere(job: &(dyn Fn(usize) + Sync)) {
         }
         slot.state.store(IDLE, Ordering::Release);
     }
+}
+
+/// Run `job(arg)` on this core and on every other core that is up and free;
+/// returns how many cores did it.
+#[cfg_attr(not(feature = "board-pixel8"), allow(dead_code))]
+pub fn run_on_all(job: extern "C" fn(u64) -> u64, arg: u64) -> usize {
+    let posted: [bool; MAX_CORES] = core::array::from_fn(|i| post(i, job, arg));
+    job(arg);
+    let mut n = 1;
+    for (slot, _) in SLOTS.iter().zip(posted).filter(|(_, p)| *p) {
+        while slot.state.load(Ordering::Acquire) != DONE {
+            core::hint::spin_loop();
+        }
+        slot.state.store(IDLE, Ordering::Release);
+        n += 1;
+    }
+    n
 }
 
 /// A check that workers really run gen's code on another core: each sums

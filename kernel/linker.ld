@@ -29,9 +29,9 @@ SECTIONS
     __stack_top = .;
     . += 0x4000; /* 16 KiB stack for the hypervisor at EL2 (src/hyp.rs) */
     __hyp_stack_top = .;
-    . += 4 * 0x10000; /* 64 KiB EL1 stacks for up to 4 worker cores (src/smp.rs) */
+    . += 8 * 0x10000; /* 64 KiB EL1 stacks for up to 8 other cores (src/smp.rs) */
     __worker_stacks_top = .;
-    . += 4 * 0x4000; /* and their 16 KiB EL2 stacks */
+    . += 8 * 0x4000; /* and their 16 KiB EL2 stacks */
     __worker_hyp_stacks_top = .;
 
     . = ALIGN(4096);

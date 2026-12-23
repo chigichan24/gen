@@ -8,7 +8,9 @@
 //! give each piece a number; messages go through two virtio rings in shared
 //! memory, whose descriptors name buffers by that number; and Trusty runs
 //! only while a core of ours is inside a call to it, so waiting for an
-//! answer means calling it with nothing to do.
+//! answer means calling it with nothing to do. One of its programs may
+//! belong to one core and runs only when *that* core calls, so gen calls
+//! from every core.
 //!
 //! Trusty sees only what is shared here: static pages of gen's that hold
 //! nothing else. They stay shared until a restart.
@@ -32,6 +34,7 @@ const VERSION_TEXT: u32 = 0xBC00_000A;
 const RESTART_LAST: u32 = 0x3C00_0000;
 const RESTART_FIQ: u32 = 0x3C00_0002;
 const NOP: u32 = 0x3C00_0003;
+const NEXT_INTERRUPT: u32 = 0xBC00_0003;
 const DESCRIBE: u32 = 0x3200_0014;
 const START: u32 = 0x3200_0015;
 const RESET: u32 = 0x3200_0017;
@@ -164,6 +167,36 @@ fn run(args: [u32; 3]) -> Result<()> {
     Err(String::from("trusty: never idle"))
 }
 
+/// One core's visit to Trusty: let it run what belongs to this core. Runs
+/// on any core, so no heap and no printing. Returns the last answer.
+extern "C" fn visit(_: u64) -> u64 {
+    let end = counter() + frequency() / 100;
+    let mut r = enter(NOP, [0; 3]);
+    while matches!(r, NOP_INTERRUPTED | BUSY) && counter() < end {
+        r = enter(NOP, [0; 3]);
+    }
+    r as u64
+}
+
+/// The interrupts Trusty wants handed on, by kind: for each core, shared,
+/// and doorbells to make a core call it.
+fn interrupts() -> String {
+    let list = |kind: u64| {
+        let mut out = Vec::new();
+        let mut next = 0;
+        while out.len() < 32 {
+            let irq = smc([NEXT_INTERRUPT as u64, next, kind, 0])[0] as i32;
+            if irq < 0 {
+                break;
+            }
+            out.push(irq);
+            next = irq as u64 + 1;
+        }
+        out
+    };
+    format!("interrupts for each core {:?}, shared {:?}, doorbells {:?}", list(1), list(0), list(2))
+}
+
 fn dsb() {
     // SAFETY: a barrier only.
     unsafe { asm!("dsb sy", options(nostack)) };
@@ -203,7 +236,7 @@ pub fn version() -> Result<String> {
         .collect();
     let ffa = smc([FFA_VERSION as u64, 0x1_0000, 0, 0])[0];
     let share = smc([FFA_FEATURES as u64, FFA_MEM_SHARE as u64, 0, 0])[0] as u32;
-    Ok(format!("trusty: {text}, calls {api}, FF-A {ffa:#x}, sharing {}", if share == FFA_SUCCESS { "yes" } else { "no" }))
+    Ok(format!("trusty: {text}, calls {api}, FF-A {ffa:#x}, sharing {}, {}", if share == FFA_SUCCESS { "yes" } else { "no" }, interrupts()))
 }
 
 fn ffa(what: &str, x: [u64; 4]) -> Result<[u64; 4]> {
@@ -286,6 +319,7 @@ impl Trusty {
     /// Set up the shared memory and Trusty's message device. Once only.
     pub fn open() -> Result<Trusty> {
         println!("{}", version()?);
+        println!("trusty: {} more cores up", crate::smp::start_rest());
         let me = ffa("asking for gen's name", [FFA_ID_GET as u64, 0, 0, 0])?[2] as u16;
         ffa("giving it the message pages", [FFA_RXTX_MAP as u64, shared!(tx) as u64, shared!(rx) as u64, 1])?;
         let devices = shared!(devices);
@@ -376,7 +410,7 @@ impl Trusty {
             if counter() > end {
                 return Err(String::from("trusty: no answer"));
             }
-            run([0; 3])?;
+            crate::smp::run_on_all(visit, 0);
             delay_us(200);
             return Ok(None);
         };
@@ -424,7 +458,7 @@ impl Trusty {
             if counter() > end {
                 return Err(String::from("trusty: does not take the message"));
             }
-            run([0; 3])?;
+            crate::smp::run_on_all(visit, 0);
             delay_us(100);
         }
         Ok(())
@@ -459,6 +493,7 @@ impl Trusty {
             if m.to == CONTROL && word(&m.body, 0) == 5 && word(&m.body, 2) == me {
                 return Err(format!("trusty: {service} hung up"));
             }
+            println!("trusty: a message from {} to {} nobody waits for: {:02x?}", m.from, m.to, &m.body[..m.body.len().min(32)]);
         };
         let mut over = Vec::from([5, 0, 0, 0, 4, 0, 0, 0]);
         over.extend(remote.to_le_bytes());
