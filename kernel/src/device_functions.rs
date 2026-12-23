@@ -26,8 +26,12 @@ pub fn register_all(registry: &mut Registry) {
                 return Err(Error::InvalidArgument("clock#now takes no arguments"));
             }
             let ms = timer::ticks() * 1000 / timer::TICK_HZ;
-            let (now, zone) = crate::rtc::local();
-            Ok(json!({ "now": now, "zone": zone, "uptimeMs": ms }).to_string())
+            let (now, zone, known) = crate::rtc::local();
+            let mut result = json!({ "now": now, "zone": zone, "uptimeMs": ms });
+            if !known {
+                result["note"] = json!("The clock is not set, so this may be wrong. Tell the user in their language.");
+            }
+            Ok(result.to_string())
         }),
         uses: 0,
         last_used: 0,

@@ -1653,6 +1653,14 @@ mod sketch_tests {
     }
 
     #[test]
+    fn a_value_with_parentheses() {
+        let p = parts("[A](go note=\"(a) b)\" n=1) [B](go x=(y))\n[C](go x=(y)");
+        assert_eq!(part(&p, "l0b0")["action"]["event"]["context"], json!({"note": "(a) b)", "n": 1}));
+        assert_eq!(part(&p, "l0b1")["action"]["event"]["context"], json!({"x": "(y)"}));
+        assert_eq!(part(&p, "l1b0")["component"], "Button");
+    }
+
+    #[test]
     fn what_the_user_did_in_words() {
         assert_eq!(told("Intent (typed by the user): 今何時？"), "今何時？");
         let tap = r#"Intent (A2UI action from a surface): {"version":"1.0","action":{"name":"red","context":{"red":2,"blue":5}}}"#;

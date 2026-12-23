@@ -168,6 +168,23 @@ fn fields(text: &str) -> Map<String, Value> {
     out
 }
 
+/// `text` up to the `)` that closes a button, and what follows it: a value
+/// may have parentheses of its own.
+fn closed(text: &str) -> Option<(&str, &str)> {
+    let (mut depth, mut quoted) = (0, false);
+    for (i, c) in text.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted && depth > 0 => depth -= 1,
+            ')' if !quoted => return Some((&text[..i], &text[i + 1..])),
+            _ => {}
+        }
+    }
+    // Unbalanced: the first one.
+    text.split_once(')')
+}
+
 /// The buttons of a line that is nothing but `[label](name key=value)`s.
 fn buttons(line: &str) -> Option<Vec<(&str, &str, Map<String, Value>)>> {
     let mut out = Vec::new();
@@ -181,7 +198,7 @@ fn buttons(line: &str) -> Option<Vec<(&str, &str, Map<String, Value>)>> {
             break;
         }
         let (label, after) = rest.strip_prefix('[')?.split_once("](")?;
-        let (action, after) = after.split_once(')')?;
+        let (action, after) = closed(after)?;
         // Words before the first `key=` are the name: `(score red red=0)`.
         let action = action.trim();
         let end = action.find('=').map_or(action.len(), |equals| action[..equals].rfind(' ').unwrap_or(0));

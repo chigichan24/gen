@@ -89,9 +89,9 @@ pub fn iso8601() -> String {
 
 /// `now()` for people: the date, time and weekday where the user is, and
 /// that place's distance from UTC (the boot argument `gen.utc_offset`, in
-/// minutes; gen does not know where it is). The text says so when the date
-/// is only a guess.
-pub fn local() -> (String, String) {
+/// minutes; gen does not know where it is). Last, whether the date is more
+/// than a guess.
+pub fn local() -> (String, String, bool) {
     let offset = crate::guest::args().get("utc_offset").and_then(|o| o.parse::<i64>().ok()).filter(|o| o.abs() <= 14 * 60).unwrap_or(0);
     let secs = now().saturating_add_signed(offset * 60);
     let time = utc(secs);
@@ -102,8 +102,7 @@ pub fn local() -> (String, String) {
         o => format!("UTC{}{:02}:{:02}", if o < 0 { '-' } else { '+' }, o.abs() / 60, o.abs() % 60),
     };
     // SAFETY: as in `set`.
-    let doubt = if unsafe { KNOWN } { "" } else { " (clock not set, may be wrong)" };
-    (format!("{} {} {day}{doubt}", &time[..10], &time[11..16]), zone)
+    (format!("{} {} {day}", &time[..10], &time[11..16]), zone, unsafe { KNOWN })
 }
 
 fn utc(secs: u64) -> String {
