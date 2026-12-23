@@ -200,6 +200,9 @@ fn surface(reply: &str) -> String {
     let mut parts: Vec<Value> = Vec::new();
     let mut children: Vec<String> = Vec::new();
     let lines = reply.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("```"));
+    // Buttons that send the same must still be told apart: each then says
+    // its label too.
+    let sent: Vec<_> = lines.clone().take(MAX_LINES).filter_map(buttons).flatten().map(|(_, name, values)| (name, values)).collect();
     for (i, line) in lines.take(MAX_LINES).enumerate() {
         let id = format!("l{i}");
         // A list the model began and left empty.
@@ -208,7 +211,10 @@ fn surface(reply: &str) -> String {
         }
         if let Some(buttons) = buttons(line) {
             let mut row = Vec::new();
-            for (k, (label, name, values)) in buttons.into_iter().enumerate() {
+            for (k, (label, name, mut values)) in buttons.into_iter().enumerate() {
+                if sent.iter().filter(|(n, v)| *n == name && *v == values).count() > 1 {
+                    values.insert("button".to_string(), label.into());
+                }
                 let (button, text) = (format!("l{i}b{k}"), format!("l{i}t{k}"));
                 parts.push(json!({ "id": text, "component": "Text", "text": plain(label) }));
                 parts.push(json!({ "id": button, "component": "Button", "child": text,

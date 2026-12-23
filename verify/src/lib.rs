@@ -1646,6 +1646,13 @@ mod sketch_tests {
     }
 
     #[test]
+    fn buttons_that_send_the_same() {
+        let p = parts("[赤 +1](score red=0) [青 +1](score red=0)\n[やめる](stop)");
+        assert_eq!(part(&p, "l0b1")["action"]["event"]["context"], json!({"button": "青 +1", "red": 0}));
+        assert_eq!(part(&p, "l1b0")["action"]["event"]["context"], json!({}));
+    }
+
+    #[test]
     fn what_the_user_did_in_words() {
         assert_eq!(told("Intent (typed by the user): 今何時？"), "今何時？");
         let tap = r#"Intent (A2UI action from a surface): {"version":"1.0","action":{"name":"red","context":{"red":2,"blue":5}}}"#;
