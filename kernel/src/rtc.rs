@@ -13,6 +13,10 @@ use crate::date::believable;
 /// The date when the CPU's counter was 0.
 static mut START: Option<u64> = None;
 
+/// Did a clock chip or a server give the date? Else it is a guess: the date
+/// of gen's build, plus the time since boot.
+static mut KNOWN: bool = false;
+
 /// When gen was built (build.rs).
 fn built() -> u64 {
     env!("GEN_BUILT").parse().expect("build.rs writes a number")
@@ -38,9 +42,12 @@ fn chip() -> Option<u64> {
     crate::board::RTC_PL031.map(|base| unsafe { (base as *const u32).read_volatile() as u64 })
 }
 
-fn set(now: u64) {
+fn set(now: u64, known: bool) {
     // SAFETY: one core runs kernel code, and never from an interrupt here.
-    unsafe { START = Some(now.saturating_sub(uptime())) };
+    unsafe {
+        START = Some(now.saturating_sub(uptime()));
+        KNOWN = known;
+    }
 }
 
 /// Seconds since the Unix epoch, as well as gen knows. The chip is read
@@ -50,15 +57,15 @@ pub fn now() -> u64 {
     if let Some(start) = unsafe { START } {
         return start + uptime();
     }
-    let now = match chip() {
-        Some(t) if believable(t, built()) => t,
+    let (now, known) = match chip() {
+        Some(t) if believable(t, built()) => (t, true),
         said => {
             let said = said.map_or(String::from("nothing"), utc);
             crate::println!("gen: clock: the chip says {said}, so gen starts from its own build, {}", utc(built()));
-            built()
+            (built(), false)
         }
     };
-    set(now);
+    set(now, known);
     now
 }
 
@@ -69,7 +76,9 @@ pub fn correct(date: u64) {
         crate::println!("gen: clock: a server says {}: not believed", utc(date));
     } else if date.abs_diff(now) > 5 {
         crate::println!("gen: clock: {} corrected to {}", utc(now), utc(date));
-        set(date);
+        set(date, true);
+    } else {
+        set(now, true);
     }
 }
 
@@ -80,7 +89,8 @@ pub fn iso8601() -> String {
 
 /// `now()` for people: the date, time and weekday where the user is, and
 /// that place's distance from UTC (the boot argument `gen.utc_offset`, in
-/// minutes; gen does not know where it is).
+/// minutes; gen does not know where it is). The text says so when the date
+/// is only a guess.
 pub fn local() -> (String, String) {
     let offset = crate::guest::args().get("utc_offset").and_then(|o| o.parse::<i64>().ok()).filter(|o| o.abs() <= 14 * 60).unwrap_or(0);
     let secs = now().saturating_add_signed(offset * 60);
@@ -91,7 +101,9 @@ pub fn local() -> (String, String) {
         0 => String::from("UTC"),
         o => format!("UTC{}{:02}:{:02}", if o < 0 { '-' } else { '+' }, o.abs() / 60, o.abs() % 60),
     };
-    (format!("{} {} {day}", &time[..10], &time[11..16]), zone)
+    // SAFETY: as in `set`.
+    let doubt = if unsafe { KNOWN } { "" } else { " (clock not set, may be wrong)" };
+    (format!("{} {} {day}{doubt}", &time[..10], &time[11..16]), zone)
 }
 
 fn utc(secs: u64) -> String {

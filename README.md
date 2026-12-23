@@ -78,7 +78,7 @@ starts empty still does what you ask.
 - **Android on the phone.** The Android guest boots under gen on QEMU; the
   next step is the same on the Pixel 8 ([plan](docs/hypervisor.md#real-hardware)).
 - **A model on the device.** gen can run a small model on its own cores
-  ([llm.md](docs/llm.md)); it works on QEMU and is not on the phone yet. It
+  ([llm.md](docs/llm.md)); it works on the Pixel 8, alone and offline. It
   writes screens and calls Functions. New Cells still come from a larger
   model on a computer.
 - **Standing on its own.** Typing on the phone and the rest

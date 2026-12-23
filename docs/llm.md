@@ -106,6 +106,12 @@ have no heap and touch nothing but the weights and the model's memory.
 | --- | --- | --- |
 | Apple M4, 4 cores | 207–225 tokens/s | 29 tokens/s |
 | Apple M4, 1 core | 78 tokens/s | 13 tokens/s |
+| Pixel 8, 5 cores (Cortex-X3 at 2.0 GHz, four A715 at 1.8 GHz) | 77 tokens/s | 9.5 tokens/s |
+| Pixel 8, at the bootloader's clocks | 51 tokens/s | 2.2 tokens/s |
+
+On the Pixel 8 a shopping list takes 4.6 s, its first word 0.2 s. From
+`fastboot boot` to a model that has read its instructions it takes 45 s: 2 s
+to read the weights, 3 s to check them, 20 s for the instructions.
 
 ## Where the weights are
 
@@ -129,7 +135,8 @@ tools/qemu.py --model-disk model.disk --control tmp/ctl
 # QEMU, straight into RAM
 tools/qemu.py --local-model model.gguf --control tmp/ctl
 
-# Pixel 8: the last 4 GiB of userdata, nothing else
+# Pixel 8: the last 4 GiB of userdata, nothing else (the size in blocks is
+# this phone's; `adb shell ufs gpt` or `fastboot getvar partition-size:userdata`)
 tools/model_image.py model.gguf --partition-blocks 28746261 --out model.simg
 fastboot flash userdata model.simg
 ```
