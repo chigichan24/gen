@@ -15,7 +15,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// The largest frame gen accepts. gen's heap is 16 MiB on the Pixel 8;
+/// The largest frame gen accepts. gen's heap is 32 MiB on the Pixel 8;
 /// four 640 x 480 RGB frames take 3.5 MiB.
 pub const MAX_WIDTH: u32 = 640;
 pub const MAX_HEIGHT: u32 = 480;

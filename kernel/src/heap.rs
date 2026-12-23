@@ -16,7 +16,7 @@ use core::ptr::{null_mut, NonNull};
 
 use linked_list_allocator::Heap;
 
-const HEAP_SIZE: usize = 16 * 1024 * 1024;
+const HEAP_SIZE: usize = 32 * 1024 * 1024;
 
 unsafe extern "C" {
     static __heap_start: u8;

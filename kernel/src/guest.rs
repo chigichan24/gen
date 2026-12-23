@@ -302,7 +302,7 @@ pub fn args() -> crate::fdt_read::Args {
 }
 
 /// The most the guest's writes to a read-only disk may take in RAM (gen's
-/// heap is 16 MiB).
+/// heap is 32 MiB).
 #[cfg(feature = "board-pixel8")]
 const OVERLAY_LIMIT: usize = 4 << 20;
 /// Read-ahead for the phone's storage: 4 MiB in 256 KiB pieces.

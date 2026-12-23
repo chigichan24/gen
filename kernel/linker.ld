@@ -35,8 +35,8 @@ SECTIONS
     __worker_hyp_stacks_top = .;
 
     . = ALIGN(4096);
-    __heap_start = .; /* 16 MiB kernel heap, see src/heap.rs */
-    . += 0x1000000;
+    __heap_start = .; /* 32 MiB kernel heap, see src/heap.rs */
+    . += 0x2000000;
     /* The Image header's image_size: a bootloader keeps this much free
        from the load address, with room for the copy to move up 2 MiB. */
     __image_size = . - ADDR(.text) + 0x200000;

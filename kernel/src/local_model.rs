@@ -245,7 +245,7 @@ impl Stage {
                 if session.has_ears() {
                     session.listen(&Cores)?;
                 }
-                crate::println!("gen: model: ready; read its instructions in {} s", seconds_since(since));
+                crate::println!("gen: model: ready; read its instructions in {} s ({} MB of heap in use)", seconds_since(since), crate::heap::used() >> 20);
                 Stage::Ready(session)
             }
             other => other,

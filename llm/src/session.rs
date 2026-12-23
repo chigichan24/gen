@@ -246,13 +246,24 @@ impl<'a> Session<'a> {
         let room = (LONGEST * crate::ears::RATE).saturating_sub(l.samples);
         let samples = &samples[..samples.len().min(room)];
         l.samples += samples.len();
-        l.heard.extend(l.ears.hear(pool, self.cpu, &mut l.hearing, samples, last));
-        // In groups: the model reads eight almost as fast as one.
         let width = self.model.width();
-        while l.heard.len() >= 8 * width || last && !l.heard.is_empty() {
-            let n = l.heard.len().min(BATCH * width);
-            self.model.forward_heard(pool, self.cpu, &mut l.state, &l.heard[..n])?;
-            l.heard.drain(..n);
+        // Half a second at a time: a device that fell behind gets much sound
+        // at once, and should not need much memory for it.
+        let mut rest = samples;
+        loop {
+            let (piece, after) = rest.split_at(rest.len().min(crate::ears::RATE / 2));
+            rest = after;
+            let last = last && rest.is_empty();
+            l.heard.extend(l.ears.hear(pool, self.cpu, &mut l.hearing, piece, last));
+            // In groups: the model reads eight almost as fast as one.
+            while l.heard.len() >= 8 * width || last && !l.heard.is_empty() {
+                let n = l.heard.len().min(BATCH * width);
+                self.model.forward_heard(pool, self.cpu, &mut l.state, &l.heard[..n])?;
+                l.heard.drain(..n);
+            }
+            if rest.is_empty() {
+                break;
+            }
         }
         Ok(room - samples.len() >= SAMPLES_PER_FRAME)
     }
