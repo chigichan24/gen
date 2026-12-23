@@ -201,6 +201,11 @@ impl<'a> Model<'a> {
         Ok(State { caches, len: 0, packed: Packed::default(), logits: vec![0.0; self.vocabulary] })
     }
 
+    /// The model caps its logits like this; the order stays the same.
+    pub fn capped(&self, logit: f32) -> f32 {
+        self.softcap * libm::tanhf(logit / self.softcap)
+    }
+
     /// Append `tokens` (at most `BATCH`) to the conversation. With
     /// `predict`, `state.logits` then says what comes after the last one.
     pub fn forward(&self, pool: &dyn Pool, cpu: Cpu, state: &mut State, tokens: &[u32], predict: bool) -> Result<(), String> {
@@ -229,15 +234,13 @@ impl<'a> Model<'a> {
                 n = 1;
             }
             self.layer(pool, cpu, state, i, layer, &mut x, &inputs, position, n);
+            pool.between();
         }
         state.len = start + tokens.len();
         if predict {
             let x = &mut x[(n - 1) * dim..];
             math::rms_norm(x, Some(&self.output_norm), self.eps);
             multiply(pool, cpu, &mut state.packed, &self.embedding, x, 1, &mut state.logits);
-            for l in state.logits.iter_mut() {
-                *l = self.softcap * libm::tanhf(*l / self.softcap);
-            }
         }
         Ok(())
     }
@@ -290,7 +293,7 @@ impl<'a> Model<'a> {
                 // SAFETY: the ranges `share` hands out do not overlap.
                 let g = unsafe { gate.part(r.start, r.len()) };
                 math::gelu(g);
-                g.iter_mut().zip(&up[r]).for_each(|(g, u)| *g *= u);
+                math::times(g, &up[r]);
             });
         }
         let mut y = vec![0.0; n * dim];
@@ -306,7 +309,7 @@ impl<'a> Model<'a> {
         let width = self.per_layer * self.layers.len();
         for (g, input) in g.chunks_mut(self.per_layer).zip(inputs.chunks(width)) {
             let input = &input[index * self.per_layer..(index + 1) * self.per_layer];
-            g.iter_mut().zip(input).for_each(|(g, i)| *g *= i);
+            math::times(g, input);
         }
         multiply(pool, cpu, &mut state.packed, &l.input_out, &g, n, &mut y);
         for (x, y) in x.chunks_mut(dim).zip(y.chunks_mut(dim)) {

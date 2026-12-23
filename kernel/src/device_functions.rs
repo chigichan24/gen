@@ -1,6 +1,5 @@
 //! Device Functions that ship with the core.
 
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 
@@ -16,8 +15,8 @@ pub fn register_all(registry: &mut Registry) {
     registry.register(Function {
         id: String::from("clock#now"),
         instructions: String::from(
-            "Returns the time since boot. Takes no arguments. \
-             Result: {\"uptimeMs\": integer}.",
+            "Returns the date and time, and the time since boot. Takes no arguments. \
+             Result: {\"now\": string (YYYY-MM-DD HH:MM weekday), \"zone\": string, \"uptimeMs\": integer}.",
         ),
         params: vec![],
         returns: Type::Object,
@@ -27,7 +26,8 @@ pub fn register_all(registry: &mut Registry) {
                 return Err(Error::InvalidArgument("clock#now takes no arguments"));
             }
             let ms = timer::ticks() * 1000 / timer::TICK_HZ;
-            Ok(format!("{{\"uptimeMs\":{ms}}}"))
+            let (now, zone) = crate::rtc::local();
+            Ok(json!({ "now": now, "zone": zone, "uptimeMs": ms }).to_string())
         }),
         uses: 0,
         last_used: 0,

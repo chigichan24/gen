@@ -17,7 +17,7 @@
     - op: appfunctions.execute
       request: {targetPackageName: gen, functionIdentifier: "clock#now", parameters: {}}
   expect:
-    - response: {androidAppfunctionsReturnValue: {uptimeMs: {$type: integer}}}
+    - response: {androidAppfunctionsReturnValue: {now: {$type: string}, zone: UTC, uptimeMs: {$type: integer}}}
 
 - name: execute_invalid_argument
   description: Arguments the Function does not take are ERROR_INVALID_ARGUMENT (1001).

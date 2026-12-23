@@ -232,14 +232,14 @@ fn wait(us: u64, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-fn counter() -> u64 {
+pub fn counter() -> u64 {
     let c: u64;
     // SAFETY: the virtual counter is readable at EL1.
     unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) c) };
     c
 }
 
-fn frequency() -> u64 {
+pub fn frequency() -> u64 {
     let f: u64;
     // SAFETY: no side effects.
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) f) };

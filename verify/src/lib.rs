@@ -1638,6 +1638,14 @@ mod sketch_tests {
     }
 
     #[test]
+    fn a_button_named_by_two_words() {
+        let p = parts("[赤 +1](score red red=0 blue=2) [B](vote pizza) [C](go)");
+        assert_eq!(part(&p, "l0b0")["action"]["event"], json!({"name": "score red", "context": {"red": 0, "blue": 2}}));
+        assert_eq!(part(&p, "l0b1")["action"]["event"], json!({"name": "vote pizza", "context": {}}));
+        assert_eq!(part(&p, "l0b2")["action"]["event"], json!({"name": "go", "context": {}}));
+    }
+
+    #[test]
     fn what_the_user_did_in_words() {
         assert_eq!(told("Intent (typed by the user): 今何時？"), "今何時？");
         let tap = r#"Intent (A2UI action from a surface): {"version":"1.0","action":{"name":"red","context":{"red":2,"blue":5}}}"#;

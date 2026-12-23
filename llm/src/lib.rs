@@ -22,6 +22,7 @@ pub mod model;
 pub mod pool;
 pub mod quant;
 pub mod session;
+mod simd;
 pub mod tokenizer;
 
 pub use arena::Arena;

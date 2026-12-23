@@ -182,7 +182,10 @@ fn buttons(line: &str) -> Option<Vec<(&str, &str, Map<String, Value>)>> {
         }
         let (label, after) = rest.strip_prefix('[')?.split_once("](")?;
         let (action, after) = after.split_once(')')?;
-        let (name, values) = action.trim().split_once(' ').unwrap_or((action.trim(), ""));
+        // Words before the first `key=` are the name: `(score red red=0)`.
+        let action = action.trim();
+        let end = action.find('=').map_or(action.len(), |equals| action[..equals].rfind(' ').unwrap_or(0));
+        let (name, values) = (action[..end].trim(), &action[end..]);
         if label.is_empty() || name.is_empty() {
             return None;
         }

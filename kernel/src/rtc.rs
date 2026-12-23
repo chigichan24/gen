@@ -78,6 +78,22 @@ pub fn iso8601() -> String {
     utc(now())
 }
 
+/// `now()` for people: the date, time and weekday where the user is, and
+/// that place's distance from UTC (the boot argument `gen.utc_offset`, in
+/// minutes; gen does not know where it is).
+pub fn local() -> (String, String) {
+    let offset = crate::guest::args().get("utc_offset").and_then(|o| o.parse::<i64>().ok()).filter(|o| o.abs() <= 14 * 60).unwrap_or(0);
+    let secs = now().saturating_add_signed(offset * 60);
+    let time = utc(secs);
+    // 1970-01-01 was a Thursday.
+    let day = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"][(secs / 86_400 % 7) as usize];
+    let zone = match offset {
+        0 => String::from("UTC"),
+        o => format!("UTC{}{:02}:{:02}", if o < 0 { '-' } else { '+' }, o.abs() / 60, o.abs() % 60),
+    };
+    (format!("{} {} {day}", &time[..10], &time[11..16]), zone)
+}
+
 fn utc(secs: u64) -> String {
     let (days, rem) = (secs / 86_400, secs % 86_400);
     // Civil-from-days, after Howard Hinnant's algorithm.

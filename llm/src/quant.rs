@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use crate::gguf::{Kind, Tensor};
 use crate::math::half_to_f32;
 use crate::pool::{Pool, Shared, share};
+use crate::simd::V;
 
 const N: usize = 32;
 const ROW_BLOCK: usize = 18;
@@ -47,20 +48,16 @@ impl Packed {
 
 fn pack(x: &[f32], values: &mut [i8], scales: &mut [f32]) {
     for ((x, v), s) in x.chunks_exact(N).zip(values.chunks_exact_mut(N)).zip(scales) {
-        let mut max = [0.0f32; 8];
-        for c in x.chunks_exact(8) {
-            for i in 0..8 {
-                let a = c[i].abs();
-                max[i] = if a > max[i] { a } else { max[i] };
-            }
-        }
-        let max = max.into_iter().fold(0.0, f32::max);
+        // SAFETY: 32 values are there, and 32 bytes for them.
+        let x: [V; N / 4] = core::array::from_fn(|i| unsafe { V::load(x.as_ptr().add(4 * i)) });
+        let max = x[1..].iter().fold(x[0].abs(), |m, x| m.max(x.abs())).largest();
         *s = max / 127.0;
-        let k = if max > 0.0 { 127.0 / max } else { 0.0 };
-        for i in 0..N {
-            // Round to nearest: in this range, adding 1.5 * 2^23 leaves the
-            // integer in the low bits.
-            v[i] = (x[i] * k + 12_582_912.0).to_bits() as i8;
+        let k = V::all(if max > 0.0 { 127.0 / max } else { 0.0 });
+        // Round to nearest: in this range, adding 1.5 * 2^23 leaves the
+        // integer in the low bits.
+        let x = x.map(|x| V::all(12_582_912.0).plus(x, k));
+        for (i, x) in x.chunks_exact(4).enumerate() {
+            unsafe { V::store_low_bytes([x[0], x[1], x[2], x[3]], v.as_mut_ptr().add(16 * i)) };
         }
     }
 }
@@ -102,35 +99,47 @@ fn dot_plain(row: &[u8], values: &[i8], scales: &[f32]) -> f32 {
 mod arm {
     use super::{N, ROW_BLOCK};
     use crate::math::half_to_f32;
+    use crate::simd::load_bytes;
     use core::arch::aarch64::*;
     use core::arch::asm;
 
     /// # Safety
-    /// `row` holds `scales.len()` blocks and `values` 32 values for each.
+    /// `block` is a block of a row, at an even address.
     #[inline(always)]
     unsafe fn scale_of(block: *const u8) -> f32 {
         // SAFETY: the block is 18 bytes, the scale the first two.
-        half_to_f32(unsafe { block.cast::<u16>().read_unaligned() })
+        half_to_f32(unsafe { block.cast::<u16>().read() })
     }
 
     /// One row, one vector.
     #[target_feature(enable = "dotprod")]
     pub fn dot(row: &[u8], values: &[i8], scales: &[f32]) -> f32 {
         let blocks = scales.len();
+        assert!(row.as_ptr().cast::<u16>().is_aligned());
         assert!(row.len() == blocks * ROW_BLOCK && values.len() == blocks * N);
         // SAFETY: every load is inside the lengths checked above.
         unsafe {
             let (low, eight) = (vdupq_n_u8(15), vdupq_n_s8(8));
-            let mut sum = [vdupq_n_f32(0.0); 2];
-            for i in 0..blocks {
+            let block = |sum: float32x4_t, i: usize| {
                 let b = row.as_ptr().add(i * ROW_BLOCK);
-                let v = values.as_ptr().add(i * N);
-                let q = vld1q_u8(b.add(2));
+                let v = values.as_ptr().add(i * N).cast::<u8>();
+                let q = load_bytes(b.add(2));
                 let q0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, low)), eight);
                 let q1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(q)), eight);
-                let t = sdot(sdot(vdupq_n_s32(0), q0, vld1q_s8(v)), q1, vld1q_s8(v.add(16)));
-                sum[i & 1] = vfmaq_n_f32(sum[i & 1], vcvtq_f32_s32(t), scale_of(b) * scales[i]);
+                let t = sdot(vdupq_n_s32(0), q0, vreinterpretq_s8_u8(load_bytes(v)));
+                let t = sdot(t, q1, vreinterpretq_s8_u8(load_bytes(v.add(16))));
+                vfmaq_n_f32(sum, vcvtq_f32_s32(t), scale_of(b) * *scales.get_unchecked(i))
+            };
+            // Four sums, so that no addition waits for the one before.
+            let mut sum = [vdupq_n_f32(0.0); 4];
+            for i in (0..blocks & !3).step_by(4) {
+                sum = [block(sum[0], i), block(sum[1], i + 1), block(sum[2], i + 2), block(sum[3], i + 3)];
             }
+            for i in blocks & !3..blocks {
+                sum[0] = block(sum[0], i);
+            }
+            sum[0] = vaddq_f32(sum[0], sum[2]);
+            sum[1] = vaddq_f32(sum[1], sum[3]);
             vaddvq_f32(vaddq_f32(sum[0], sum[1]))
         }
     }
@@ -139,7 +148,7 @@ mod arm {
     #[target_feature(enable = "dotprod,i8mm")]
     pub fn dot_2x2(rows: [&[u8]; 2], v0: (&[i8], &[f32]), v1: (&[i8], &[f32])) -> [f32; 4] {
         let blocks = v0.1.len();
-        assert!(rows.iter().all(|r| r.len() == blocks * ROW_BLOCK));
+        assert!(rows.iter().all(|r| r.len() == blocks * ROW_BLOCK && r.as_ptr().cast::<u16>().is_aligned()));
         assert!(v0.0.len() == blocks * N && v1.0.len() == blocks * N && v1.1.len() == blocks);
         // SAFETY: every load is inside the lengths checked above.
         unsafe {
@@ -148,7 +157,7 @@ mod arm {
             for i in 0..blocks {
                 let b0 = rows[0].as_ptr().add(i * ROW_BLOCK);
                 let b1 = rows[1].as_ptr().add(i * ROW_BLOCK);
-                let (q0, q1) = (vld1q_u8(b0.add(2)), vld1q_u8(b1.add(2)));
+                let (q0, q1) = (load_bytes(b0.add(2)), load_bytes(b1.add(2)));
                 let mut t = vdupq_n_s32(0);
                 for half in 0..2 {
                     let unpack = |q| {
@@ -156,15 +165,16 @@ mod arm {
                         vreinterpretq_s64_s8(vsubq_s8(vreinterpretq_s8_u8(n), eight))
                     };
                     let (r0, r1) = (unpack(q0), unpack(q1));
-                    let x0 = vreinterpretq_s64_s8(vld1q_s8(v0.0.as_ptr().add(i * N + half * 16)));
-                    let x1 = vreinterpretq_s64_s8(vld1q_s8(v1.0.as_ptr().add(i * N + half * 16)));
+                    let x0 = vreinterpretq_s64_u8(load_bytes(v0.0.as_ptr().add(i * N + half * 16).cast()));
+                    let x1 = vreinterpretq_s64_u8(load_bytes(v1.0.as_ptr().add(i * N + half * 16).cast()));
                     t = mmla(t, vzip1q_s64(r0, r1), vzip1q_s64(x0, x1));
                     t = mmla(t, vzip2q_s64(r0, r1), vzip2q_s64(x0, x1));
                 }
                 let (s0, s1) = (scale_of(b0), scale_of(b1));
                 let (a0, a1) = (v0.1[i], v1.1[i]);
-                let k = [s0 * a0, s0 * a1, s1 * a0, s1 * a1];
-                sum = vfmaq_f32(sum, vcvtq_f32_s32(t), vld1q_f32(k.as_ptr()));
+                // [s0 s0 s1 s1] * [a0 a1 a0 a1]
+                let k = vmulq_f32(vcombine_f32(vdup_n_f32(s0), vdup_n_f32(s1)), vreinterpretq_f32_u64(vdupq_n_u64(a0.to_bits() as u64 | (a1.to_bits() as u64) << 32)));
+                sum = vfmaq_f32(sum, vcvtq_f32_s32(t), k);
             }
             let mut out = [0.0; 4];
             vst1q_f32(out.as_mut_ptr(), sum);

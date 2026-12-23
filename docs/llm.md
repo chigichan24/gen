@@ -143,6 +143,7 @@ request that comes earlier waits for the rest.
 | `gen.model=host` | leave the model off |
 | `gen.model=later` | load it only on `adb shell model load` |
 | `gen.clocks=boot` | on the Pixel 8, compute at the clocks the bootloader left |
+| `gen.utc_offset=540` | minutes from UTC, for `clock#now` |
 
 On the Pixel 8 gen raises the clocks of memory and cores while the model
 computes and puts them back afterwards (`zuma::Fast`): the bootloader leaves

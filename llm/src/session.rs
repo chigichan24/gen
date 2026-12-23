@@ -108,7 +108,6 @@ impl<'a> Session<'a> {
             let last = predict && self.cached.len() + part.len() == tokens.len();
             self.model.forward(pool, self.cpu, &mut self.state, part, last)?;
             self.cached.extend_from_slice(part);
-            pool.between();
         }
         Ok(tokens.len() - same)
     }
@@ -166,14 +165,13 @@ impl<'a> Session<'a> {
             }
             self.model.forward(pool, self.cpu, &mut self.state, &[next], true)?;
             self.cached.push(next);
-            pool.between();
         };
         Ok((String::from_utf8_lossy(&bytes).into_owned(), stop, cost))
     }
 
     /// What the model expects next, for comparing with other runtimes.
-    pub fn logits(&self) -> &[f32] {
-        &self.state.logits
+    pub fn logits(&self) -> Vec<f32> {
+        self.state.logits.iter().map(|&l| self.model.capped(l)).collect()
     }
 }
 

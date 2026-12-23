@@ -125,7 +125,7 @@
     - op: appfunctions.execute
       request: {targetPackageName: gen, functionIdentifier: "clock#now", parameters: {}}
   expect:
-    - response: {androidAppfunctionsReturnValue: {uptimeMs: {$type: integer}}}
+    - response: {androidAppfunctionsReturnValue: {now: {$type: string}, zone: UTC, uptimeMs: {$type: integer}}}
 
 # gen must work alone. These boot without the stub: with no provider link
 # at all, and with a link on which nothing ever answers.
@@ -145,7 +145,7 @@
   expect:
     - {$none: {id: {$present: true}}}
     - response: {errorCode: 1003}
-    - response: {androidAppfunctionsReturnValue: {uptimeMs: {$type: integer}}}
+    - response: {androidAppfunctionsReturnValue: {now: {$type: string}, zone: UTC, uptimeMs: {$type: integer}}}
 
 - name: alone_with_silent_provider
   description: A provider link on which nothing answers the hello is ignored after a timeout; gen goes on alone.
@@ -156,7 +156,7 @@
       request: {targetPackageName: gen, functionIdentifier: "clock#now", parameters: {}}
   expect:
     - {$none: {id: {$present: true}}}
-    - response: {androidAppfunctionsReturnValue: {uptimeMs: {$type: integer}}}
+    - response: {androidAppfunctionsReturnValue: {now: {$type: string}, zone: UTC, uptimeMs: {$type: integer}}}
 
 # What the model is told. A model can only call a Function correctly if it
 # is given the argument names and types, so the list it reads says them.
@@ -166,7 +166,7 @@
   ops:
     - op: generator.functions
   expect:
-    - - "- clock#now(): Returns the time since boot. Takes no arguments. Result: {\"uptimeMs\": integer}."
+    - - "- clock#now(): Returns the date and time, and the time since boot. Takes no arguments. Result: {\"now\": string (YYYY-MM-DD HH:MM weekday), \"zone\": string, \"uptimeMs\": integer}."
       - "- com.example.notes.NoteFunctions#createNote(title: string (The note's title)): Create a note with a title. Returns {id: int, title: string}."
       - "- com.example.notes.NoteFunctions#deleteNote(id: int): Delete the note with this id. Returns nothing."
       - "- com.example.notes.NoteFunctions#tagNotes(ids: [int], tag?: string (one of \"work\", \"home\")): Tag notes. Returns [{id: int, title: string}]."

@@ -16,7 +16,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use gen_llm::quant::Cpu;
 use gen_llm::{Gguf, Pool, Session};
@@ -55,12 +55,18 @@ impl Pool for Cores {
         smp::run_everywhere(job)
     }
 
-    /// The host's debug bridge and the radio must not wait for a reply
-    /// that takes many seconds.
+    /// The host's debug bridge and the radio must not wait for a reply that
+    /// takes many seconds: they get a look every few milliseconds.
     fn between(&self) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = smp::counter();
+        if now.wrapping_sub(LAST.load(Ordering::Relaxed)) < smp::frequency() / 200 {
+            return;
+        }
         crate::debug_bridge::service();
         #[cfg(feature = "board-pixel8")]
         crate::zuma_wifi::idle();
+        LAST.store(smp::counter(), Ordering::Relaxed);
     }
 }
 

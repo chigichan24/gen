@@ -23,7 +23,7 @@
   expect:
     - error: {$contains: "Denied"}
     - response: {errorCode: 1000}
-    - result: {uptimeMs: {$type: integer}}
+    - result: {now: {$type: string}, zone: UTC, uptimeMs: {$type: integer}}
     - ask: [com.example.notes]
 
 - name: allow_then_revoke
