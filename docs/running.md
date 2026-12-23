@@ -91,6 +91,8 @@ function fault.
 - Take a photo: `--camera stub` gives gen a test-card camera; type
   "写真を撮って" (fake model), allow the camera, and the photo is on screen.
   Real pictures come from a gen-camera frame source: [camera.md](camera.md).
+- Talk to it: `--mic SOCKET` with a gen-mic sound source puts a button to
+  talk at the bottom of the screen: [voice.md](voice.md).
 - Let gen propose an Intent from a notification: with `--bridge 5555`,
   `adb shell notify 冷蔵庫 牛乳が残りわずかです`, allow, and tap the proposal;
   see [anticipation.md](anticipation.md).

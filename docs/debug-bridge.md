@@ -57,6 +57,9 @@ A camera's frame source rides the same way, on `localabstract:gen-camera`
 (`adb forward tcp:7002 localabstract:gen-camera`, then a gen-camera source
 connects to `tcp:127.0.0.1:7002`); see [camera.md](camera.md).
 
+So does a microphone's sound source, on `localabstract:gen-mic`
+(`adb forward tcp:7003 localabstract:gen-mic`); see [voice.md](voice.md).
+
 So does gen's network traffic, on `localabstract:gen-net`, with
 `tools/net_host.py` as the router: [network.md](network.md).
 

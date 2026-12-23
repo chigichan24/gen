@@ -27,6 +27,9 @@ Of the small models tried it wrote gen's screens best, and it suits a phone:
 - most layers look back 512 tokens, so the memory it needs beside the
   weights is a few hundred MB.
 
+It can also hear: `tools/ears.py` adds its audio encoder, and then gen takes
+speech ([voice.md](voice.md)).
+
 `tools/fetch_model.py` downloads it and checks its SHA-256. The weights are
 Google's, under their own terms; gen's repository does not contain them.
 
@@ -121,7 +124,7 @@ own model.
 
 At boot gen copies them from storage. `tools/model_image.py` writes a header
 with the SHA-256 of each 64 MiB of the file, and gen knows the SHA-256 of the
-header (`local_model.rs`, `DIGEST`): it runs these weights and no others, and
+header (`local_model.rs`, `DIGESTS`): it runs these weights and no others, and
 says so if a byte differs. On the Pixel 8 they are in the last 4 GiB of
 `userdata`, far behind the Android guest's disk at its start.
 
@@ -161,6 +164,7 @@ memory at its lowest rate, and each token reads more than a gigabyte.
 | | Local model | Model on the host |
 | --- | --- | --- |
 | Screens, Function calls | yes | when there is no local model |
+| Speech to text ([voice.md](voice.md)) | yes, if it has its ears; the sound stays on the device | when there is no local model |
 | Proposals from notifications ([anticipation.md](anticipation.md)) | yes, they stay on the device | when there is no local model |
 | Cells and proofs | no | if one is connected |
 

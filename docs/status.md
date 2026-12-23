@@ -12,6 +12,7 @@ What gen can do, where it runs, and what comes next. The design is in
 | Input | virtio-input, serial console | touch screen, volume and power keys | mouse, keyboard |
 | Generator and model backend | host bridge over virtio-console | host bridge over USB (adb) | in the page |
 | The model on the device ([llm.md](llm.md)) | yes, slowly (emulated) | yes, about 5 s for a screen (2026-12-23) | no |
+| Talking to gen ([voice.md](voice.md)) | yes, with a gen-mic sound source | same code, not yet tried on the phone | no |
 | Generated screens (a tap counter generated from a tap) | yes | yes | yes |
 | Function fault: Cells generated, test-run, repaired, registered | yes | same code, not yet tried on the phone | yes (Cells interpreted) |
 | Store: Cells and the last screen survive a reboot | virtio-blk | not yet (UFS works; no Store partition yet) | localStorage |
@@ -36,6 +37,8 @@ and [compatibility.md](compatibility.md).
 
 - **More from the on-device model** ([llm.md](llm.md)): writing Cells, running
   beside an Android guest, and watching the temperature while it computes.
+- **Voice on the phone** ([voice.md](voice.md)): trying it there, and a driver
+  for the Pixel 8's own microphones.
 - **The rest of a phone**, each built when something needs it: storage on
   the Pixel 8 (so its Cells persist), typing on the phone.
 - **Provenance in the Store**: which Intent and which model made each Cell.
