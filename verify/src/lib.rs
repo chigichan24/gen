@@ -2021,7 +2021,7 @@ mod aoc_proto_tests {
         assert!(stop().known(&known));
         assert!(done(209, &[0, 9, 8, 0, 209, 0, 0, 0]).is_ok());
         assert!(done(209, &[0, 9, 8, 0, 209, 0, 0xEA, 0xFF]).is_err());
-        assert!(done(208, &[0, 9, 8, 0, 209, 0, 0, 0]).is_err());
+        assert!(done(224, &[0, 15, 8, 0, 103, 0, 0, 0]).is_ok());
         assert!(done(209, &[1, 2, 3, 4]).is_err());
     }
 

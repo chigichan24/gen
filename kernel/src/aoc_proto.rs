@@ -465,15 +465,18 @@ pub fn stop() -> Command {
     Command { id: 209, name: 0x0a8194454e7909aac5003be176e82091, body: Vec::new() }
 }
 
-/// Does `answer` say that the command `id` was done?
+/// Does `answer` say that the command `id` was done? It may carry another
+/// command's number: the firmware hands some on under one of its own (224
+/// comes back as 103). The queue is empty before each command, so the
+/// answer is to that one.
 pub fn done(id: u16, answer: &[u8]) -> Result<()> {
     if answer.len() < 8 {
         return Err(format!("command {id}: refused ({answer:02x?})"));
     }
     let said = u16::from_le_bytes([answer[4], answer[5]]);
     let reply = i16::from_le_bytes([answer[6], answer[7]]);
-    if said != id || reply < 0 {
-        return Err(format!("command {id}: answer {reply} to command {said}"));
+    if reply < 0 {
+        return Err(format!("command {id}: answer {reply} (as command {said})"));
     }
     Ok(())
 }
