@@ -487,7 +487,8 @@ impl Trusty {
         let end = counter() + 10 * frequency();
         let answer = loop {
             let Some(m) = self.message(end)? else { continue };
-            if m.to == me && m.from == remote {
+            // Trusty leaves the sender at 0; `me` is this connection's own.
+            if m.to == me {
                 break m.body;
             }
             if m.to == CONTROL && word(&m.body, 0) == 5 && word(&m.body, 2) == me {
