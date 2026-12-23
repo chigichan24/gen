@@ -53,6 +53,27 @@ pub trait ModelBackend {
     fn screen(&mut self, system: &str, messages: &[Message], _partial: &mut dyn FnMut(&str)) -> Result<String, String> {
         self.complete(system, messages)
     }
+
+    /// Can this model write down speech now? The other three work only
+    /// then, in this order, once per utterance.
+    fn can_hear(&mut self) -> bool {
+        false
+    }
+
+    /// An utterance begins.
+    fn listen(&mut self) -> Result<(), String> {
+        Err(String::from("this model cannot hear"))
+    }
+
+    /// The next piece of it, at 16 kHz; is there room for more?
+    fn hear(&mut self, _samples: &[i16]) -> Result<bool, String> {
+        self.listen().map(|()| false)
+    }
+
+    /// It is over: the words. `partial` sees them as they come.
+    fn heard(&mut self, _partial: &mut dyn FnMut(&str)) -> Result<String, String> {
+        self.listen().map(|()| String::new())
+    }
 }
 
 pub trait Toolchain {
@@ -254,7 +275,22 @@ impl HostLink {
 }
 
 /// A model reached through the host: see `tools/model_bridge.py`.
-pub struct HostBridge(pub Rc<RefCell<HostLink>>);
+pub struct HostBridge {
+    link: Rc<RefCell<HostLink>>,
+    /// Whether the model there can hear, once it was asked.
+    hears: Option<bool>,
+    /// The utterance so far; it goes to the host in one piece.
+    speech: Vec<i16>,
+}
+
+/// The longest utterance the host is sent.
+const MAX_SPEECH: usize = 30 * crate::speech::RATE as usize;
+
+impl HostBridge {
+    pub fn new(link: Rc<RefCell<HostLink>>) -> Self {
+        HostBridge { link, hears: None, speech: Vec::new() }
+    }
+}
 
 impl ModelBackend for HostBridge {
     fn complete(&mut self, system: &str, messages: &[Message]) -> Result<String, String> {
@@ -263,9 +299,45 @@ impl ModelBackend for HostBridge {
             .map(|m| json!({ "role": m.role, "content": m.content }))
             .collect();
         let reply = self
-            .0
+            .link
             .borrow_mut()
             .request(json!({ "type": "complete", "system": system, "messages": messages }))?;
+        Ok(String::from(reply["text"].as_str().unwrap_or("")))
+    }
+
+    fn can_hear(&mut self) -> bool {
+        let mut link = self.link.borrow_mut();
+        if !link.connected() {
+            // Another host may come.
+            self.hears = None;
+            return false;
+        }
+        *self.hears.get_or_insert_with(|| {
+            let reply = link.request_within(json!({ "type": "hears" }), Some(2 * crate::timer::TICK_HZ));
+            reply.is_ok_and(|r| r["hears"] == true)
+        })
+    }
+
+    fn listen(&mut self) -> Result<(), String> {
+        self.speech.clear();
+        Ok(())
+    }
+
+    fn hear(&mut self, samples: &[i16]) -> Result<bool, String> {
+        let room = MAX_SPEECH - self.speech.len();
+        self.speech.extend_from_slice(&samples[..samples.len().min(room)]);
+        Ok(self.speech.len() < MAX_SPEECH)
+    }
+
+    fn heard(&mut self, _partial: &mut dyn FnMut(&str)) -> Result<String, String> {
+        let mut hex = String::with_capacity(self.speech.len() * 4);
+        for byte in core::mem::take(&mut self.speech).iter().flat_map(|s| s.to_le_bytes()) {
+            hex.extend([byte >> 4, byte & 15].map(|n| char::from_digit(n as u32, 16).unwrap_or('0')));
+        }
+        let reply = self
+            .link
+            .borrow_mut()
+            .request(json!({ "type": "transcribe", "rate": crate::speech::RATE, "format": "s16le", "data": hex }))?;
         Ok(String::from(reply["text"].as_str().unwrap_or("")))
     }
 }

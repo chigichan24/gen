@@ -20,7 +20,9 @@
 //! tcp:127.0.0.1:7001 fake`), and gen's Generator sends its JSON lines
 //! there (`model_link`). On the phone that is how gen reaches the model.
 //! A camera's frame source rides the same way on
-//! `localabstract:gen-camera` (`camera_link`, docs/camera.md).
+//! `localabstract:gen-camera` (`camera_link`, docs/camera.md), and a
+//! microphone's sound source on `localabstract:gen-mic` (`mic_link`,
+//! docs/voice.md).
 //!
 //! Coordinates are the screenshot's pixels: what `screencap` returns is
 //! what `input tap` takes, on QEMU and on a phone's full-resolution panel.
@@ -175,12 +177,15 @@ struct Bridge {
     model: Rc<RefCell<Pipe>>,
     /// The camera's frame source (`localabstract:gen-camera`, docs/camera.md).
     camera: Rc<RefCell<Pipe>>,
+    /// The microphone's sound source (`localabstract:gen-mic`, docs/voice.md).
+    mic: Rc<RefCell<Pipe>>,
     /// Ethernet frames through the host (`localabstract:gen-net`, nic.rs).
     net: Rc<RefCell<Pipe>>,
 }
 
 /// A line stream's two directions, shared by the stream (the host's side)
-/// and `PipeLink` (gen's side): the model's, and the camera's.
+/// and `PipeLink` (gen's side): the model's, the camera's and the
+/// microphone's.
 #[derive(Default)]
 struct Pipe {
     /// Lines from the host, not yet read.
@@ -237,6 +242,11 @@ pub fn model_link() -> Option<PipeLink> {
 /// The camera's link over the bridge, if there is a bridge.
 pub fn camera_link() -> Option<PipeLink> {
     Some(PipeLink(bridge()?.camera.clone()))
+}
+
+/// The microphone's link over the bridge, if there is a bridge.
+pub fn mic_link() -> Option<PipeLink> {
+    Some(PipeLink(bridge()?.mic.clone()))
 }
 
 /// The stream of Ethernet frames over the bridge, if there is a bridge.
@@ -317,6 +327,7 @@ pub fn init() {
         events: VecDeque::new(),
         model: Rc::new(RefCell::new(Pipe::default())),
         camera: Rc::new(RefCell::new(Pipe::default())),
+        mic: Rc::new(RefCell::new(Pipe::default())),
         net: Rc::new(RefCell::new(Pipe::default())),
     };
     // A hang inside the monitor can't be reported over the bridge; let EL2
@@ -374,7 +385,7 @@ pub fn service() {
             b.heard = counter().0;
             b.patience = (b.patience * 2).min(900);
         }
-        let mut commands = Commands { events: &mut b.events, model: &b.model, camera: &b.camera, net: &b.net };
+        let mut commands = Commands { events: &mut b.events, model: &b.model, camera: &b.camera, mic: &b.mic, net: &b.net };
         if incoming.is_empty() {
             b.session.pump(&mut out);
         } else {
@@ -388,8 +399,8 @@ pub fn service() {
             // The host has the answer to `reboot`; now do it.
             restart();
         }
-        // Queued model and camera lines go out on the next pump.
-        let model_waiting = [&b.model, &b.camera, &b.net].iter().any(|pipe| {
+        // Queued lines go out on the next pump.
+        let model_waiting = [&b.model, &b.camera, &b.mic, &b.net].iter().any(|pipe| {
             let p = pipe.borrow();
             p.open && !p.outbound.is_empty()
         });
@@ -407,10 +418,21 @@ pub fn next_event() -> Option<Event> {
     bridge()?.events.pop_front()
 }
 
+/// The next tap the host asked for; what else it asked stays in line.
+pub fn next_tap() -> Option<(u32, u32)> {
+    let events = &mut bridge()?.events;
+    let at = events.iter().position(|e| matches!(e, Event::Tap(..)))?;
+    match events.remove(at)? {
+        Event::Tap(x, y) => Some((x, y)),
+        _ => None,
+    }
+}
+
 struct Commands<'a> {
     events: &'a mut VecDeque<Event>,
     model: &'a Rc<RefCell<Pipe>>,
     camera: &'a Rc<RefCell<Pipe>>,
+    mic: &'a Rc<RefCell<Pipe>>,
     net: &'a Rc<RefCell<Pipe>>,
 }
 
@@ -466,6 +488,7 @@ impl Services for Commands<'_> {
         let pipe = match service {
             "localabstract:gen-model" => Some(self.model),
             "localabstract:gen-camera" => Some(self.camera),
+            "localabstract:gen-mic" => Some(self.mic),
             "localabstract:gen-net" => Some(self.net),
             _ => None,
         };

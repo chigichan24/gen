@@ -192,6 +192,9 @@ def main():
                     help="a frame source for camera#capture (docs/camera.md): 'stub' for "
                          "tools/camera_stub.py's test card, or the Unix socket a gen-camera "
                          "source listens on")
+    ap.add_argument("--mic", metavar="SOCKET",
+                    help="a sound source for talking to gen (docs/voice.md): the Unix socket a "
+                         "gen-mic source listens on")
     ap.add_argument("--registry", metavar="DIR|URL",
                     help="offer Functions from this registry on a function fault (docs/registry.md)")
     ap.add_argument("--network", choices=["user"],
@@ -300,6 +303,13 @@ def main():
             "-device", "virtio-serial-device,id=camerabus,max_ports=2",
             "-chardev", f"socket,id=camera,path={camera_sock}",
             "-device", "virtconsole,chardev=camera,bus=camerabus.0",
+        ]
+    if args.mic:
+        # A bus with exactly three ports marks the microphone's console.
+        cmd += [
+            "-device", "virtio-serial-device,id=micbus,max_ports=3",
+            "-chardev", f"socket,id=mic,path={args.mic}",
+            "-device", "virtconsole,chardev=mic,bus=micbus.0",
         ]
     if args.network:
         cmd += [

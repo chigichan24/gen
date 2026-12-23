@@ -1614,6 +1614,12 @@ mod sketch_tests {
     use super::sketch::*;
     use serde_json::{json, Value};
 
+    #[test]
+    fn speech_is_told_like_typing() {
+        assert_eq!(told("Intent (spoken by the user, so a word may be misheard): 今何時"), "今何時");
+        assert_eq!(told("Intent (typed by the user): 今何時"), "今何時");
+    }
+
     fn parts(reply: &str) -> Vec<Value> {
         let v: Value = serde_json::from_str(&expand(reply)).unwrap();
         v["createSurface"]["components"].as_array().unwrap().clone()
@@ -1725,5 +1731,81 @@ mod sketch_tests {
             ids.dedup();
             assert_eq!(n, ids.len(), "{text:?}");
         }
+    }
+}
+
+#[path = "../../kernel/src/speech.rs"]
+pub mod speech;
+
+#[cfg(test)]
+mod speech_tests {
+    use super::speech::*;
+
+    /// `ms` of a buzz this loud, at a pitch of 200 Hz.
+    fn sound(ms: usize, loud: i16) -> Vec<i16> {
+        (0..ms * 16).map(|i| if i / 40 % 2 == 0 { loud } else { -loud }).collect()
+    }
+
+    /// Push `sounds` in pieces of `piece` samples; what the model hears.
+    fn push(u: &mut Utterance, sounds: &[Vec<i16>], piece: usize) -> Vec<i16> {
+        sounds.concat().chunks(piece).flat_map(|p| u.push(p)).collect()
+    }
+
+    #[test]
+    fn an_utterance_ends_after_a_pause() {
+        let parts = [sound(1000, 20), sound(800, 6000), sound(500, 20), sound(700, 6000), sound(2000, 20)];
+        let mut u = Utterance::new();
+        let heard = push(&mut u, &parts, 1600);
+        assert_eq!(u.state, State::Over);
+        // Both halves with the pause between them, and a little around them.
+        let ms = heard.len() / 16;
+        assert!((2000..2600).contains(&ms), "{ms} ms");
+        // How the sound was cut on its way changes nothing.
+        for piece in [1, 7, 320, 5000, 100_000] {
+            assert_eq!(push(&mut Utterance::new(), &parts, piece), heard, "pieces of {piece}");
+        }
+    }
+
+    #[test]
+    fn silence_and_clicks_are_nobody() {
+        let mut u = Utterance::new();
+        assert!(push(&mut u, &[sound(6000, 20)], 320).is_empty());
+        assert_eq!(u.state, State::Waiting);
+        assert!(push(&mut u, &[sound(40, 9000), sound(2000, 20)], 320).is_empty());
+        assert_eq!(u.state, State::Nobody);
+        assert!(u.push(&sound(1000, 6000)).is_empty());
+    }
+
+    #[test]
+    fn a_noisy_room_is_not_speech() {
+        let mut u = Utterance::new();
+        assert!(push(&mut u, &[sound(3000, 300)], 320).is_empty());
+        let heard = push(&mut u, &[sound(1000, 6000), sound(1500, 300)], 320);
+        assert_eq!(u.state, State::Over);
+        assert!(heard.len() >= 16_000);
+    }
+
+    #[test]
+    fn a_second_tap_loses_nothing() {
+        let mut u = Utterance::new();
+        let mut heard = push(&mut u, &[sound(1000, 6000), sound(300, 20), sound(5, 20)], 999);
+        heard.extend(u.finish());
+        assert_eq!(u.state, State::Over);
+        assert_eq!(heard.len(), 1305 * 16);
+    }
+
+    #[test]
+    fn words_are_tidied() {
+        for (written, tidied) in [
+            (" 次 の 電車 は 何時 ?\n", "次の電車は何時?"),
+            ("「牛乳を 買う」", "牛乳を買う"),
+            ("What  time\nis it?", "What time is it?"),
+            ("Wi-Fi に つない で", "Wi-Fiにつないで"),
+            ("\u{3000}", ""),
+            ("\"\"", ""),
+        ] {
+            assert_eq!(tidy(written), tidied);
+        }
+        assert_eq!(samples(&[1, 0, 0xff, 0xff, 9]), [1, -1]);
     }
 }

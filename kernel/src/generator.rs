@@ -9,6 +9,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{json, Value};
 
@@ -30,10 +31,20 @@ const MAX_CELL_ATTEMPTS: usize = 3;
 const MAX_PROOF_ATTEMPTS: usize = 6;
 pub const SCREEN_WIDTH: u32 = 360;
 pub const SCREEN_HEIGHT: u32 = 720;
+/// What gen keeps of the screen's bottom for itself (the shell's button to
+/// talk, where there is one).
+pub static KEPT: AtomicU32 = AtomicU32::new(0);
+
+/// The height a surface may have.
+pub fn room() -> u32 {
+    SCREEN_HEIGHT - KEPT.load(Ordering::Relaxed)
+}
 
 pub enum Intent {
     /// Free text from the user.
     Text(String),
+    /// What the user said, as the model heard it (kernel/src/voice.rs).
+    Spoken(String),
     /// An A2UI `action` message from a surface.
     Action(String),
 }
@@ -63,6 +74,17 @@ pub struct Generator {
     anticipation_retry: u64,
     /// Shows a reply while the model writes it.
     pub live: Option<Box<dyn FnMut(&str)>>,
+}
+
+impl Intent {
+    /// What the model is told.
+    fn told(&self) -> String {
+        match self {
+            Intent::Text(text) => format!("Intent (typed by the user): {text}"),
+            Intent::Spoken(text) => format!("Intent (spoken by the user, so a word may be misheard): {text}"),
+            Intent::Action(action) => format!("Intent (A2UI action from a surface): {action}"),
+        }
+    }
 }
 
 /// Function calls held back until the user answers a registry's offer.
@@ -184,11 +206,7 @@ impl Generator {
                 None => return Ok(()), // a revised contract is on screen
             }
         } else {
-            let content = match intent {
-                Intent::Text(text) => format!("Intent (typed by the user): {text}"),
-                Intent::Action(action) => format!("Intent (A2UI action from a surface): {action}"),
-            };
-            self.push("user", content);
+            self.push("user", intent.told());
         }
         self.converse(renderer)
     }
@@ -220,7 +238,8 @@ impl Generator {
                 // A layout fault: the screen is taller than the display and
                 // there is no scrolling. Give the model one chance to redraw.
                 let height = renderer.content_height(SCREEN_WIDTH);
-                if height <= SCREEN_HEIGHT || redrawn {
+                let room = room();
+                if height <= room || redrawn {
                     return Ok(());
                 }
                 crate::println!("gen: layout fault: screen is {height}px tall, asking for a shorter one");
@@ -228,7 +247,7 @@ impl Generator {
                 self.push("user", if dialect == Dialect::Sketch {
                     String::from("That screen is too tall: the bottom is cut off. Write it again with half as many lines.")
                 } else { format!(
-                    "Layout feedback: that screen is {height}px tall but the display shows only {SCREEN_HEIGHT}px and cannot scroll, so the bottom is cut off. Send a new createSurface that fits: shorter text, fewer components, or split it across screens with Buttons."
+                    "Layout feedback: that screen is {height}px tall but the display shows only {room}px and cannot scroll, so the bottom is cut off. Send a new createSurface that fits: shorter text, fewer components, or split it across screens with Buttons."
                 ) });
                 continue;
             }
@@ -298,7 +317,7 @@ impl Generator {
         let Asking { mut done, mut calls, package, .. } = asking;
         let tap = match &intent {
             Intent::Action(action) => serde_json::from_str::<Value>(action).ok(),
-            Intent::Text(_) => None,
+            Intent::Text(_) | Intent::Spoken(_) => None,
         };
         let surface = tap.as_ref().and_then(|v| v.pointer("/action/surfaceId")).and_then(Value::as_str).unwrap_or("");
         let name = tap.as_ref().and_then(|v| v.pointer("/action/name")).and_then(Value::as_str).unwrap_or("");
@@ -339,14 +358,7 @@ impl Generator {
         }
         let results = self.run_calls(done, calls, renderer)?;
         Ok(match (results, intent) {
-            (Some(mut results), Intent::Text(text)) if choice.is_none() => {
-                results.push_str(&format!("\nIntent (typed by the user): {text}"));
-                Some(results)
-            }
-            (Some(mut results), Intent::Action(action)) if choice.is_none() => {
-                results.push_str(&format!("\nIntent (A2UI action from a surface): {action}"));
-                Some(results)
-            }
+            (Some(results), intent) if choice.is_none() => Some(format!("{results}\n{}", intent.told())),
             (results, _) => results,
         })
     }
@@ -368,6 +380,23 @@ impl Generator {
         self.backend.idle()
     }
 
+    /// Speech to words, as the backend does it (`ModelBackend::can_hear`).
+    pub fn can_hear(&mut self) -> bool {
+        self.backend.can_hear()
+    }
+
+    pub fn listen(&mut self) -> Result<(), String> {
+        self.backend.listen()
+    }
+
+    pub fn hear(&mut self, samples: &[i16]) -> Result<bool, String> {
+        self.backend.hear(samples)
+    }
+
+    pub fn heard(&mut self, partial: &mut dyn FnMut(&str)) -> Result<String, String> {
+        self.backend.heard(partial)
+    }
+
     /// Did the user write their last request in Japanese?
     pub fn japanese(&self) -> bool {
         self.history
@@ -387,7 +416,7 @@ impl Generator {
                 .ok()
                 .filter(|v| v.pointer("/action/surfaceId").and_then(Value::as_str) == Some(permission::SYSTEM_SURFACE))
                 .and_then(|v| v.pointer("/action/name").and_then(Value::as_str).map(String::from)),
-            Intent::Text(_) => None,
+            Intent::Text(_) | Intent::Spoken(_) => None,
         };
         let Pending { done, calls, id, args, draft } = pending;
         match (event.as_deref(), intent) {
@@ -404,7 +433,7 @@ impl Generator {
                 }
                 self.run_calls(done, calls, renderer)
             }
-            (_, Intent::Text(text)) => {
+            (_, Intent::Text(text) | Intent::Spoken(text)) => {
                 crate::println!("gen: the user wants a different contract for {id}: {text}");
                 let mut conversation = draft.conversation;
                 conversation.push(contract::revision_request(&text));
@@ -418,11 +447,11 @@ impl Generator {
                     None => Ok(Some(self.declined(done, &calls, &id, "the Function cannot be written as the user asked"))),
                 }
             }
-            (event, Intent::Action(action)) => {
+            (event, intent @ Intent::Action(_)) => {
                 crate::println!("gen: the user declined the contract for {id}");
                 let mut results = self.declined(done, &calls, &id, "the user declined the proposed contract");
                 if event != Some(contract::CANCEL) {
-                    results.push_str(&format!("\nIntent (A2UI action from a surface): {action}"));
+                    results.push_str(&format!("\n{}", intent.told()));
                 }
                 Ok(Some(results))
             }
@@ -676,7 +705,7 @@ impl Generator {
                 .ok()
                 .filter(|v| v.pointer("/action/surfaceId").and_then(Value::as_str) == Some(permission::SYSTEM_SURFACE))
                 .and_then(|v| v.pointer("/action/name").and_then(Value::as_str).map(String::from)),
-            Intent::Text(_) => None,
+            Intent::Text(_) | Intent::Spoken(_) => None,
         };
         let id = candidate.id.clone();
         match event.as_deref() {
@@ -707,10 +736,7 @@ impl Generator {
             _ => {
                 crate::println!("gen: the user did not answer the offer for {id}");
                 let mut results = self.declined(done, &calls, &id, "the user did not choose where the Function comes from");
-                match intent {
-                    Intent::Text(text) => results.push_str(&format!("\nIntent (typed by the user): {text}")),
-                    Intent::Action(action) => results.push_str(&format!("\nIntent (A2UI action from a surface): {action}")),
-                }
+                results.push_str(&format!("\n{}", intent.told()));
                 Ok(Some(results))
             }
         }
@@ -1040,7 +1066,7 @@ impl Generator {
     fn answer_anticipation(&mut self, asking: Asking, intent: Intent, renderer: &mut Renderer) -> Result<Option<Intent>, String> {
         let tap = match &intent {
             Intent::Action(action) => serde_json::from_str::<Value>(action).ok(),
-            Intent::Text(_) => None,
+            Intent::Text(_) | Intent::Spoken(_) => None,
         };
         let surface = tap.as_ref().and_then(|v| v.pointer("/action/surfaceId")).and_then(Value::as_str).unwrap_or("");
         let name = tap.as_ref().and_then(|v| v.pointer("/action/name")).and_then(Value::as_str).unwrap_or("");
@@ -1146,7 +1172,7 @@ fn proposals_surface(proposals: &[Proposal], ja: bool) -> String {
 fn show_contract(renderer: &mut Renderer, id: &str, draft: &Draft) {
     for density in 0..contract::DENSITIES {
         show(renderer, &contract::surface(id, draft, density));
-        if renderer.content_height(SCREEN_WIDTH) <= SCREEN_HEIGHT {
+        if renderer.content_height(SCREEN_WIDTH) <= room() {
             return;
         }
     }

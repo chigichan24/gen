@@ -239,6 +239,13 @@ def fake_anticipate(messages):
     return json.dumps({"proposals": proposals[:3]}, ensure_ascii=False)
 
 
+def fake_transcribe(request):
+    """The fake model hears the same in every sound that is long enough."""
+    seconds = len(bytes.fromhex(request["data"])) / 2 / request["rate"]
+    print(f"[fake model] {seconds:.1f} s of speech", file=sys.stderr, flush=True)
+    return "買い物 リスト を 作って" if seconds >= 0.5 else ""
+
+
 def fake_complete(system, messages):
     if system.startswith("You anticipate"):
         return fake_anticipate(messages)
@@ -499,6 +506,12 @@ def serve(conn, complete):
                 if req["type"] == "assemble":
                     code = assemble(req["source"])
                     reply = {"type": "assembled", "id": req["id"], "code": code.hex()}
+                elif req["type"] == "hears":
+                    reply = {"type": "hears", "id": req["id"], "hears": complete is fake_complete}
+                elif req["type"] == "transcribe":
+                    if complete is not fake_complete:
+                        raise ValueError("this model does not take speech")
+                    reply = {"type": "transcribed", "id": req["id"], "text": fake_transcribe(req)}
                 elif req["type"] == "registry":
                     # Without one here, gen asks the official one over its own network.
                     reply = {"type": "registry", "id": req["id"], "available": bool(REGISTRY)}

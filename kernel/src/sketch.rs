@@ -84,7 +84,8 @@ pub fn told(message: &str) -> String {
     let lines: Vec<String> = message
         .split('\n')
         .map(|line| {
-            if let Some(text) = line.strip_prefix("Intent (typed by the user): ") {
+            let said = ["Intent (typed by the user): ", "Intent (spoken by the user, so a word may be misheard): "];
+            if let Some(text) = said.iter().find_map(|s| line.strip_prefix(s)) {
                 return text.to_string();
             }
             line.strip_prefix("Intent (A2UI action from a surface): ").and_then(tapped).unwrap_or_else(|| line.to_string())

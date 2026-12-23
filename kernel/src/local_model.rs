@@ -81,9 +81,17 @@ fn cpu() -> Cpu {
 /// The SHA-256 of the header `tools/model_image.py` writes before the model,
 /// which holds the SHA-256 of every part of it: gen runs these weights and
 /// no others from a disk.
-const DIGEST: [u8; 32] = [
-    0xec, 0x4c, 0x23, 0x15, 0x51, 0xa1, 0xa5, 0x54, 0x93, 0xb8, 0xd4, 0xdc, 0x16, 0x73, 0x96, 0x7c,
-    0xfc, 0xc1, 0xc7, 0xdc, 0x42, 0xf9, 0x11, 0x93, 0xd1, 0x6f, 0x5e, 0xdb, 0x7d, 0x1b, 0x84, 0x15,
+const DIGESTS: [[u8; 32]; 2] = [
+    // The model with its ears (tools/ears.py).
+    [
+        0x04, 0xc3, 0xfe, 0x57, 0xd3, 0x22, 0x77, 0x4b, 0x91, 0x00, 0xb4, 0xf3, 0x68, 0x1c, 0x8a, 0x7b,
+        0x4d, 0xb9, 0xb3, 0x94, 0x03, 0x36, 0x8e, 0x5a, 0xf2, 0x90, 0x38, 0x87, 0x22, 0x4e, 0x3e, 0x80,
+    ],
+    // The model alone, which takes no speech.
+    [
+        0xec, 0x4c, 0x23, 0x15, 0x51, 0xa1, 0xa5, 0x54, 0x93, 0xb8, 0xd4, 0xdc, 0x16, 0x73, 0x96, 0x7c,
+        0xfc, 0xc1, 0xc7, 0xdc, 0x42, 0xf9, 0x11, 0x93, 0xd1, 0x6f, 0x5e, 0xdb, 0x7d, 0x1b, 0x84, 0x15,
+    ],
 ];
 const HEADER: usize = 4096;
 /// Where the model starts, after its header.
@@ -157,7 +165,7 @@ impl Source {
         if &header[..8] != b"GENMODEL" {
             return Ok(None);
         }
-        if Sha256::digest(&header)[..] != DIGEST {
+        if !DIGESTS.iter().any(|known| Sha256::digest(&header)[..] == known[..]) {
             return Err(String::from("the model on the disk is not the one this gen was built for"));
         }
         let size = u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
@@ -234,6 +242,9 @@ impl Stage {
                 if session.warm_some(&Cores, &system, WARM_STEP)? {
                     return Ok(Stage::Warm { session, system, since });
                 }
+                if session.has_ears() {
+                    session.listen(&Cores)?;
+                }
                 crate::println!("gen: model: ready; read its instructions in {} s", seconds_since(since));
                 Stage::Ready(session)
             }
@@ -263,12 +274,29 @@ fn open(ram: &'static mut [u8]) -> Result<Session<'static>, String> {
     if end > ram.len() {
         return Err(String::from("no memory is left beside the weights"));
     }
-    let (weights, memory) = ram.split_at_mut(end);
+    // The ears are a file of their own right behind it (tools/ears.py).
+    let ears_end = match Gguf::parse(&ram[end..]) {
+        Ok(ears) => (end + ears.end).next_multiple_of(4096),
+        Err(_) => end,
+    };
+    if ears_end > ram.len() {
+        return Err(String::from("no memory is left beside the weights"));
+    }
+    let (weights, memory) = ram.split_at_mut(ears_end);
+    let weights: &'static [u8] = weights;
+    let (weights, ears) = weights.split_at(end);
     let cpu = cpu();
     crate::println!("gen: model: {} MB of weights, {} MB beside them, {cpu:?}, {} cores", end >> 20, memory.len() >> 20, Cores.cores());
     let file = Gguf::parse(weights)?;
     crate::println!("gen: model: {}", file.text("general.name").unwrap_or("unnamed"));
-    Session::open(&file, memory, CONTEXT, cpu)
+    let mut session = Session::open(&file, memory, CONTEXT, cpu)?;
+    if ears.is_empty() {
+        crate::println!("gen: model: it has no ears; gen takes no speech");
+    } else {
+        session.open_ears(&Gguf::parse(ears)?)?;
+        crate::println!("gen: model: and {} MB of ears", ears.len() >> 20);
+    }
+    Ok(session)
 }
 
 impl Local {
@@ -397,11 +425,54 @@ impl ModelBackend for Local {
         })
     }
 
+    /// With a model on the device the user's voice stays on it: the host's
+    /// is asked only when there is none.
+    fn can_hear(&mut self) -> bool {
+        match &self.stage {
+            Stage::Ready(session) => session.has_ears(),
+            Stage::Without => self.host.as_mut().is_some_and(|h| h.can_hear()),
+            _ => false,
+        }
+    }
+
+    fn listen(&mut self) -> Result<(), String> {
+        let Stage::Ready(session) = &mut self.stage else {
+            return self.host.as_mut().ok_or("no model on this device")?.listen();
+        };
+        #[cfg(feature = "board-pixel8")]
+        {
+            self.fast = crate::zuma::Fast::start();
+        }
+        session.listen(&Cores)
+    }
+
+    fn hear(&mut self, samples: &[i16]) -> Result<bool, String> {
+        match &mut self.stage {
+            Stage::Ready(session) => session.hear(&Cores, samples),
+            _ => self.host.as_mut().ok_or("no model on this device")?.hear(samples),
+        }
+    }
+
+    fn heard(&mut self, partial: &mut dyn FnMut(&str)) -> Result<String, String> {
+        let Stage::Ready(session) = &mut self.stage else {
+            return self.host.as_mut().ok_or("no model on this device")?.heard(partial);
+        };
+        let start = crate::timer::ticks();
+        let text = session.heard(&Cores, partial);
+        crate::println!("gen: model: wrote down the speech in {} s after its end", seconds_since(start));
+        text
+    }
+
     fn idle(&mut self) -> bool {
         // For about 200 ms: a tap waits no longer than that.
         let since = crate::timer::ticks();
         while self.stage.busy() && crate::timer::ticks() < since + 2 {
             self.step();
+        }
+        // After an utterance, also one the user broke off.
+        #[cfg(feature = "board-pixel8")]
+        if !self.stage.busy() {
+            self.fast = None;
         }
         self.stage.busy()
     }

@@ -2,12 +2,13 @@
 //! for an external provider (messages are lines of JSON), and for the
 //! debug bridge (raw bytes; `debug_bridge.rs`).
 //!
-//! The debug bridge's console and the camera's are told apart by their
-//! bus: QEMU is started with `virtio-serial-device,max_ports=1` for the
-//! bridge (`tools/qemu.py --bridge`) and `max_ports=2` for the camera
-//! (`--camera`), and every other bus keeps QEMU's default of 31 ports. The
-//! host links are counted without them, so adding either does not move
-//! the others.
+//! The consoles of the debug bridge, the camera and the microphone are told
+//! apart by their bus: QEMU is started with
+//! `virtio-serial-device,max_ports=1` for the bridge
+//! (`tools/qemu.py --bridge`), `max_ports=2` for the camera (`--camera`) and
+//! `max_ports=3` for the microphone (`--mic`), and every other bus keeps
+//! QEMU's default of 31 ports. The host links are counted without them, so
+//! adding one does not move the others.
 
 use alloc::alloc::{alloc_zeroed, Layout};
 use alloc::string::String;
@@ -32,12 +33,15 @@ enum Role {
     Bridge,
     /// A camera's frame source (`max_ports=2`, docs/camera.md).
     Camera,
+    /// A microphone's sound source (`max_ports=3`, docs/voice.md).
+    Mic,
 }
 
 fn role(device: &Device) -> Role {
     match device.config(CONFIG_MAX_NR_PORTS) {
         1 => Role::Bridge,
         2 => Role::Camera,
+        3 => Role::Mic,
         _ => Role::Host,
     }
 }
@@ -78,6 +82,11 @@ impl Console {
     /// The camera's console, if QEMU was given one.
     pub fn init_camera() -> Option<Console> {
         Self::open(find(0, Role::Camera)?)
+    }
+
+    /// The microphone's console, if QEMU was given one.
+    pub fn init_mic() -> Option<Console> {
+        Self::open(find(0, Role::Mic)?)
     }
 
     fn open(device: Device) -> Option<Console> {

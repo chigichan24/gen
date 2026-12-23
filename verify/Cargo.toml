@@ -21,6 +21,8 @@ board-pixel8 = []
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [dependencies]
+# For kernel/src/speech.rs.
+libm = "0.2"
 # For kernel/src/drbg.rs.
 chacha20 = { version = "0.9", default-features = false }
 sha2 = { version = "0.10", default-features = false }

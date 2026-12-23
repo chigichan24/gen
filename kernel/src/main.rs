@@ -62,6 +62,7 @@ mod permission;
 mod photo;
 mod png;
 mod model;
+mod mic;
 mod net;
 mod nic;
 mod provider;
@@ -78,6 +79,7 @@ mod screen_log;
 mod shell;
 mod signals;
 mod sketch;
+mod speech;
 mod smp;
 #[allow(dead_code)] // the hardware model in it is used only by the proofs
 mod stage2;
@@ -92,6 +94,7 @@ mod vpci;
 mod vqueue;
 mod vgic;
 mod virtio;
+mod voice;
 mod vm;
 #[cfg(feature = "board-pixel8")]
 mod ufs;
@@ -398,6 +401,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
     debug_bridge::init();
     // On the phone the frame source comes over the bridge.
     camera::attach_bridge(function::registry());
+    mic::init();
     https::register(function::registry());
     #[cfg(feature = "test-wifi")]
     wifi::attach(alloc::boxed::Box::new(wifi::test::Pretend));
@@ -478,7 +482,7 @@ extern "C" fn kmain(device_tree: usize, loaded_at: usize) -> ! {
         }),
     };
     let link = model_link.map(model::HostLink::over);
-    let mut host = link.clone().map(|l| alloc::boxed::Box::new(model::HostBridge(l)) as alloc::boxed::Box<dyn model::ModelBackend>);
+    let mut host = link.clone().map(|l| alloc::boxed::Box::new(model::HostBridge::new(l)) as alloc::boxed::Box<dyn model::ModelBackend>);
     // A model on the device, in the RAM a guest would have.
     let local = if guest::present() || guest::args().get("model") == Some("host") {
         None
