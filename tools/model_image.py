@@ -7,7 +7,7 @@
       an Android sparse image that writes only the last 4 GiB of the Pixel
       8's userdata: fastboot flash userdata model.simg
   tools/model_image.py MODEL.gguf --digest
-      the number gen checks the weights against (local_model.rs: DIGEST)
+      the number gen checks the weights against (local_model.rs: DIGESTS)
 
 The model's area starts with a 4 KiB header: "GENMODEL", the file's size
 (8 bytes, little endian), then the SHA-256 of each 64 MiB of the file. The
