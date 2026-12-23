@@ -21,7 +21,9 @@ use crate::gfx::{measure, Canvas, Style};
 use crate::gpu::Gpu;
 use crate::input::Input;
 use crate::mic;
+use crate::smp;
 use crate::speech::{self, State, Utterance};
+use crate::timer::{self, TICK_HZ};
 
 /// The height of gen's part of the screen.
 pub const BAR: u32 = 72;
@@ -60,8 +62,17 @@ pub fn listen(gpu: &mut Gpu, input: &mut Option<Input>, generator: &mut Generato
     let result = follow(&mut mic, gpu, input, generator, ja);
     // Off before anything else happens.
     drop(mic);
-    if !result? {
-        return Ok(Outcome::Nothing);
+    match result? {
+        End::Spoken => {}
+        End::Cancelled => return Ok(Outcome::Nothing),
+        End::Silent => {
+            show(gpu, &Bar::Busy(if ja { "聞こえませんでした" } else { "I heard nothing" }), ja);
+            let end = timer::ticks() + 3 * TICK_HZ / 2;
+            while timer::ticks() < end && tapped(input).is_none() {
+                core::hint::spin_loop();
+            }
+            return Ok(Outcome::Nothing);
+        }
     }
     show(gpu, &Bar::Busy("..."), ja);
     let text = generator.heard(&mut |text| show(gpu, &Bar::Busy(&speech::tidy(text)), ja))?;
@@ -70,33 +81,48 @@ pub fn listen(gpu: &mut Gpu, input: &mut Option<Input>, generator: &mut Generato
     Ok(if text.is_empty() { Outcome::Nothing } else { Outcome::Said(text) })
 }
 
+/// How listening ended.
+enum End {
+    Spoken,
+    Cancelled,
+    Silent,
+}
+
 /// Give the model what the microphone brings until the utterance is over.
-/// Was there one?
-fn follow(mic: &mut mic::Open, gpu: &mut Gpu, input: &mut Option<Input>, generator: &mut Generator, ja: bool) -> Result<bool, String> {
+fn follow(mic: &mut mic::Open, gpu: &mut Gpu, input: &mut Option<Input>, generator: &mut Generator, ja: bool) -> Result<End, String> {
     generator.listen()?;
     let mut utterance = Utterance::new();
-    loop {
+    // For the log: is the voice loud enough, and gen quick enough?
+    let (mut loudest, mut samples, mut busy) = (0f32, 0, 0);
+    let end = loop {
         show(gpu, &Bar::On(utterance.level), ja);
         let (sound, last) = mic.read()?;
         let mut speech = utterance.push(&sound);
+        loudest = loudest.max(utterance.level);
+        samples += sound.len();
         let tap = tapped(input);
         if tap.is_some_and(|y| !hit(y, gpu.height)) {
             crate::println!("gen: voice: cancelled");
-            return Ok(false);
+            break End::Cancelled;
         }
         let spoke = utterance.state != State::Waiting && utterance.state != State::Nobody;
         if utterance.state == State::Speaking && (tap.is_some() || last) {
             speech.extend(utterance.finish());
         }
+        let begun = smp::counter();
         let room = speech.is_empty() || generator.hear(&speech)?;
+        busy += smp::counter() - begun;
         match utterance.state {
-            State::Over => return Ok(true),
-            State::Speaking if !room => return Ok(true),
-            State::Nobody => return Ok(false),
-            _ if tap.is_some() || last => return Ok(spoke),
+            State::Over => break End::Spoken,
+            State::Speaking if !room => break End::Spoken,
+            State::Nobody => break End::Silent,
+            _ if tap.is_some() || last => break if spoke { End::Spoken } else { End::Silent },
             _ => {}
         }
-    }
+    };
+    let ms = busy * 1000 / smp::frequency();
+    crate::println!("gen: voice: {} ms of sound, loudest {loudest:.4}, the model took {ms} ms", samples * 1000 / speech::RATE as usize);
+    Ok(end)
 }
 
 /// How far down the user tapped, if they did. Other events from the bridge

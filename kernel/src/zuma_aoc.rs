@@ -112,9 +112,23 @@ struct Aoc {
     trusty: Option<Trusty>,
     services: Vec<Service>,
     count: u8,
-    /// How often sound was lost, and the doorbells heard.
-    lost: u32,
+    listening: Option<Listening>,
+    /// Doorbells heard.
     rung: u32,
+}
+
+/// What comes in while a microphone is on. The ring holds half a second,
+/// and gen may be busy for longer: whenever it looks up, the sound moves
+/// from the ring to here.
+struct Listening {
+    ring: Service,
+    slower: Slower,
+    heard: Vec<i16>,
+    /// 48 kHz samples that nobody took in time.
+    lost: u32,
+    looked: u64,
+    /// The longest time between two looks.
+    longest: u64,
 }
 
 static mut AOC: Aoc = Aoc {
@@ -126,7 +140,7 @@ static mut AOC: Aoc = Aoc {
     trusty: None,
     services: Vec::new(),
     count: 0,
-    lost: 0,
+    listening: None,
     rung: 0,
 };
 
@@ -497,7 +511,7 @@ impl Aoc {
             out.push_str(&format!("firmware {} {}\n", self.size, self.sum));
         }
         if self.stage == Stage::Running {
-            out.push_str(&format!("sound lost {} times, doorbells {}\n", self.lost, self.rung));
+            out.push_str(&format!("microphone {}, doorbells {}\n", if self.listening.is_some() { "on" } else { "off" }, self.rung));
         }
         out
     }
@@ -581,11 +595,38 @@ pub fn ready() -> bool {
     aoc().stage == Stage::Running
 }
 
-/// A microphone that is on. Dropping it turns it off.
-pub struct Microphone {
-    sound: Service,
-    slower: Slower,
+/// The most sound gen keeps when nobody takes it: 10 s.
+const KEPT: usize = 160_000;
+/// The most one read brings: half a second.
+const PIECE: usize = 8000;
+/// The least: 20 ms.
+const LEAST: usize = 320;
+
+impl Aoc {
+    /// Take what the ring has.
+    fn look(&mut self) -> Result<()> {
+        self.answer();
+        let Some(mut l) = self.listening.take() else { return Ok(()) };
+        let taken = self.shared(|m| l.ring.up.take(m, HZ as usize / 2));
+        let now = counter();
+        l.longest = l.longest.max(now - l.looked);
+        l.looked = now;
+        if let Ok((sound, lost)) = &taken {
+            l.lost = l.lost.saturating_add(*lost);
+            let new = l.slower.push(sound);
+            if l.heard.len() + new.len() <= KEPT {
+                l.heard.extend(new);
+            } else {
+                l.lost = l.lost.saturating_add(sound.len() as u32);
+            }
+        }
+        self.listening = Some(l);
+        taken.map(|_| ())
+    }
 }
+
+/// A microphone that is on. Dropping it turns it off.
+pub struct Microphone(());
 
 impl Microphone {
     pub fn on(which: u8, gain: i32) -> Result<Microphone> {
@@ -593,60 +634,61 @@ impl Microphone {
         if a.stage != Stage::Running {
             return Err(String::from("the audio processor is not running"));
         }
-        let sound = a.service(proto::SOUND)?;
-        if !sound.ring || sound.up.size == 0 {
+        if a.listening.is_some() {
+            return Err(String::from("the microphone is on already"));
+        }
+        let ring = a.service(proto::SOUND)?;
+        if !ring.ring || ring.up.size == 0 {
             return Err(String::from("the firmware's sound is not a ring"));
         }
         // From here on it may be on, whatever comes back.
-        let microphone = Microphone { sound, slower: Slower::new() };
+        let microphone = Microphone(());
         for c in proto::start(which, gain) {
             a.command(&c)?;
         }
-        a.shared(|m| microphone.sound.up.empty(m))?;
+        a.shared(|m| ring.up.empty(m))?;
+        a.listening = Some(Listening { ring, slower: Slower::new(), heard: Vec::new(), lost: 0, looked: counter(), longest: 0 });
         Ok(microphone)
     }
 
-    /// The sound since the last read, as it comes: 48 kHz.
-    fn raw(&mut self) -> Result<Vec<u32>> {
-        let a = aoc();
-        a.answer();
-        let (sound, lost) = a.shared(|m| self.sound.up.take(m, HZ as usize / 2))?;
-        if lost > 0 {
-            a.lost += 1;
-        }
-        Ok(sound)
-    }
-
-    /// The sound since the last read, as gen hears it: at least 20 ms.
+    /// The sound since the last read, 16 kHz: at least 20 ms, at most half
+    /// a second.
     pub fn read(&mut self) -> Result<Vec<i16>> {
-        let mut out = Vec::new();
+        let a = aoc();
         let end = counter() + 2 * frequency();
-        while out.len() < 320 {
-            let sound = self.raw()?;
-            out.extend(self.slower.push(&sound));
+        loop {
+            a.look()?;
+            let heard = &mut a.listening.as_mut().ok_or("the microphone is off")?.heard;
+            if heard.len() >= LEAST {
+                return Ok(heard.drain(..heard.len().min(PIECE)).collect());
+            }
             if counter() > end {
                 return Err(String::from("no sound comes from the microphone"));
             }
             delay_us(2000);
         }
-        Ok(out)
     }
 }
 
 impl Drop for Microphone {
     fn drop(&mut self) {
-        match aoc().command(&proto::stop()) {
-            Ok(_) => println!("aoc: microphone off"),
+        let a = aoc();
+        let how = a.listening.take().map_or(String::new(), |l| {
+            let ms = |n: u64| n * 1000 / frequency();
+            format!(", {} ms of sound lost, {} ms at most between two looks", l.lost / (HZ / 1000), ms(l.longest))
+        });
+        match a.command(&proto::stop()) {
+            Ok(_) => println!("aoc: microphone off{how}"),
             Err(e) => println!("aoc: could not turn the microphone off: {e}"),
         }
     }
 }
 
-/// Called whenever gen is idle.
+/// Called whenever gen is idle, and between the steps of long work.
 pub fn idle() {
     let a = aoc();
     if a.stage == Stage::Running {
-        a.answer();
+        let _ = a.look();
     }
 }
 

@@ -82,8 +82,8 @@ starts empty still does what you ask.
   writes screens and calls Functions. New Cells still come from a larger
   model on a computer.
 - **Voice first.** gen is meant to be talked to: its own model hears the
-  user on the device ([voice.md](docs/voice.md)). This works on QEMU; on the
-  phone it still needs trying, and a driver for the microphones.
+  user on the device ([voice.md](docs/voice.md)). This works on QEMU
+  and on the Pixel 8, whose own microphones gen can now use.
 - **Standing on its own.** Typing on the phone and the rest
   of what a phone needs, each built when something needs it.
 

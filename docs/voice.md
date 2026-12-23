@@ -99,6 +99,43 @@ the source keeps what gen has not asked for. `over` says that nothing follows
 (the end of a recording). A source also turns its microphone off when the
 link closes.
 
+## The Pixel 8's own microphones
+
+The phone has three, wired to its audio processor (the AoC, "always-on
+compute") and to nothing else. That processor runs only Google's firmware,
+so gen starts it with the file from the phone's own stock image and takes
+the sound from a ring in shared memory. The way there, from
+the first step to the last (`kernel/src/zuma_aoc.rs`, `trusty.rs`,
+`aoc_proto.rs`):
+
+| Step | `adb shell` | What happens |
+| --- | --- | --- |
+| Hand over the firmware | `tools/aoc_file.py AOC_BIN` | 29 MB into the processor's own memory at `0x9400_0000`; the header stays with gen. gen refuses firmware that does not know its commands |
+| Map | `aoc map` | The processor's memory unit (a System MMU, version 9) gets the seven windows the signed header names: its own memory and a few device blocks. Nothing of gen's memory is in them |
+| Check | `aoc verify` | The phone's security chip (GSA) checks the signature and locks the image |
+| Start | `aoc start` | The GSA starts it, but only when asked through Trusty, the phone's secure system. About 0.6 s later it lists 95 services in shared memory |
+
+`tools/aoc_file.py --up AOC_BIN` does all four. `AOC_BIN` is
+`firmware/aoc.bin` of the vendor partition; it is Google's, so it is not in
+this repository. After that the button uses the phone's microphone, and a
+sound source is not asked. `adb exec-out aoc record MS [MIC [GAIN]]` returns
+what a microphone hears (16 kHz, 16 bits, mono).
+
+- Commands go to the service `audio_input_control`, a queue; the sound
+  comes from `audio_capture0`, a ring with half a second of 48 kHz samples.
+  gen empties it between the steps of the model's work, and filters the
+  sound down to 16 kHz.
+- The microphone is on only while gen listens. The firmware is Google's,
+  though, and could in principle listen whenever it runs; gen starts it only
+  when the host asks for it, and its memory unit keeps it out of gen's memory.
+- A start that failed needs a restart of the phone. What must never be
+  touched is at the top of `zuma_aoc.rs`. gen sends nothing about the
+  speakers.
+
+The facts come from
+[linux-omamobile](https://github.com/omamobile/linux-omamobile) and
+linux-omarchy-mobile, who started the same processor in the Pixel 8 Pro.
+
 ## Checks
 
 | What | How |
@@ -106,12 +143,14 @@ link closes.
 | Where an utterance begins and ends, however the sound is cut up; clicks and a noisy room are not speech; tidying the text | host tests in `verify/` (`speech_tests`) |
 | A sound source speaks `gen-mic/1` and turns the microphone off | gen-mic's `tools/mic_check.py` |
 | Tap, microphone on, off, heard, screen | gen-mic's `tests/run_tests.py --gen ../gen`: gen on QEMU with the fake model |
+| The audio processor's file format, address map, queues, ring and commands; the filter to 16 kHz | host tests in `verify/` (`aoc_proto_tests`) |
 | The ears alone, on recordings | `cargo run --release --example listen -- MODEL.gguf EARS.gguf 4 a.wav` in `llm/` (`tools/ears.py --ears` writes `EARS.gguf`) |
 
 ## Not done yet
 
-- **The Pixel 8's own microphones.** They are probably wired to a separate
-  processor (the "always-on compute" block), for which gen has no driver.
-  Until then a computer's microphone stands in, over the debug bridge.
-- Trying it on the phone, and with real voices.
+- **The phone alone.** The audio processor's firmware comes from a computer
+  after each start of gen, like the Wi-Fi chip's files. It is in the phone's
+  own vendor partition, where gen could read it.
+- Speech into the phone's own microphone: its sound arrives, but only a quiet
+  room has been recorded so far. Then measuring with real voices.
 - Answering by voice.
