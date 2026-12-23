@@ -504,6 +504,63 @@ impl Dvfs {
     }
 }
 
+/// The rates the model computes at, in the order they go up: memory first,
+/// then what lies between it and the cores, then the cores. The bootloader
+/// leaves memory at 421 MHz, its lowest, and a token reads more than a
+/// gigabyte of it. All are levels of Google's own tables (zuma.dtsi,
+/// zuma-b0.dtsi: what its governors pick for middle cores at 1836 MHz),
+/// well below the highest, because gen does not watch the temperature yet.
+const COMPUTE_KHZ: [(&str, u32, u32); 6] = [
+    ("INT", 1, 1_066_000),
+    ("MIF", 0, 3_172_000),
+    ("DSU", 5, 1_197_000),
+    ("BCI", 6, 1_205_000),
+    ("CPUCL1", 3, 1_836_000),
+    ("CPUCL2", 4, 2_049_000),
+];
+
+/// The clocks raised for computing; they go back down when this is dropped.
+pub struct Fast {
+    was: [Option<u32>; COMPUTE_KHZ.len()],
+}
+
+impl Fast {
+    /// `None` with the boot argument `gen.clocks=boot`.
+    pub fn start() -> Option<Fast> {
+        if crate::guest::args().get("clocks") == Some("boot") {
+            return None;
+        }
+        let mut dvfs = Dvfs(Acpm::dvfs()?);
+        let mut fast = Fast { was: [None; COMPUTE_KHZ.len()] };
+        for (was, (name, domain, khz)) in fast.was.iter_mut().zip(COMPUTE_KHZ) {
+            let before = dvfs.get(domain);
+            // Never lower one, and leave alone what cannot be put back.
+            if before.is_none_or(|b| b == 0 || b >= khz) {
+                continue;
+            }
+            *was = before;
+            dvfs.set(domain, khz);
+            let now = dvfs.get(domain);
+            if now != Some(khz) {
+                crate::println!("gen: clock {name}: asked for {khz} kHz, was {before:?}, now {now:?}");
+            }
+        }
+        Some(fast)
+    }
+}
+
+impl Drop for Fast {
+    fn drop(&mut self) {
+        let Some(acpm) = Acpm::dvfs() else { return };
+        let mut dvfs = Dvfs(acpm);
+        for (was, (_, domain, _)) in self.was.iter().zip(COMPUTE_KHZ).rev() {
+            if let Some(khz) = was {
+                dvfs.set(domain, *khz);
+            }
+        }
+    }
+}
+
 /// The date in the main PMIC, in seconds since the Unix epoch. The only
 /// register written is the clock's UPDATE, and in it only the bit that
 /// copies the running time to where it can be read, in the order of

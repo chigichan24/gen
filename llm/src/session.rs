@@ -115,11 +115,25 @@ impl<'a> Session<'a> {
 
     /// Read the system prompt ahead of the first request.
     pub fn warm(&mut self, pool: &dyn Pool, system: &str) -> Result<usize, String> {
+        let tokens = self.opening(system);
+        self.read(pool, &tokens, false)
+    }
+
+    /// Read at most `most` more tokens of the system prompt; is there more?
+    pub fn warm_some(&mut self, pool: &dyn Pool, system: &str, most: usize) -> Result<bool, String> {
+        let tokens = self.opening(system);
+        let known = self.cached.iter().zip(&tokens).take_while(|(a, b)| a == b).count();
+        let end = tokens.len().min(known + most);
+        self.read(pool, &tokens[..end], false)?;
+        Ok(end < tokens.len())
+    }
+
+    /// Up to the end of the system turn: what follows is not known yet.
+    fn opening(&self, system: &str) -> Vec<u32> {
         let mut tokens = self.prompt(system, core::iter::empty());
-        // Up to the end of the system turn: what follows is not known yet.
         let end = tokens.iter().rposition(|&t| t == self.turn).unwrap_or(0);
         tokens.truncate(end);
-        self.read(pool, &tokens, false)
+        tokens
     }
 
     /// The model's reply to `prompt`, at most `limit` tokens. `each` sees

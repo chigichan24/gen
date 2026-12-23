@@ -38,8 +38,14 @@ pub trait ModelBackend {
     fn complete(&mut self, system: &str, messages: &[Message]) -> Result<String, String>;
 
     /// The language of screens this model is asked to write.
-    fn dialect(&self) -> Dialect {
+    fn dialect(&mut self) -> Dialect {
         Dialect::A2ui
+    }
+
+    /// Do a little of the work that is best done before the next request;
+    /// is there more?
+    fn idle(&mut self) -> bool {
+        false
     }
 
     /// Complete the conversation that decides the next screen. `partial`

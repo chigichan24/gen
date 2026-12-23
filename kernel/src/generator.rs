@@ -363,6 +363,11 @@ impl Generator {
         reached.iter().any(|(f, args)| function::Registry::subject(f, args).0 == package)
     }
 
+    /// Let the model get ready while nothing is asked; is there more to do?
+    pub fn idle(&mut self) -> bool {
+        self.backend.idle()
+    }
+
     /// Did the user write their last request in Japanese?
     pub fn japanese(&self) -> bool {
         self.history

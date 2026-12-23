@@ -35,7 +35,10 @@ const MAX_REPLY: usize = 500;
 const MAX_MESSAGE_CHARS: usize = 4000;
 
 pub struct Local {
-    session: Session<'static>,
+    stage: Stage,
+    /// Held while the model gets ready.
+    #[cfg(feature = "board-pixel8")]
+    fast: Option<crate::zuma::Fast>,
     /// For what this model is not asked to do.
     host: Option<Box<dyn ModelBackend>>,
 }
@@ -80,89 +83,172 @@ const HEADER: usize = 4096;
 /// Where the model starts, after its header.
 const DATA_AT: usize = 1 << 20;
 const PIECE: usize = 64 << 20;
+/// Tokens of the system prompt to read between two looks at the shell.
+const WARM_STEP: usize = 32;
 /// At the end of a partition that also holds something else.
 #[cfg(feature = "board-pixel8")]
 const AREA: u64 = 4 << 30;
 
-/// Copy the model from the board's storage to the start of `ram`, if it is
-/// there: on the Pixel 8 the last 4 GiB of userdata (an Android guest's
-/// disk, if any, is at its start), on QEMU a disk of its own.
-fn load(ram: &mut [u8]) -> Option<Result<(), String>> {
-    #[cfg(feature = "board-pixel8")]
-    let (mut disk, start) = {
-        let disk = match crate::ufs::Partition::find("userdata") {
-            Ok(d) => d,
-            Err(e) => return Some(Err(e)),
+/// How far the model is. Reading, checking and warming up take many
+/// seconds, so they happen in short steps while the shell is idle: the
+/// screen, touch and the debug bridge work from the start. (USB hosts give
+/// up on a device that does not answer.)
+enum Stage {
+    /// `gen.model=later`: until `adb shell model load`.
+    Later(&'static mut [u8]),
+    /// Look whether the storage has the model.
+    Look(&'static mut [u8]),
+    Read { source: Source, ram: &'static mut [u8], at: usize, since: u64 },
+    Check { source: Source, ram: &'static mut [u8], piece: usize, since: u64 },
+    Warm { session: Session<'static>, system: String, since: u64 },
+    Ready(Session<'static>),
+    /// This device has no model gen can use.
+    Without,
+}
+
+/// The model on the board's storage.
+struct Source {
+    disk: Box<dyn Storage>,
+    /// The first sector of the model's area.
+    start: u64,
+    header: Vec<u8>,
+    size: usize,
+}
+
+/// Set by `adb shell model load`.
+static WANTED: AtomicBool = AtomicBool::new(false);
+/// The storage is in use for the model (the Wi-Fi chip's confinement would
+/// shut it out).
+static READING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "board-pixel8")]
+pub fn reading() -> bool {
+    READING.load(Ordering::Relaxed)
+}
+
+/// `adb shell model load`.
+pub fn want() {
+    WANTED.store(true, Ordering::Relaxed);
+}
+
+impl Source {
+    /// The model's area: on the Pixel 8 the last 4 GiB of userdata (an
+    /// Android guest's disk, if any, is at its start), on QEMU a disk of its
+    /// own. `None` if no model is there.
+    fn find(room: usize) -> Result<Option<Source>, String> {
+        #[cfg(feature = "board-pixel8")]
+        let (mut disk, start) = {
+            let disk = crate::ufs::Partition::find("userdata")?;
+            let Some(start) = (disk.sectors() * SECTOR as u64).checked_sub(AREA) else { return Ok(None) };
+            (disk, (start >> 20 << 20) / SECTOR as u64)
         };
-        let start = (disk.sectors() * SECTOR as u64).checked_sub(AREA)? >> 20 << 20;
-        (disk, start / SECTOR as u64)
-    };
-    #[cfg(not(feature = "board-pixel8"))]
-    let (mut disk, start) = (crate::blk::Disk::model()?, 0);
-
-    let header = match disk.read(start, HEADER / SECTOR) {
-        Ok(h) => h,
-        Err(e) => return Some(Err(String::from(e))),
-    };
-    if &header[..8] != b"GENMODEL" {
-        return None;
-    }
-    Some(copy(&mut disk, start, &header, ram))
-}
-
-fn copy(disk: &mut dyn Storage, start: u64, header: &[u8], ram: &mut [u8]) -> Result<(), String> {
-    if Sha256::digest(header)[..] != DIGEST {
-        return Err(String::from("the model on the disk is not the one this gen was built for"));
-    }
-    let size = u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
-    if size > ram.len() || size.div_ceil(PIECE) * 32 + 16 > HEADER {
-        return Err(format!("a model of {} MB does not fit", size >> 20));
-    }
-    let ram = &mut ram[..size];
-    let begin = crate::timer::ticks();
-    let mut sector = start + (DATA_AT / SECTOR) as u64;
-    for part in ram.chunks_mut(1 << 20) {
-        let bytes = disk.read(sector, part.len().div_ceil(SECTOR))?;
-        part.copy_from_slice(&bytes[..part.len()]);
-        sector += (part.len().div_ceil(SECTOR)) as u64;
-    }
-    crate::println!("gen: model: {} MB read in {} s", size >> 20, seconds_since(begin));
-    let begin = crate::timer::ticks();
-    let good = AtomicBool::new(true);
-    let ram = &*ram;
-    gen_llm::pool::share(&Cores, size.div_ceil(PIECE), 1, |pieces| {
-        for i in pieces {
-            let piece = &ram[i * PIECE..size.min((i + 1) * PIECE)];
-            if Sha256::digest(piece)[..] != header[16 + i * 32..48 + i * 32] {
-                good.store(false, Ordering::Relaxed);
-            }
+        #[cfg(not(feature = "board-pixel8"))]
+        let (mut disk, start) = match crate::blk::Disk::model() {
+            Some(disk) => (disk, 0),
+            None => return Ok(None),
+        };
+        let header = disk.read(start, HEADER / SECTOR)?;
+        if &header[..8] != b"GENMODEL" {
+            return Ok(None);
         }
-    });
-    if !good.load(Ordering::Relaxed) {
-        return Err(String::from("the weights on the disk are damaged: their SHA-256 is wrong"));
+        if Sha256::digest(&header)[..] != DIGEST {
+            return Err(String::from("the model on the disk is not the one this gen was built for"));
+        }
+        let size = u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
+        if size > room || size.div_ceil(PIECE) * 32 + 16 > HEADER {
+            return Err(format!("a model of {} MB does not fit", size >> 20));
+        }
+        Ok(Some(Source { disk: Box::new(disk), start, header, size }))
     }
-    crate::println!("gen: model: the weights are the ones gen expects ({} s to check)", seconds_since(begin));
-    Ok(())
+
+    /// Read a few MB of the file from `at` on; returns where it got to.
+    fn read(&mut self, ram: &mut [u8], at: usize) -> Result<usize, String> {
+        let end = self.size.min(at + (4 << 20));
+        for from in (at..end).step_by(1 << 20) {
+            let part = &mut ram[from..end.min(from + (1 << 20))];
+            let bytes = self.disk.read(self.start + ((DATA_AT + from) / SECTOR) as u64, part.len().div_ceil(SECTOR))?;
+            part.copy_from_slice(&bytes[..part.len()]);
+        }
+        Ok(end)
+    }
+
+    /// Check a piece per core, from `first` on; returns the next one.
+    fn check(&self, ram: &[u8], first: usize) -> Result<usize, String> {
+        let end = self.size.div_ceil(PIECE).min(first + Cores.cores());
+        let good = AtomicBool::new(true);
+        let (header, size) = (&self.header[..], self.size);
+        gen_llm::pool::share(&Cores, end - first, 1, |pieces| {
+            for i in pieces.map(|i| first + i) {
+                let piece = &ram[i * PIECE..size.min((i + 1) * PIECE)];
+                if Sha256::digest(piece)[..] != header[16 + i * 32..48 + i * 32] {
+                    good.store(false, Ordering::Relaxed);
+                }
+            }
+        });
+        if good.load(Ordering::Relaxed) { Ok(end) } else { Err(String::from("the weights on the disk are damaged: their SHA-256 is wrong")) }
+    }
 }
 
-/// The model on this device, ready to run; `None` if there is none.
-///
-/// # Safety
-/// Nothing else uses high guest RAM, now or later: no guest was booted.
-pub unsafe fn find(high_gibs: u64) -> Option<Result<Session<'static>, String>> {
-    let size = (high_gibs * BLOCK_1G) as usize;
-    if size == 0 {
-        return None;
+impl Stage {
+    /// A short piece of the work that is left.
+    fn step(self) -> Result<Stage, String> {
+        Ok(match self {
+            Stage::Later(ram) if WANTED.load(Ordering::Relaxed) => Stage::Look(ram),
+            Stage::Look(ram) => {
+                // QEMU can put a file straight into RAM (tools/qemu.py --local-model).
+                if crate::board::CAN_EXIT && &ram[..4] == b"GGUF" {
+                    return Stage::open(ram);
+                }
+                crate::println!("gen: model: looking for one on the storage");
+                match Source::find(ram.len())? {
+                    Some(source) => Stage::Read { source, ram, at: 0, since: crate::timer::ticks() },
+                    None => {
+                        crate::println!("gen: model: none on this device");
+                        Stage::Without
+                    }
+                }
+            }
+            Stage::Read { mut source, ram, at, since } => {
+                let at = source.read(ram, at)?;
+                if at < source.size {
+                    return Ok(Stage::Read { source, ram, at, since });
+                }
+                crate::println!("gen: model: {} MB read in {} s", at >> 20, seconds_since(since));
+                Stage::Check { source, ram, piece: 0, since: crate::timer::ticks() }
+            }
+            Stage::Check { source, ram, piece, since } => {
+                let piece = source.check(ram, piece)?;
+                if piece * PIECE < source.size {
+                    return Ok(Stage::Check { source, ram, piece, since });
+                }
+                crate::println!("gen: model: the weights are the ones gen expects ({} s to check)", seconds_since(since));
+                Stage::open(ram)?
+            }
+            Stage::Warm { mut session, system, since } => {
+                if session.warm_some(&Cores, &system, WARM_STEP)? {
+                    return Ok(Stage::Warm { session, system, since });
+                }
+                crate::println!("gen: model: ready; read its instructions in {} s", seconds_since(since));
+                Stage::Ready(session)
+            }
+            other => other,
+        })
     }
-    let start = GUEST_HIGH_START as *mut u8;
-    // SAFETY: `mmu::init` mapped it, and the caller gives it to us.
-    let ram: &'static mut [u8] = unsafe { core::slice::from_raw_parts_mut(start, size) };
-    // QEMU can put a file straight into RAM (tools/qemu.py --local-model).
-    let there = crate::board::CAN_EXIT && &ram[..4] == b"GGUF";
-    if !there && let Err(e) = load(ram)? {
-        return Some(Err(e));
+
+    fn open(ram: &'static mut [u8]) -> Result<Stage, String> {
+        let session = open(ram)?;
+        let system = sketch::system_prompt(&crate::generator::function_list());
+        Ok(Stage::Warm { session, system, since: crate::timer::ticks() })
     }
-    Some(open(ram))
+
+    /// Is there something to do now?
+    fn busy(&self) -> bool {
+        match self {
+            Stage::Later(_) => WANTED.load(Ordering::Relaxed),
+            Stage::Ready(_) | Stage::Without => false,
+            _ => true,
+        }
+    }
 }
 
 /// The model at the start of `ram`, working in what is left of it.
@@ -180,25 +266,67 @@ fn open(ram: &'static mut [u8]) -> Result<Session<'static>, String> {
 }
 
 impl Local {
-    pub fn new(session: Session<'static>, host: Option<Box<dyn ModelBackend>>) -> Local {
-        Local { session, host }
+    /// The model on this device, if it can have one; it is not loaded yet.
+    ///
+    /// # Safety
+    /// Nothing else uses high guest RAM, now or later: no guest was booted.
+    pub unsafe fn find(high_gibs: u64, host: &mut Option<Box<dyn ModelBackend>>) -> Option<Local> {
+        let size = (high_gibs * BLOCK_1G) as usize;
+        if size == 0 {
+            return None;
+        }
+        let start = GUEST_HIGH_START as *mut u8;
+        // SAFETY: `mmu::init` mapped it, and the caller gives it to us.
+        let ram: &'static mut [u8] = unsafe { core::slice::from_raw_parts_mut(start, size) };
+        #[cfg(not(feature = "board-pixel8"))]
+        if &ram[..4] != b"GGUF" && !crate::blk::Disk::has_model() {
+            return None;
+        }
+        let later = crate::guest::args().get("model") == Some("later");
+        Some(Local { stage: if later { Stage::Later(ram) } else { Stage::Look(ram) }, host: host.take(),
+            #[cfg(feature = "board-pixel8")]
+            fast: None,
+        })
     }
 
-    /// Read the system prompt now, so the first request does not wait for it.
-    pub fn warm(&mut self, functions: &str) {
-        let start = crate::timer::ticks();
-        match self.session.warm(&Cores, &sketch::system_prompt(functions)) {
-            Ok(read) => crate::println!("gen: model: read its instructions ({read} tokens) in {} s", seconds_since(start)),
-            Err(e) => crate::println!("gen: model: {e}"),
+    fn step(&mut self) {
+        #[cfg(feature = "board-pixel8")]
+        if self.fast.is_none() && self.stage.busy() {
+            self.fast = crate::zuma::Fast::start();
+        }
+        self.stage = core::mem::replace(&mut self.stage, Stage::Without).step().unwrap_or_else(|e| {
+            crate::println!("gen: model: cannot use the one on this device: {e}");
+            Stage::Without
+        });
+        READING.store(matches!(self.stage, Stage::Read { .. }), Ordering::Relaxed);
+        #[cfg(feature = "board-pixel8")]
+        if !self.stage.busy() {
+            self.fast = None;
+        }
+    }
+
+    /// The model, once it is loaded; `None` if there is none.
+    fn session(&mut self) -> Option<&mut Session<'static>> {
+        // What is left of the warm-up is part of the request.
+        while self.stage.busy() && !matches!(self.stage, Stage::Warm { .. }) {
+            self.step();
+            Cores.between();
+        }
+        match &mut self.stage {
+            Stage::Warm { session, .. } | Stage::Ready(session) => Some(session),
+            _ => None,
         }
     }
 
     fn reply(&mut self, system: &str, messages: &[Message], limit: usize, each: &mut dyn FnMut(&str) -> bool) -> Result<String, String> {
         let turns: Vec<(&str, String)> = messages.iter().map(|m| (m.role, shortened(&if m.role == "user" { sketch::told(&m.content) } else { m.content.clone() }))).collect();
+        #[cfg(feature = "board-pixel8")]
+        let _fast = if self.fast.is_none() { crate::zuma::Fast::start() } else { None };
+        let session = self.session().ok_or("no model on this device")?;
         // The oldest turns go first when the conversation gets too long.
         let mut from = 0;
         let prompt = loop {
-            let prompt = self.session.prompt(system, turns[from..].iter().map(|(r, t)| (*r, t.as_str())));
+            let prompt = session.prompt(system, turns[from..].iter().map(|(r, t)| (*r, t.as_str())));
             if prompt.len() + limit <= CONTEXT {
                 break prompt;
             }
@@ -209,7 +337,7 @@ impl Local {
         };
         let start = crate::timer::ticks();
         let mut first = None;
-        let (text, stop, cost) = self.session.reply(&Cores, &prompt, limit, |text| {
+        let (text, stop, cost) = session.reply(&Cores, &prompt, limit, |text| {
             first.get_or_insert_with(|| seconds_since(start));
             each(text)
         })?;
@@ -240,7 +368,7 @@ fn shortened(text: &str) -> String {
 
 impl ModelBackend for Local {
     fn complete(&mut self, system: &str, messages: &[Message]) -> Result<String, String> {
-        if system == anticipate::SYSTEM_PROMPT {
+        if system == anticipate::SYSTEM_PROMPT && self.session().is_some() {
             return self.reply(system, messages, MAX_REPLY, &mut |_| true);
         }
         match &mut self.host {
@@ -249,14 +377,26 @@ impl ModelBackend for Local {
         }
     }
 
-    fn dialect(&self) -> Dialect {
-        Dialect::Sketch
+    fn dialect(&mut self) -> Dialect {
+        if self.session().is_some() { Dialect::Sketch } else { Dialect::A2ui }
     }
 
     fn screen(&mut self, system: &str, messages: &[Message], partial: &mut dyn FnMut(&str)) -> Result<String, String> {
+        if self.session().is_none() {
+            return self.complete(system, messages);
+        }
         self.reply(system, messages, MAX_REPLY, &mut |text| {
             partial(text);
             !sketch::complete(text)
         })
+    }
+
+    fn idle(&mut self) -> bool {
+        // For about 200 ms: a tap waits no longer than that.
+        let since = crate::timer::ticks();
+        while self.stage.busy() && crate::timer::ticks() < since + 2 {
+            self.step();
+        }
+        self.stage.busy()
     }
 }

@@ -59,7 +59,9 @@ pub fn run(
     loop {
         // Until the next interrupt (the timer ticks at 10 Hz), the guest
         // runs if there is one; otherwise gen sleeps.
-        crate::guest::idle();
+        if !generator.as_mut().is_some_and(Generator::idle) {
+            crate::guest::idle();
+        }
         if wants_wifi && crate::wifi::available() {
             wants_wifi = false;
             renderer = Renderer::new();

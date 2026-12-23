@@ -210,6 +210,9 @@ pub fn confine() -> Result<String, String> {
     if crate::guest::with_guest(|_| ()).is_some() {
         return Err(String::from("a guest is running, and it needs the storage behind the same unit"));
     }
+    if crate::local_model::reading() {
+        return Err(String::from("gen is reading its model from the storage behind the same unit; try again in a moment"));
+    }
     STATE.store(SPENT, Ordering::Relaxed);
     crate::ufs::shut_out();
     for i in (0..POOL_SIZE).step_by(4) {

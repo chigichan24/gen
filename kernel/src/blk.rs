@@ -34,10 +34,15 @@ pub struct Disk {
 static mut DISKS: Option<Vec<Disk>> = None;
 
 fn take(wanted: impl Fn(&Disk) -> bool) -> Option<Disk> {
-    // SAFETY: one core; only gen's main flow sets up disks.
-    let disks = unsafe { (*(&raw mut DISKS)).get_or_insert_with(|| (0..).map_while(Disk::nth).collect()) };
+    let disks = disks();
     let i = disks.iter().position(wanted)?;
     Some(disks.remove(i))
+}
+
+fn disks() -> &'static mut Vec<Disk> {
+    // SAFETY: one core; only gen's main flow sets up disks, and no caller
+    // keeps the reference.
+    unsafe { (*(&raw mut DISKS)).get_or_insert_with(|| (0..).map_while(Disk::nth).collect()) }
 }
 
 impl Disk {
@@ -46,7 +51,12 @@ impl Disk {
         take(|d| d.id != GUEST_DISK_ID && d.id != MODEL_DISK_ID)
     }
 
-    /// The disk with gen's own model (local_model.rs), if any.
+    #[cfg_attr(feature = "board-pixel8", allow(dead_code))]
+    pub fn has_model() -> bool {
+        disks().iter().any(|d| d.id == MODEL_DISK_ID)
+    }
+
+    /// The disk with gen's own model (local_model.rs), if any. Taken once.
     #[cfg_attr(feature = "board-pixel8", allow(dead_code))]
     pub fn model() -> Option<Disk> {
         take(|d| d.id == MODEL_DISK_ID)

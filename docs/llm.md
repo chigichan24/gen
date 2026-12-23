@@ -134,7 +134,19 @@ tools/model_image.py model.gguf --partition-blocks 28746261 --out model.simg
 fastboot flash userdata model.simg
 ```
 
-The boot argument `gen.model=host` keeps the model off.
+Reading, checking and warming up happen in steps of about 200 ms while the
+shell is idle, so the screen and the debug bridge work from the start; a
+request that comes earlier waits for the rest.
+
+| Boot argument | |
+| --- | --- |
+| `gen.model=host` | leave the model off |
+| `gen.model=later` | load it only on `adb shell model load` |
+| `gen.clocks=boot` | on the Pixel 8, compute at the clocks the bootloader left |
+
+On the Pixel 8 gen raises the clocks of memory and cores while the model
+computes and puts them back afterwards (`zuma::Fast`): the bootloader leaves
+memory at its lowest rate, and each token reads more than a gigabyte.
 
 ## What goes where
 
