@@ -72,6 +72,37 @@ pub fn gelu(x: &mut [f32]) {
     });
 }
 
+/// x / (1 + e^-x)
+pub fn silu(x: &mut [f32]) {
+    map(x, |v| v.div(V::all(1.0).add(exp(v.mul(V::all(-1.0))))));
+}
+
+/// 1 / (1 + e^-x)
+pub fn sigmoid(x: &mut [f32]) {
+    map(x, |v| V::all(1.0).div(V::all(1.0).add(exp(v.mul(V::all(-1.0))))));
+}
+
+pub fn clamp(x: &mut [f32], low: f32, high: f32) {
+    let (low, high) = (V::all(low), V::all(high));
+    map(x, |x| x.max(low).min(high));
+}
+
+/// `y += a * b`
+pub fn add_product(y: &mut [f32], a: &[f32], b: &[f32]) {
+    assert!(a.len() == y.len() && b.len() == y.len());
+    let whole = y.len() & !3;
+    for i in (0..whole).step_by(4) {
+        // SAFETY: `i + 4` is within all three.
+        unsafe {
+            let sum = V::load(y.as_ptr().add(i)).plus(V::load(a.as_ptr().add(i)), V::load(b.as_ptr().add(i)));
+            sum.store(y.as_mut_ptr().add(i));
+        }
+    }
+    for i in whole..y.len() {
+        y[i] += a[i] * b[i];
+    }
+}
+
 pub fn softmax(x: &mut [f32]) {
     let max = V::all(-x.iter().copied().fold(f32::NEG_INFINITY, f32::max));
     map(x, |x| exp(x.add(max)));
@@ -122,6 +153,10 @@ mod tests {
             near(&changed(&|x| add_scaled(x, 0.3, &y)), x.iter().zip(&y).map(|(x, y)| x + 0.3 * y).collect());
             near(&changed(&|x| times(x, &y)), x.iter().zip(&y).map(|(x, y)| x * y).collect());
             near(&changed(&gelu), x.iter().map(|x| 0.5 * x * (1.0 + (0.797_884_6 * x * (1.0 + 0.044_715 * x * x)).tanh())).collect());
+            near(&changed(&silu), x.iter().map(|x| x / (1.0 + (-x).exp())).collect());
+            near(&changed(&sigmoid), x.iter().map(|x| 1.0 / (1.0 + (-x).exp())).collect());
+            near(&changed(&|x| clamp(x, -1.0, 2.0)), x.iter().map(|x| x.clamp(-1.0, 2.0)).collect());
+            near(&changed(&|x| add_product(x, &y, &y)), x.iter().zip(&y).map(|(x, y)| x + y * y).collect());
             let sum: f32 = x.iter().map(|x| x.exp()).sum();
             near(&changed(&softmax), x.iter().map(|x| x.exp() / sum).collect());
             let k = 1.0 / (x.iter().map(|x| x * x).sum::<f32>() / n as f32 + 1e-6).sqrt();

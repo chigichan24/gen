@@ -3,11 +3,14 @@
 //! Most of what a request sends was sent before: the system prompt always,
 //! and the conversation so far. The session keeps the tokens that are in
 //! the model's cache and computes only from the first one that differs.
+//!
+//! With ears (ears.rs) it also writes down what the user says.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::arena::Arena;
+use crate::ears::{Ears, Hearing, SAMPLES_PER_FRAME};
 use crate::gguf::Gguf;
 use crate::model::{BATCH, Model, State};
 use crate::pool::Pool;
@@ -33,7 +36,30 @@ pub struct Cost {
     pub written: usize,
 }
 
+/// What the model is asked about sound; the sound follows.
+const WRITE_DOWN: &str = "Transcribe the following speech segment in its original language. Follow these specific instructions for formatting the output:\n* Only output the transcription, with no newlines.\n* When transcribing numbers, write the digits, i.e. write 1.7 and not one point seven, and write 3 instead of three.";
+/// Tokens in the cache kept for listening: 30 s of speech are 750.
+const LISTEN_CONTEXT: usize = 1024;
+/// The most seconds of speech in one go, as the model was trained.
+pub const LONGEST: usize = 30;
+const MAX_WORDS: usize = 160;
+
+/// Listening has a cache of its own: the conversation, and above all the
+/// system prompt that takes long to read, stays where it is.
+struct Listening<'a> {
+    ears: Ears<'a>,
+    state: State<'a>,
+    /// Tokens of the request in the cache; every utterance starts here.
+    opening: usize,
+    hearing: Hearing,
+    /// Vectors the model has not read yet.
+    heard: Vec<f32>,
+    samples: usize,
+}
+
 pub struct Session<'a> {
+    listening: Option<Listening<'a>>,
+    arena: Arena<'a>,
     pub model: Model<'a>,
     pub tokenizer: Tokenizer<'a>,
     state: State<'a>,
@@ -57,12 +83,14 @@ impl<'a> Session<'a> {
         let mut arena = Arena::new(memory);
         let tokenizer = Tokenizer::new(file, &mut arena)?;
         let model = Model::new(file, context)?;
-        let state = model.state(&mut arena)?;
+        let state = model.state(&mut arena, context)?;
         Ok(Session {
             begin: tokenizer.control("<bos>")?,
             turn: tokenizer.control("<|turn>")?,
             turn_end: tokenizer.control("<turn|>")?,
             end: tokenizer.control("<eos>")?,
+            listening: None,
+            arena,
             model,
             tokenizer,
             state,
@@ -167,6 +195,88 @@ impl<'a> Session<'a> {
             self.cached.push(next);
         };
         Ok((String::from_utf8_lossy(&bytes).into_owned(), stop, cost))
+    }
+
+    /// Give the model its ears: the GGUF file tools/ears.py makes.
+    pub fn open_ears(&mut self, file: &Gguf<'a>) -> Result<(), String> {
+        let ears = Ears::new(file)?;
+        if ears.width != self.model.width() {
+            return Err(String::from("the ears belong to another model"));
+        }
+        let state = self.model.state(&mut self.arena, LISTEN_CONTEXT)?;
+        let hearing = ears.start();
+        self.listening = Some(Listening { ears, state, opening: 0, hearing, heard: Vec::new(), samples: 0 });
+        Ok(())
+    }
+
+    pub fn has_ears(&self) -> bool {
+        self.listening.is_some()
+    }
+
+    /// Get ready for an utterance. The first time, the model reads what it
+    /// is asked to do.
+    pub fn listen(&mut self, pool: &dyn Pool) -> Result<(), String> {
+        let l = self.listening.as_mut().ok_or("this model has no ears")?;
+        if l.opening == 0 {
+            let mut tokens = alloc::vec![self.begin, self.turn];
+            self.tokenizer.encode("user\n", &mut tokens);
+            self.tokenizer.encode(WRITE_DOWN, &mut tokens);
+            tokens.push(self.tokenizer.control("<|audio>")?);
+            l.state.len = 0;
+            for part in tokens.chunks(BATCH) {
+                self.model.forward(pool, self.cpu, &mut l.state, part, false)?;
+            }
+            l.opening = tokens.len();
+        }
+        l.state.len = l.opening;
+        l.hearing = l.ears.start();
+        l.heard.clear();
+        l.samples = 0;
+        Ok(())
+    }
+
+    /// Hear the next piece of the utterance (16 kHz), while it is spoken:
+    /// little is left to do at its end. Is there room for more?
+    pub fn hear(&mut self, pool: &dyn Pool, samples: &[i16]) -> Result<bool, String> {
+        self.take_in(pool, samples, false)
+    }
+
+    fn take_in(&mut self, pool: &dyn Pool, samples: &[i16], last: bool) -> Result<bool, String> {
+        let l = self.listening.as_mut().filter(|l| l.opening > 0).ok_or("the model is not listening")?;
+        let room = (LONGEST * crate::ears::RATE).saturating_sub(l.samples);
+        let samples = &samples[..samples.len().min(room)];
+        l.samples += samples.len();
+        l.heard.extend(l.ears.hear(pool, self.cpu, &mut l.hearing, samples, last));
+        // In groups: the model reads eight almost as fast as one.
+        let width = self.model.width();
+        while l.heard.len() >= 8 * width || last && !l.heard.is_empty() {
+            let n = l.heard.len().min(BATCH * width);
+            self.model.forward_heard(pool, self.cpu, &mut l.state, &l.heard[..n])?;
+            l.heard.drain(..n);
+        }
+        Ok(room - samples.len() >= SAMPLES_PER_FRAME)
+    }
+
+    /// The utterance is over: what was said. `each` sees the text grow.
+    pub fn heard(&mut self, pool: &dyn Pool, mut each: impl FnMut(&str)) -> Result<String, String> {
+        self.take_in(pool, &[], true)?;
+        let mut tokens = alloc::vec![self.tokenizer.control("<audio|>")?, self.turn_end];
+        self.tokenizer.encode("\n", &mut tokens);
+        tokens.push(self.turn);
+        self.tokenizer.encode("model\n", &mut tokens);
+        let l = self.listening.as_mut().ok_or("this model has no ears")?;
+        let mut bytes = Vec::new();
+        for _ in 0..MAX_WORDS {
+            self.model.forward(pool, self.cpu, &mut l.state, &tokens, true)?;
+            let next = likeliest(&l.state.logits);
+            if next == self.turn_end || next == self.end {
+                break;
+            }
+            self.tokenizer.decode(next, &mut bytes);
+            each(&String::from_utf8_lossy(&bytes));
+            tokens = alloc::vec![next];
+        }
+        Ok(String::from(String::from_utf8_lossy(&bytes).trim()))
     }
 
     /// What the model expects next, for comparing with other runtimes.

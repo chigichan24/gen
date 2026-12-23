@@ -16,6 +16,7 @@
 extern crate alloc;
 
 pub mod arena;
+pub mod ears;
 pub mod gguf;
 pub mod math;
 pub mod model;
@@ -26,6 +27,7 @@ mod simd;
 pub mod tokenizer;
 
 pub use arena::Arena;
+pub use ears::Ears;
 pub use gguf::Gguf;
 pub use model::Model;
 pub use pool::{OneCore, Pool};

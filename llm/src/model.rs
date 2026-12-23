@@ -1,4 +1,4 @@
-//! Gemma 4 (E2B and E4B), text only.
+//! Gemma 4 (E2B and E4B): text, and what the ears (ears.rs) made of sound.
 //!
 //! Every layer is attention and a gated feed-forward net, plus an input of
 //! its own that depends on the token (the per-layer embeddings). Most
@@ -72,7 +72,7 @@ pub struct Model<'a> {
     frequencies: [Vec<f32>; 2],
 }
 
-/// Keys and values of one layer, `context` rows of each.
+/// Keys and values of one layer, `State::context` rows of each.
 struct Cache<'a> {
     keys: &'a mut [f32],
     values: &'a mut [f32],
@@ -81,8 +81,9 @@ struct Cache<'a> {
 /// The memory of one conversation, and room to compute in.
 pub struct State<'a> {
     caches: Vec<Cache<'a>>,
-    /// Tokens in the cache.
+    /// Tokens in the cache, and the most it holds.
     pub len: usize,
+    pub context: usize,
     packed: Packed,
     pub logits: Vec<f32>,
 }
@@ -191,14 +192,15 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// Memory for one conversation.
-    pub fn state(&self, arena: &mut Arena<'a>) -> Result<State<'a>, String> {
+    /// Memory for one conversation of at most `context` tokens.
+    pub fn state(&self, arena: &mut Arena<'a>, context: usize) -> Result<State<'a>, String> {
+        let context = context.min(self.context);
         let mut caches = Vec::new();
         for l in &self.layers[..self.cached] {
-            let n = l.head * self.kv_heads * self.context;
+            let n = l.head * self.kv_heads * context;
             caches.push(Cache { keys: arena.floats(n)?, values: arena.floats(n)? });
         }
-        Ok(State { caches, len: 0, packed: Packed::default(), logits: vec![0.0; self.vocabulary] })
+        Ok(State { caches, len: 0, context, packed: Packed::default(), logits: vec![0.0; self.vocabulary] })
     }
 
     /// The model caps its logits like this; the order stays the same.
@@ -209,19 +211,40 @@ impl<'a> Model<'a> {
     /// Append `tokens` (at most `BATCH`) to the conversation. With
     /// `predict`, `state.logits` then says what comes after the last one.
     pub fn forward(&self, pool: &dyn Pool, cpu: Cpu, state: &mut State, tokens: &[u32], predict: bool) -> Result<(), String> {
-        let (mut n, dim, start) = (tokens.len(), self.dim, state.len);
-        if n == 0 || n > BATCH || start + n > self.context {
-            return Err(String::from("the conversation is longer than the model's memory"));
-        }
         if tokens.iter().any(|&t| t as usize >= self.vocabulary) {
             return Err(String::from("no such token"));
         }
-        let count = self.layers.len();
-        let mut x = vec![0.0; n * dim];
+        let dim = self.dim;
+        let mut x = vec![0.0; tokens.len() * dim];
         for (x, &t) in x.chunks_mut(dim).zip(tokens) {
             unpack_row(Kind::Q4_0, self.embedding.row(t as usize), x);
             math::scale(x, libm::sqrtf(dim as f32));
         }
+        self.compute(pool, cpu, state, tokens, x, predict)
+    }
+
+    /// Append what was heard, at most `BATCH` vectors of `width` values.
+    pub fn forward_heard(&self, pool: &dyn Pool, cpu: Cpu, state: &mut State, heard: &[f32]) -> Result<(), String> {
+        if heard.len() % self.dim != 0 {
+            return Err(String::from("the ears belong to another model"));
+        }
+        // Where a layer looks up its own input for a token, sound counts
+        // as padding: token 0.
+        let tokens = vec![0; heard.len() / self.dim];
+        self.compute(pool, cpu, state, &tokens, heard.to_vec(), false)
+    }
+
+    /// The length of a vector `forward_heard` takes.
+    pub fn width(&self) -> usize {
+        self.dim
+    }
+
+    fn compute(&self, pool: &dyn Pool, cpu: Cpu, state: &mut State, tokens: &[u32], mut x: Vec<f32>, predict: bool) -> Result<(), String> {
+        let (mut n, dim, start) = (tokens.len(), self.dim, state.len);
+        if n == 0 || n > BATCH || start + n > state.context {
+            return Err(String::from("the conversation is longer than the model's memory"));
+        }
+        let count = self.layers.len();
         let mut inputs = self.layer_inputs(pool, cpu, state, tokens, &x);
         let mut position = start;
         let last = if predict { count } else { self.cached };
